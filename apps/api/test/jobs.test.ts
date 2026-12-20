@@ -108,6 +108,85 @@ test('durable queue, authorization and recovery with isolated D1 sample data',as
     await expect(await call(route,payload,workerToken),409);
     assert.equal(await db.prepare('SELECT status FROM jobs WHERE watcher_id=?').bind(scan.id).first('status'),'paused');
   });
+  await t.test('manual uploads retain identity across retries and reject swapped receipts and stale tabs',async()=>{
+    const original=globalThis.fetch;
+    const input={title:'File transfer',panelId:'panel',name:'sample.mp4',mime:'video/mp4',size:128,sha256:'b'.repeat(64)};
+    const installationId=await db.prepare("SELECT installation_id FROM panels WHERE id='panel'").first('installation_id');
+    let receipt:any,swap=false;
+    globalThis.fetch=async(url,init)=>{
+      if(!String(url).startsWith('https://panel.example.test/'))return original(url,init);
+      const body=JSON.parse(String(init!.body));
+      if(String(url).endsWith('/uploads')){
+        receipt={assetId:body.assetId,workId:body.workId,uploadId:body.upload.id,declaredSha256:body.sha256,generation:body.generation,installationId,status:'pending',assets:[{parts:1,partSize:128}]};
+        return Response.json(receipt);
+      }
+      assert.equal(String(url),'https://panel.example.test/api/v1/integrations/uploads/'+receipt.uploadId+'/completion');
+      return Response.json({...receipt,assetId:swap?crypto.randomUUID():receipt.assetId,status:'uploaded',objectKey:'fixture/sample.mp4'});
+    };
+    try {
+      const first=await expect(await call('/uploads',input),200),asset=receipt.assetId;
+      const second=await expect(await call('/uploads',input),200);
+      assert.equal(first.id,second.id);assert.equal(receipt.assetId,asset);
+      const complete=(generation:number)=>call('/uploads/'+first.id+'/completion',{generation,data:{source:[]}});
+      await expect(await complete(first.generation),409);
+      swap=true;await expect(await complete(second.generation),409);
+      swap=false;await expect(await complete(second.generation),200);
+      const trace=await expect(await call('/jobs/'+first.id),200);
+      assert.equal(trace.job.status,'queued');assert.equal(trace.job.stage,'uploaded');assert.equal(trace.job.bytes,128);
+      await expect(await call('/uploads',input),409);
+    }finally{globalThis.fetch=original;}
+  });
+  await t.test('dedicated GitHub repository provisioning, dispatch race and repository identity checks',async()=>{
+    const original=globalThis.fetch;
+    let repo:any=null,attempts=0,files:Record<string,string>={},head='start',accountId='';
+    const token='sample-github-api-credential-only';
+    globalThis.fetch=async(url,init)=>{
+      if(!String(url).startsWith('https://api.github.com/'))return original(url,init);
+      const path=new URL(String(url)).pathname;
+      const body=init?.body?JSON.parse(String(init.body)):null;
+      assert.equal(new Headers(init?.headers).get('authorization'),'Bearer '+token);
+      if(path==='/user')return Response.json({login:'fixture-user'});
+      if(path==='/user/repos'){
+        assert.equal(body.private,true);assert.match(body.name,/^nileframe-flow-worker-[a-f0-9]{8}$/);
+        repo={private:true,owner:{login:'fixture-user'},id:41,default_branch:'main',full_name:'fixture-user/'+body.name};
+        return Response.json(repo);
+      }
+      if(!repo)return new Response(null,{status:404});
+      assert.ok(path.startsWith('/repos/'+repo.full_name));
+      const relative=path.slice(('/repos/'+repo.full_name).length);
+      if(!relative)return Response.json(repo);
+      if(relative==='/git/ref/heads/main')return Response.json({object:{sha:head}});
+      if(relative==='/git/commits/'+head)return Response.json({tree:{sha:'old'}});
+      if(relative==='/git/trees'){
+        files=Object.fromEntries(body.tree.map((entry:any)=>[entry.path,entry.content]));
+        return Response.json({sha:'new'});
+      }
+      if(relative==='/git/commits')return Response.json({sha:'commit'});
+      if(relative==='/git/refs/heads/main'){assert.equal(body.force,false);head=body.sha;return Response.json({});}
+      if(relative==='/actions/permissions')return Response.json({enabled:true});
+      if(relative==='/actions/workflows/flow-worker.yml')return Response.json({state:'active'});
+      if(relative.startsWith('/contents/'))return Response.json({content:Buffer.from(files[relative.slice(10)]).toString('base64')});
+      if(relative.endsWith('/runs'))return Response.json({workflow_runs:[]});
+      if(relative.endsWith('/dispatches')){attempts++;assert.equal(body.ref,'main');return new Response(null,{status:204});}
+      throw Error('Unexpected GitHub request '+relative);
+    };
+    try{
+      accountId=(await expect(await call('/github/accounts',{token}),201)).id;
+      const account='/github/accounts/'+accountId;
+      await expect(await call(account+'/provision',{}),200);
+      assert.equal(head,'commit');
+      assert.deepEqual(Object.keys(files).sort(),['.github/workflows/flow-worker.yml','flow-worker.py','nileframe-flow-worker.json']);
+      assert.ok(!JSON.stringify(files).includes(token));
+      assert.match(files['.github/workflows/flow-worker.yml'],/id-token: write/);
+      const submissions=await Promise.all([call(account+'/dispatch',{}),call(account+'/dispatch',{})]);
+      for(const response of submissions)await expect(response,200);
+      assert.equal(attempts,1);
+      repo.id=42;
+      await expect(await call(account+'/dispatch',{}),409);
+      await expect(await call(account+'/provision',{}),409);
+      assert.equal(attempts,1);
+    }finally{globalThis.fetch=original;}
+  });
   await t.test('revoking a runner prevents further claims without affecting browser sessions',async()=>{
     await db.prepare('UPDATE accounts SET enabled=0 WHERE id=?').bind('account').run();
     await expect(await call('/worker/claim',{workerId:'revoked'},workerToken),401);

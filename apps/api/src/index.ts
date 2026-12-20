@@ -117,8 +117,9 @@ app.post('/api/watchers',async c=>{
 app.post('/api/watchers/:id/control',async c=>{
   const {operation}=z.object({operation:z.enum(['start','stop','scan'])}).parse(await boundedJson(c.req.raw));
   const result=await c.env.DB.prepare(`UPDATE watchers SET enabled=CASE WHEN ?='start' THEN 1 WHEN ?='stop' THEN 0 ELSE enabled END,
+    scan_token=CASE WHEN ?='stop' THEN NULL ELSE scan_token END,scan_until=CASE WHEN ?='stop' THEN NULL ELSE scan_until END,
     next_scan=CASE WHEN ? IN ('start','scan') THEN ? ELSE next_scan END WHERE id=? RETURNING *`)
-    .bind(operation,operation,operation,now(),c.req.param('id')).first();
+    .bind(operation,operation,operation,operation,operation,now(),c.req.param('id')).first();
   if(!result) throw new HTTPException(404,{message:'Watcher not found.'});
   if(operation==='stop')await c.env.DB.prepare("UPDATE jobs SET status=CASE WHEN status='running' THEN 'pause_requested' ELSE 'paused' END,paused_by_watcher=1 WHERE watcher_id=? AND status IN ('queued','running')").bind(c.req.param('id')).run();
   if(operation==='start')await c.env.DB.prepare("UPDATE jobs SET status=CASE WHEN status='pause_requested' THEN 'running' ELSE 'queued' END,paused_by_watcher=0,available_at=? WHERE watcher_id=? AND status IN ('paused','pause_requested') AND paused_by_watcher=1").bind(now(),c.req.param('id')).run();

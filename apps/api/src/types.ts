@@ -4,4 +4,4 @@ export type ContextEnv = { Bindings: Env; Variables: { session: string; account:
 export type Job = { id: string; asset_id: string; upload_id: string; source_url: string; source_key: string; title: string;
   reference_code: string; panel_id: string; status: string; stage: string; generation: number; claim_hash: string | null;
   lease_until: number | null; media_id: string | null; object_key: string | null; sha256: string | null; quality: string;
-  bytes: number; total_bytes: number | null; metadata: string; kind: string; attempts: number; max_attempts:number; metadata_version:number; account_id: string | null };
+  bytes: number; total_bytes: number | null; metadata: string; kind: string; attempts: number; max_attempts:number; metadata_version:number; metadata_revision:number|null; metadata_synced_version:number; account_id: string | null };

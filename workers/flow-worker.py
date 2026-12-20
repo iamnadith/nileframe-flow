@@ -124,7 +124,7 @@ def json_request(url, token=None, data=None, method=None, headers=None):
         def redirect_request(self, *_args, **_kwargs):
             return None
     try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=20) as response:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=60 if url.endswith('/parts') else 20) as response:
             payload = response.read(2_000_001)
             if len(payload) > 2_000_000:
                 raise RemoteError(502, 'large_response')
@@ -326,11 +326,8 @@ class Worker:
             if not media_id or receipt['uploadId'] != upload_id or receipt['assetId'] != job['asset_id']:
                 raise RemoteError(409, 'registration_receipt_mismatch')
             self.checkpoint(job, 'registered', mediaId=media_id, objectKey=receipt['objectKey'], metadataRevision=receipt['metadataRevision'])
-            metadata = json.loads(job.get('metadata') or '{}')
-            patch = {**metadata.get('patch', {}), **({'referenceCode': job['reference_code']} if job['reference_code'] else {})}
-            if patch and job.get('metadata_version', 0) != job.get('metadata_synced_version', -1):
-                sync = self.panel(job, 'uploads/' + upload_id + '/metadata', {'requestId': str(uuid.uuid4()), 'revision': receipt['metadataRevision'], 'patch': patch, 'provenance': metadata.get('provenance', {}), 'projectData': metadata.get('projectData', {})}, 'PATCH')
-                self.api('/jobs/' + job['id'] + '/metadata-receipt', {**self.binding(job), 'metadataVersion': job.get('metadata_version', 0), 'receipt': sync})
+            if (job.get('reference_code') or job.get('metadata_version')) and job.get('metadata_version', 0) != job.get('metadata_synced_version', -1):
+                self.api('/jobs/' + job['id'] + '/sync-metadata', self.binding(job))
             receipt = self.panel(job, 'uploads/' + upload_id)
             if receipt.get('processorStatus') == 'ready':
                 self.checkpoint(job, 'completed', mediaId=media_id)
@@ -409,7 +406,14 @@ class Worker:
                     break
                 fingerprints.add(fingerprint)
                 items, historical = [], 0
+                last_report = time.monotonic()
                 for row in rows[:100]:
+                    if self.stop.is_set() or time.monotonic() > self.deadline - 60:
+                        raise StopWork()
+                    if len(items) >= 10 or time.monotonic() - last_report >= 30:
+                        self.api('/scans/' + scan['id'] + '/result', {'claimToken': scan['claimToken'], 'items': items, 'complete': False})
+                        items = []
+                        last_report = time.monotonic()
                     try:
                         published = published_date(row, browser)
                     except Exception:
@@ -424,7 +428,13 @@ class Worker:
                     break
             self.api('/scans/' + scan['id'] + '/result', {'claimToken': scan['claimToken'], 'items': [], 'complete': True})
         except Exception as error:
-            self.api('/scans/' + scan['id'] + '/result', {'claimToken': scan['claimToken'], 'items': [], 'complete': True, 'error': type(error).__name__})
+            if isinstance(error, RemoteError) and error.status == 409:
+                return
+            try:
+                self.api('/scans/' + scan['id'] + '/result', {'claimToken': scan['claimToken'], 'items': [], 'complete': True, 'error': type(error).__name__})
+            except RemoteError as stopped:
+                if stopped.status != 409:
+                    raise
 
 def runtime_token(origin, account_id):
     if os.environ.get('FLOW_WORKER_TOKEN'):

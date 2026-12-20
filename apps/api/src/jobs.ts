@@ -15,14 +15,17 @@ export function sourceUrl(value: string, env: Env) {
   }
   return url.href;
 }
-export async function createJob(env: Env, input: z.infer<typeof jobInput>, watcherId: string|null=null) {
+export async function createJob(env: Env, input: z.infer<typeof jobInput>, watcherId: string|null=null,scanHash:string|null=null) {
   const panel=await env.DB.prepare('SELECT id FROM panels WHERE id=? AND enabled=1').bind(input.panelId).first();
   if(!panel) throw new HTTPException(409,{message:'Choose a connected, accessible panel.'});
   const url=sourceUrl(input.sourceUrl,env), sourceKey=await digest(url), id=crypto.randomUUID();
   await env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,watcher_id,available_at,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_key,quality,panel_id) DO NOTHING`)
-    .bind(id,crypto.randomUUID(),crypto.randomUUID(),sourceKey,url,input.quality,input.title,input.referenceCode,input.panelId,watcherId,now(),now(),now()).run();
+    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ? IS NULL OR EXISTS(
+      SELECT 1 FROM watchers WHERE id=? AND enabled=1 AND scan_token=? AND scan_until>?)
+    ON CONFLICT(source_key,quality,panel_id) DO NOTHING`)
+    .bind(id,crypto.randomUUID(),crypto.randomUUID(),sourceKey,url,input.quality,input.title,input.referenceCode,input.panelId,watcherId,now(),now(),now(),watcherId,watcherId,scanHash,now()).run();
   const job=(await env.DB.prepare('SELECT * FROM jobs WHERE source_key=? AND quality=? AND panel_id=?').bind(sourceKey,input.quality,input.panelId).first<Job>())!;
+  if(!job) throw new HTTPException(409,{message:'This watcher stopped or the scan expired.'});
   if(job.id===id) await appendEvent(env,id,'queued',{assetId:job.asset_id,uploadId:job.upload_id},'created:'+id);
   if(job.id===id&&input.referenceCode)await env.DB.prepare('INSERT INTO metadata_tasks(id,job_id,created_at) VALUES(?,?,?) ON CONFLICT(job_id) DO NOTHING').bind(crypto.randomUUID(),id,now()).run();
   return publicJob(job);
@@ -96,7 +99,7 @@ export async function controlJob(env: Env,id: string,operation: string) {
   if(['completed','cancelled'].includes(row.status)) throw new HTTPException(409,{message:'This job is already finished.'});
   let state: string;
   if(operation==='cancel') state=row.status==='running'?'cancel_requested':'cancelled';
-  else if(operation==='pause') state=row.status==='running'?'pause_requested':'paused';
+  else if(operation==='pause' && ['running','queued'].includes(row.status)) state=row.status==='running'?'pause_requested':'paused';
   else if(operation==='retry' && ['failed','paused'].includes(row.status)) state='queued';
   else throw new HTTPException(409,{message:'This operation is not available in the current state.'});
   await env.DB.prepare(`UPDATE jobs SET status=?,available_at=?,error=NULL,attempts=CASE WHEN ?='queued' THEN 0 ELSE attempts END,

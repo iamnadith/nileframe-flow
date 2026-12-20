@@ -36,7 +36,7 @@ try{
   await access(join(panelRoot,'.git'));
   // The detached worktree has no .env file. Only integration files are copied;
   // the other session's current playback changes remain in its own checkout.
-  for(const path of ['src/access/projects','app/api/v1/integrations','app/integrations'])await cp(resolve(root,'../media-panel',path),join(panelRoot,path),{recursive:true,force:true});
+  for(const path of ['src/integrations','app/api/v1/integrations','app/integrations'])await cp(resolve(root,'../media-panel',path),join(panelRoot,path),{recursive:true,force:true});
   await copyFile(resolve(root,'../media-panel/src/access/uploads/jobs.ts'),join(panelRoot,'src/access/uploads/jobs.ts'));
   await copyFile(resolve(root,'../media-panel/src/access/config.ts'),join(panelRoot,'src/access/config.ts'));
   // Webpack also compiles instrumentation for edge. Keep the same Node-only
@@ -114,6 +114,8 @@ try{
   const fixtureRoute=join(panelRoot,'app/api/fixture-ready');
   await mkdir(fixtureRoute,{recursive:true});
   await writeFile(join(fixtureRoute,'route.ts'), `import {ensureAuthTables} from '@/auth/users';
+    import {syncAccessMembership} from '@/access/sync';
+    export async function POST(){return Response.json({status:await syncAccessMembership()});}
     import {ensureWebSessionTables} from '@/auth/web-sessions';
     export async function GET(){await ensureAuthTables();await ensureWebSessionTables();return Response.json({ready:true});}`);
   const panelProcess=processRun('panel',process.execPath,[panelRequire.resolve('next/dist/bin/next'),'dev','--webpack','--hostname','127.0.0.1','--port',String(panelPort)],{cwd:panelRoot,env:panelEnvironment});
@@ -121,6 +123,12 @@ try{
   // The isolated fixture initializes the normal local account schema. The fixture account
   // is an active verified local superadmin; no production account is touched.
   await panel.db.query(`INSERT INTO auth_users(id,name,email,role,status,email_verified) VALUES($1,'Sample administrator',$2,'superadmin','active',true)`,[localId,email]);
+  await scenario('Panel synchronizes verified local membership to Dashboard',async()=>{
+    const synced=await expect(await fetch(panelOrigin+'/api/fixture-ready',{method:'POST'}),200);
+    assert.equal(synced.status,'synced');
+    const member=await hub.db.query('SELECT role,email_verified FROM nileframe_access.members WHERE installation_id=$1 AND local_id=$2',[installationId,localId]);
+    assert.equal(member.rows[0]?.email_verified,true);assert.equal(member.rows[0]?.role,'superadmin');
+  });
   const webSessionId=randomUUID();
   await panel.db.query("INSERT INTO auth_web_sessions(id,user_id,idle_expires_at,expires_at) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour')",[webSessionId,localId]);
   const panelCookie='authjs.session-token='+await encode({secret:panelSecret,salt:'authjs.session-token',maxAge:3600,token:{sub:localId,id:localId,email,role:'superadmin',status:'active',sessionKind:'web',webSessionId}});
@@ -140,7 +148,7 @@ try{
   // Metadata providers are not contacted for a synthetic reference code.
   await flowDb.prepare("UPDATE metadata_tasks SET status='no_match' WHERE job_id=?").bind(job.id).run();
   const python=resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe');
-  async function runWorker(){const worker=processRun('download-worker',python,['-X','utf8',join(root,'workers/flow-worker.py'),'--once'],{cwd:root,env:{...process.env,FLOW_URL:flowOrigin,FLOW_WORKER_TOKEN:workerToken,FLOW_SAMPLE_MODE:'1',FLOW_DOWNLOAD_DIR:join(folder,'sample-downloads'),FLOW_MAX_SECONDS:'120'}});assert.equal(await worker.done,0,worker.auditLog);return worker.auditLog;}
+  async function runWorker(){const worker=processRun('download-worker',python,['-X','utf8',join(root,'workers/flow-worker.py'),'--once'],{cwd:root,env:{...process.env,FLOW_URL:flowOrigin,FLOW_WORKER_TOKEN:workerToken,FLOW_SAMPLE_MODE:'1',FLOW_DOWNLOAD_DIR:join(process.env.FLOW_AUDIT_CACHE||folder,'sample-downloads'),FLOW_MAX_SECONDS:'120'}});assert.equal(await worker.done,0,worker.auditLog);return worker.auditLog;}
   await scenario('Actual worker file transfer and authoritative registration',async()=>{
     await runWorker();const trace=await expect(await flowCall('/jobs/'+job.id),200);assert.ok(trace.job.media_id,JSON.stringify(trace));
     const rows=await panel.db.query('SELECT * FROM media WHERE id=$1',[trace.job.media_id]);assert.equal(rows.rows.length,1);assert.equal(rows.rows[0].transcode_status,'pending');
@@ -160,7 +168,36 @@ try{
     const row=(await panel.db.query('SELECT title,studio,reference_code,transcode_status FROM media WHERE id=$1',[job.media_id])).rows[0];assert.equal(row.title,'Manual panel title');assert.equal(row.studio,'Updated sample studio');assert.equal(row.reference_code,'SAMPLE-001');
     const trace=await expect(await flowCall('/jobs/'+job.id),200);assert.equal(trace.job.metadata_status,'conflict');
   });
-  await writeFile(join(folder,'audit-results.json'),JSON.stringify({at:new Date().toISOString(),results,sample:{bytes:sample.length,sha256:hash(sample)},urls:{flow:flowOrigin,dashboard:hubOrigin,mediaPanel:panelOrigin},registration:{assetId:job.asset_id,uploadId:job.upload_id,mediaId:job.media_id},limits:['Storage is an isolated Drive API fixture. GitHub runners and external metadata websites are not contacted. Dedicated processing validation remains pending.']},null,2));
+  await scenario('Dedicated Media Panel processor handles the registered video and Flow mirrors readiness',async()=>{
+    const processor=processRun('processor',process.execPath,[resolve(root,'../media-panel/workers/backend-processor/dist/index.js')],{
+      cwd:folder,env:{...process.env,MEDIA_PANEL_BASE_URL:panelOrigin,BACKEND_PROCESSOR_SHARED_SECRET:processorSecret,
+        RUN_ONCE:'1',FFMPEG_PATH:ffmpeg,FFPROBE_PATH:ffprobe,BACKEND_PROCESSOR_ID:'sample-processor'}});
+    assert.equal(await processor.done,0,processor.auditLog.slice(-1600));
+    const media=(await panel.db.query('SELECT transcode_status FROM media WHERE id=$1',[job.media_id])).rows[0];
+    assert.equal(media.transcode_status,'ready',processor.auditLog.slice(-1800));
+    await flowDb.prepare('UPDATE jobs SET available_at=0 WHERE id=?').bind(job.id).run();await runWorker();
+    const trace=await expect(await flowCall('/jobs/'+job.id),200);
+    assert.equal(trace.job.status,'completed',JSON.stringify(trace.job));assert.equal(trace.job.media_id,job.media_id);
+  });
+  await scenario('Manual file upload resumes under the same ID and registers separately',async()=>{
+    const file={panelId:selected.id,title:'Local file',name:'sample.mp4',mime:'video/mp4',size:sample.length,sha256:hash(sample)};
+    const first=await expect(await flowCall('/uploads',file),200),second=await expect(await flowCall('/uploads',file),200);
+    assert.equal(first.id,second.id);assert.notEqual(first.id,job.id);
+    const path='/uploads/'+first.id;
+    const part={asset:'source',number:1};
+    await expect(await flowCall(path+'/parts',{generation:first.generation,data:part}),409);
+    const grant=await expect(await flowCall(path+'/parts',{generation:second.generation,data:part}),200);
+    assert.equal(grant.size,sample.length);assert.equal(new URL(grant.url).origin,storageOrigin);
+    const put=await fetch(grant.url,{method:'PUT',headers:grant.headers,body:sample});assert.equal(put.status,200);
+    await expect(await flowCall(path+'/completion',{generation:second.generation,data:{source:[]}}),200);
+    await runWorker();
+    const trace=await expect(await flowCall('/jobs/'+first.id),200);
+    assert.ok(trace.job.media_id);assert.notEqual(trace.job.media_id,job.media_id);assert.notEqual(trace.job.object_key,job.object_key);
+    assert.equal(hash(objects.get(trace.job.object_key)),hash(sample));
+    const rows=await panel.db.query('SELECT title,reference_code FROM media WHERE id=$1',[trace.job.media_id]);
+    assert.equal(rows.rows[0].title,file.title);assert.ok(!rows.rows[0].reference_code);
+  });
+  await writeFile(join(folder,'audit-results.json'),JSON.stringify({at:new Date().toISOString(),results,sample:{bytes:sample.length,sha256:hash(sample)},urls:{flow:flowOrigin,dashboard:hubOrigin,mediaPanel:panelOrigin},registration:{assetId:job.asset_id,uploadId:job.upload_id,mediaId:job.media_id},limits:['Storage is an isolated Drive API fixture. GitHub runners and external metadata websites are not contacted. The default approval test omits the gallery layout.']},null,2));
   console.log('Audit results: .runtime/audit-results.json');
   if(keep){
     await writeFile(join(folder,'preview.json'),JSON.stringify({flow:flowOrigin,dashboard:hubOrigin,mediaPanel:panelOrigin,sampleMode:true,pid:process.pid},null,2));

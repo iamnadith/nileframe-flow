@@ -7,7 +7,7 @@ import type { ContextEnv, Env } from './types';
 import { workerSource } from './worker-source';
 
 const jwks=createRemoteJWKSet(new URL('https://token.actions.githubusercontent.com/.well-known/jwks'));
-type Account={id:string;login:string;token:string;repository:string|null;repository_id:string|null;branch:string;enabled:number;max_workers:number};
+type Account={id:string;state:string;login:string;token:string;repository:string|null;repository_id:string|null;branch:string;enabled:number;max_workers:number};
 const workflowPath='.github/workflows/flow-worker.yml';
 async function github(env:Env,account:Account,path:string,method='GET',body?:unknown,allow404=false):Promise<any>{
   const token=await unseal<string>(env,account.token,'github:'+account.id);
@@ -71,6 +71,7 @@ async function provision(env:Env,account:Account){
   const name='nileframe-flow-worker-'+(await digest(env.PUBLIC_ORIGIN)).slice(0,8),repository=account.login+'/'+name;
   if(account.repository&&account.repository!==repository)throw new HTTPException(409,{message:'This account is bound to a different worker repository.'});
   let repo=await github(env,account,'/repos/'+repository,'GET',undefined,true);
+  if(!repo && account.repository_id)throw new HTTPException(409,{message:'The bound worker repository is missing or inaccessible. Restore access before provisioning.'});
   if(!repo){
     try{repo=await github(env,account,'/user/repos','POST',{name,private:true,auto_init:true,description:'Dedicated Nileframe Flow runner. Managed only by its Flow installation.'});}
     catch(error){
@@ -86,7 +87,8 @@ async function provision(env:Env,account:Account){
     account={...account,repository,repository_id:String(repo.id),branch:repo.default_branch};
   }else if(!account.repository_id){
     const marker=await github(env,account,'/repos/'+repository+'/contents/nileframe-flow-worker.json','GET',undefined,true);
-    if(!marker||JSON.parse(atob(marker.content.replaceAll('\n',''))).flowOrigin!==env.PUBLIC_ORIGIN)throw new HTTPException(409,{message:'That repository already exists and is not enrolled with this Flow installation. No files were changed.'});
+    const enrollment=marker&&JSON.parse(atob(marker.content.replaceAll('\n','')));
+    if(!enrollment||enrollment.project!=='nileframe-flow'||enrollment.accountId!==account.id||enrollment.flowOrigin!==env.PUBLIC_ORIGIN)throw new HTTPException(409,{message:'That repository already exists and is not enrolled with this Flow installation. No files were changed.'});
     account={...account,repository,repository_id:String(repo.id),branch:repo.default_branch};
   }
   if(String(repo.id)!==account.repository_id||repo.owner.login.toLowerCase()!==account.login.toLowerCase()||!repo.private)throw new HTTPException(409,{message:'The worker repository identity or privacy changed. No files were changed.'});
@@ -114,12 +116,25 @@ async function provision(env:Env,account:Account){
 }
 export async function dispatchWorker(env:Env,id:string){
   const account=await accountFor(env,id);
-  if(!account.enabled||!account.repository||!account.repository_id)throw new HTTPException(409,{message:'Provision and enable this worker first.'});
+  if(!account.enabled||account.state!=='ready'||!account.repository||!account.repository_id)throw new HTTPException(409,{message:'Provision and enable this worker first.'});
+  const identity=await github(env,account,'/repos/'+account.repository);
+  if(!identity.private||String(identity.id)!==account.repository_id||identity.full_name!==account.repository)
+    throw new HTTPException(409,{message:'Repository identity changed. Dispatch stopped.'});
   const active=await github(env,account,'/repos/'+account.repository+'/actions/workflows/flow-worker.yml/runs?per_page=30');
   const running=active.workflow_runs.filter((run:any)=>['queued','in_progress','waiting','requested','pending'].includes(run.status));
   if(running.length>=account.max_workers)return {state:'capacity',runs:running.map((run:any)=>({id:run.id,status:run.status,url:run.html_url}))};
   const idempotency=crypto.randomUUID();
-  await env.DB.prepare("INSERT INTO dispatches(id,account_id,state,created_at,updated_at) VALUES(?,?,'dispatching',?,?)").bind(idempotency,id,now(),now()).run();
+  // Serialize the interval between submitting a dispatch and GitHub listing it.
+  for(const run of active.workflow_runs){
+    const match=/^Flow ([0-9a-f-]{36})$/.exec(run.display_title||'');
+    if(match)await env.DB.prepare("UPDATE dispatches SET state='observed',run_id=?,updated_at=? WHERE id=? AND account_id=? AND run_id IS NULL")
+      .bind(String(run.id),now(),match[1],id).run();
+  }
+  const lock=await env.DB.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at)
+    SELECT ?,id,'dispatching',?,? FROM accounts WHERE id=? AND enabled=1 AND state='ready' AND NOT EXISTS(
+      SELECT 1 FROM dispatches WHERE account_id=? AND state IN ('dispatching','dispatched','uncertain') AND updated_at>?)`)
+    .bind(idempotency,now(),now(),id,id,now()-300).run();
+  if(!lock.meta.changes)return {state:'pending'};
   try{await github(env,account,'/repos/'+account.repository+'/actions/workflows/flow-worker.yml/dispatches','POST',{ref:account.branch,inputs:{dispatch_id:idempotency}});}
   catch(error){await env.DB.prepare("UPDATE dispatches SET state='uncertain',updated_at=? WHERE id=?").bind(now(),idempotency).run();throw error;}
   await env.DB.prepare("UPDATE dispatches SET state='dispatched',updated_at=? WHERE id=?").bind(now(),idempotency).run();
@@ -142,12 +157,12 @@ githubRoutes.post('/accounts/:id/control',async c=>{const {enabled}=z.object({en
 githubRoutes.get('/accounts/:id/runs',async c=>{const account=await accountFor(c.env,c.req.param('id'));if(!account.repository)return c.json({runs:[]});const runs=await github(c.env,account,'/repos/'+account.repository+'/actions/workflows/flow-worker.yml/runs?per_page=30');return c.json({runs:runs.workflow_runs.map((run:any)=>({id:run.id,status:run.status,conclusion:run.conclusion,url:run.html_url,createdAt:run.created_at}))});});
 export async function exchangeRunner(env:Env,raw:unknown){
   const input=z.object({accountId:z.uuid(),assertion:z.string().min(100).max(16000)}).parse(raw),account=await accountFor(env,input.accountId);
-  if(!account.enabled||!account.repository_id||!account.repository)throw new HTTPException(403,{message:'This worker is disabled or not provisioned.'});
+  if(!account.enabled||account.state!=='ready'||!account.repository_id||!account.repository)throw new HTTPException(403,{message:'This worker is disabled or not provisioned.'});
   let payload;
-  try{({payload}=await jwtVerify(input.assertion,jwks,{issuer:'https://token.actions.githubusercontent.com',audience:env.PUBLIC_ORIGIN,algorithms:['RS256'],maxTokenAge:'10 minutes'}));}
+  try{({payload}=await jwtVerify(input.assertion,jwks,{issuer:'https://token.actions.githubusercontent.com',audience:env.PUBLIC_ORIGIN,algorithms:['RS256'],maxTokenAge:'10 minutes',requiredClaims:['iat','exp','sub','run_id','repository_visibility']}));}
   catch{throw new HTTPException(401,{message:'GitHub could not verify this runner identity.'});}
   const expectedWorkflow=`${account.repository}/${workflowPath}@refs/heads/${account.branch}`;
-  if(String(payload.repository_id)!==account.repository_id||payload.repository!==account.repository||payload.ref!=='refs/heads/'+account.branch||
+  if(payload.repository_visibility!=='private'||String(payload.repository_id)!==account.repository_id||payload.repository!==account.repository||payload.ref!=='refs/heads/'+account.branch||
     payload.workflow_ref!==expectedWorkflow||(payload.job_workflow_ref!==undefined&&payload.job_workflow_ref!==expectedWorkflow)||!['schedule','workflow_dispatch'].includes(String(payload.event_name)))
     throw new HTTPException(403,{message:'This workflow or repository is not authorized for the account.'});
   const token=random();await env.DB.prepare('INSERT INTO worker_credentials(hash,account_id,expires_at,run_id) VALUES(?,?,?,?)').bind(await digest(token),account.id,now()+3600,String(payload.run_id)).run();

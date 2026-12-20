@@ -9,3 +9,5 @@ Nileframe Dashboard is the connection hub for web, desktop, and mobile projects 
 **Development preview.** Read the [installation and deployment guide](docs/install.md), [architecture](docs/architecture.md) and [trace model](docs/trace-model.md). Requires the companion integration changes in Nileframe Dashboard and Media Panel. Deployment and live runner validation are pending.
 
 Flow owns source lookup, editorial approval and synchronization. Media Panel registers and processes the source. An identical release code never authorizes writing to a different upload. The integration uses the installation, project, job, asset, upload and media identifiers to preserve that distinction.
+
+See the [connectivity guide](docs/connectivity.md) for account enrollment, consent, upload grants, registration and metadata synchronization.

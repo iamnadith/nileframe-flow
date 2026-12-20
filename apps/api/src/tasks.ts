@@ -2,7 +2,8 @@ import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import { appendEvent, createJob, jobInput, requireClaim } from './jobs';
-import { boundedJson, digest, now, random } from './security';
+import { destination } from './connections';
+import { boundedJson, digest, now, random, externalJson } from './security';
 import type { ContextEnv } from './types';
 
 const list=z.array(z.string().trim().min(1).max(80)).max(24);
@@ -28,7 +29,7 @@ metadataRoutes.post('/jobs/:id/metadata/approve',async c=>{
   if(input.patch.referenceCode&&normalized(input.patch.referenceCode)!==normalized(job.reference_code))throw new HTTPException(409,{message:'The metadata reference code does not match this asset.'});
   if(input.candidateId&&!await c.env.DB.prepare('SELECT id FROM metadata_candidates WHERE id=? AND job_id=?').bind(input.candidateId,job.id).first())throw new HTTPException(404,{message:'This candidate belongs to another asset.'});
   const changed=await c.env.DB.prepare("UPDATE jobs SET metadata=?,metadata_version=metadata_version+1,metadata_status='approved',status=CASE WHEN status IN ('completed','failed') THEN 'queued' ELSE status END,attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,updated_at=?,available_at=? WHERE id=? AND metadata_version=coalesce(?,metadata_version)")
-    .bind(JSON.stringify({patch:input.patch,provenance:input.provenance,projectData:input.projectData}),now(),now(),job.id,input.expectedVersion??null).run();
+    .bind(JSON.stringify({requestId:crypto.randomUUID(),patch:input.patch,provenance:input.provenance,projectData:input.projectData}),now(),now(),job.id,input.expectedVersion??null).run();
   if(!changed.meta.changes) throw new HTTPException(409,{message:'Another edit was approved. Reopen the review before saving.'});
   if(input.candidateId)await c.env.DB.prepare("UPDATE metadata_candidates SET status='approved' WHERE id=?").bind(input.candidateId).run();
   await appendEvent(c.env,job.id,'metadata_approved',{fields:Object.keys(input.patch),candidateId:input.candidateId},crypto.randomUUID());return c.json({ok:true});
@@ -62,14 +63,34 @@ workerTasks.post('/metadata/:id/result',async c=>{
   await appendEvent(c.env,task.job_id,'metadata_candidates',{accepted:accepted.length,rejected:input.candidates.length-accepted.length,errors:input.errors},crypto.randomUUID());
   return c.json({accepted:accepted.length,rejected:input.candidates.length-accepted.length});
 });
-workerTasks.post('/jobs/:id/metadata-receipt',async c=>{
-  const input=z.object({claimToken:z.string().length(43),generation:z.number().int().positive(),metadataVersion:z.number().int().nonnegative(),receipt:z.object({assetId:z.uuid(),uploadId:z.uuid(),mediaId:z.string(),revision:z.number().int(),applied:z.array(z.string()),ignored:z.array(z.string()),conflicts:z.record(z.string(),z.unknown())}).passthrough()}).parse(await boundedJson(c.req.raw,128000));
+// A runner may wake synchronization, but cannot supply editorial fields or
+// certify an acknowledgement. Both come from Flow and Media Panel directly.
+workerTasks.post('/jobs/:id/sync-metadata',async c=>{
+  const input=z.object({claimToken:z.string().length(43),generation:z.number().int().positive()}).strict().parse(await boundedJson(c.req.raw));
   const job=await requireClaim(c.env,c.req.param('id'),c.get('account'),input.claimToken,input.generation);
-  if(job.asset_id!==input.receipt.assetId||job.upload_id!==input.receipt.uploadId||job.media_id!==input.receipt.mediaId)throw new HTTPException(409,{message:'The metadata receipt belongs to another asset.'});
-  const changed=await c.env.DB.prepare("UPDATE jobs SET metadata_receipt=?,metadata_revision=?,metadata_synced_version=?,metadata_status=CASE WHEN metadata_version=? THEN ? ELSE 'approved' END WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND metadata_version>=? AND metadata_synced_version<? AND metadata_revision<?")
-    .bind(JSON.stringify(input.receipt),input.receipt.revision,input.metadataVersion,input.metadataVersion,Object.keys(input.receipt.conflicts).length?'conflict':input.receipt.ignored.length?'partial':'synced',job.id,job.generation,job.claim_hash,now(),input.metadataVersion,input.metadataVersion,input.receipt.revision).run();
+  if(!job.media_id||job.status!=='running'||job.metadata_revision===null)throw new HTTPException(409,{message:'Registration must be confirmed first.'});
+  if(job.metadata_synced_version===job.metadata_version)return c.json({synced:true});
+  const metadata=JSON.parse(job.metadata);
+  const patch=editorialPatch.parse({...metadata.patch,...(job.reference_code?{referenceCode:job.reference_code}:{})});
+  if(!Object.keys(patch).length&&!job.metadata_version)return c.json({synced:false});
+  const panel=await destination(c.env,job.panel_id);
+  const requestId=metadata.requestId??job.asset_id;
+  const response=await externalJson(panel.url+'/api/v1/integrations/uploads/'+job.upload_id+'/metadata',{
+    method:'PATCH',headers:{authorization:'Bearer '+panel.token,'X-Nileframe-Installation':panel.installationId,
+      'X-Nileframe-Generation':String(job.generation),'Content-Type':'application/json'},
+    body:JSON.stringify({requestId,revision:job.metadata_revision,patch,provenance:metadata.provenance??{},projectData:metadata.projectData??{}})
+  });
+  const receipt=z.object({assetId:z.uuid(),uploadId:z.uuid(),mediaId:z.string(),revision:z.number().int().positive(),
+    applied:z.array(z.string()),ignored:z.array(z.string()),conflicts:z.record(z.string(),z.unknown())}).passthrough().parse(response);
+  if(job.asset_id!==receipt.assetId||job.upload_id!==receipt.uploadId||job.media_id!==receipt.mediaId||
+    receipt.revision<job.metadata_revision||receipt.revision>job.metadata_revision+1)
+    throw new HTTPException(409,{message:'The metadata acknowledgement does not match this registration.'});
+  const status=Object.keys(receipt.conflicts).length?'conflict':receipt.ignored.length?'partial':'synced';
+  const changed=await c.env.DB.prepare("UPDATE jobs SET metadata_receipt=?,metadata_revision=?,metadata_synced_version=?,metadata_status=CASE WHEN metadata_version=? THEN ? ELSE 'approved' END WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND metadata_synced_version<? AND metadata_revision<=?")
+    .bind(JSON.stringify(receipt),receipt.revision,job.metadata_version,job.metadata_version,status,job.id,job.generation,job.claim_hash,now(),job.metadata_version,receipt.revision).run();
   if(!changed.meta.changes)throw new HTTPException(409,{message:'Stale metadata receipt.'});
-  await appendEvent(c.env,job.id,'metadata_synced',input.receipt,crypto.randomUUID());return c.json({ok:true});
+  await appendEvent(c.env,job.id,'metadata_synced',{requestId,version:job.metadata_version,...receipt},'sync:'+job.id+':'+job.metadata_version);
+  return c.json({status,revision:receipt.revision});
 });
 workerTasks.post('/scans/claim',async c=>{
   const token=random();
@@ -88,7 +109,7 @@ workerTasks.post('/scans/:id/result',async c=>{
     const state=item.publishedAt===null?'date_review':item.publishedAt<watcher.baseline?'history':item.publishedAt>now()+86400?'date_review':'queued';
     await c.env.DB.prepare('INSERT INTO discoveries(watcher_id,source_url,data,state,first_seen) VALUES(?,?,?,?,?) ON CONFLICT(watcher_id,source_url) DO UPDATE SET data=excluded.data,state=excluded.state')
       .bind(watcher.id,item.url,JSON.stringify(item),state,now()).run();
-    if(state==='queued'){await createJob(c.env,jobInput.parse({sourceUrl:item.url,title:item.title,panelId:watcher.panel_id,referenceCode:item.referenceCode}),watcher.id);queued++;}
+    if(state==='queued'){await createJob(c.env,jobInput.parse({sourceUrl:item.url,title:item.title,panelId:watcher.panel_id,referenceCode:item.referenceCode}),watcher.id,await digest(input.claimToken));queued++;}
     if(state==='date_review')review++;
   }
   await c.env.DB.prepare(`UPDATE watchers SET last_scan=CASE WHEN ?=1 AND ? IS NULL THEN ? ELSE last_scan END,next_scan=CASE WHEN ?=1 THEN ? ELSE next_scan END,
