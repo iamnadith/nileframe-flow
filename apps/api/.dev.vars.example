@@ -1,0 +1,3 @@
+SETUP_KEY=replace-with-a-long-random-setup-key
+ENCRYPTION_KEY=replace-with-64-random-hex-characters
+NILEFRAME_DASHBOARD_URL=https://dashboard.example.com

@@ -1,0 +1,68 @@
+﻿import { Hono } from 'hono';
+import { HTTPException } from 'hono/http-exception';
+import { z } from 'zod';
+import { destination } from './connections';
+import { appendEvent,checkpointInput,jobInput } from './jobs';
+import { boundedJson,externalJson,now } from './security';
+import type { ContextEnv,Env,Job } from './types';
+
+export const uploadRoutes=new Hono<ContextEnv>();
+type FileJob=Job & {upload_input:string};
+const fileInput=jobInput.omit({sourceUrl:true,quality:true}).extend({
+  sha256:z.string().regex(/^[a-f0-9]{64}$/),size:z.number(),mime:z.string(),name:z.string()
+});
+async function send(env:Env,job:FileJob,path:string,data:unknown){
+  const panel=await destination(env,job.panel_id);
+  const result=await externalJson(panel.url+'/api/v1/integrations/uploads'+path,{method:'POST',
+    headers:{authorization:'Bearer '+panel.token,'X-Nileframe-Installation':panel.installationId,
+      'X-Nileframe-Generation':String(job.generation),'Content-Type':'application/json'},body:JSON.stringify(data)});
+  if(path.endsWith('/parts'))return result;
+  if(result.assetId!==job.asset_id||result.uploadId!==job.upload_id||result.workId!==job.id||
+     result.declaredSha256!==job.sha256||result.installationId!==panel.installationId||result.generation!==job.generation)
+    throw new HTTPException(409,{message:'The upload receipt belongs to another asset or upload attempt.'});
+  if(['uploaded','registered'].includes(result.status)){
+    if(!result.objectKey)throw new HTTPException(409,{message:'Missing object key.'});
+    const update=await env.DB.prepare("UPDATE jobs SET stage='uploaded',status='queued',bytes=total_bytes,object_key=?,updated_at=? WHERE id=? AND status='manual_upload' AND generation=?")
+      .bind(result.objectKey,now(),job.id,job.generation).run();
+    if(!update.meta.changes)throw new HTTPException(409,{message:'Upload attempt superseded.'});
+    await appendEvent(env,job.id,'uploaded',{uploadId:job.upload_id,objectKey:result.objectKey},'file:'+job.id);
+  }
+  return result;
+}
+uploadRoutes.post('/panels/:id/authorize',async c=>{
+  const panel=await destination(c.env,c.req.param('id'));
+  const response=await fetch(panel.url+'/api/v1/integrations/session',{headers:{authorization:'Bearer '+panel.token,
+    'X-Nileframe-Installation':panel.installationId},signal:AbortSignal.timeout(15000),redirect:'manual'});
+  const result=await response.json<{authorized?:boolean;approvalUrl?:string;installationId?:string}>();
+  if(response.ok && result.authorized && result.installationId===panel.installationId)return c.json({authorized:true});
+  if(response.status===428 && result.approvalUrl){
+    const url=new URL(result.approvalUrl);
+    if(url.origin===panel.url && url.pathname==='/integrations/approve'&&!url.username&&!url.password)
+      return c.json({approvalUrl:url.href});
+  }
+  throw new HTTPException(409,{message:'Check panel permissions and sync your connection.'});
+});
+uploadRoutes.post('/uploads',async c=>{
+  const input=fileInput.parse(await boundedJson(c.req.raw));
+  const id=crypto.randomUUID(),uploadId=crypto.randomUUID();
+  const spec=checkpointInput.shape.uploadInput.unwrap().parse({id:uploadId,title:input.title,originalName:input.name,type:'video',hidden:false,tags:[],albums:[],source:{size:input.size,mime:input.mime}});
+  await destination(c.env,input.panelId);
+  const job=await c.env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,kind,status,stage,generation,total_bytes,sha256,upload_input,available_at,created_at,updated_at)
+    VALUES(?,?,?,?,'','original',?,?,?,'file','manual_upload','uploading',1,?,?,?,?,?,?)
+    ON CONFLICT(source_key,quality,panel_id) DO UPDATE SET generation=generation+1,updated_at=excluded.updated_at
+    WHERE jobs.status='manual_upload' AND jobs.reference_code=excluded.reference_code AND jobs.title=excluded.title RETURNING *`)
+    .bind(id,crypto.randomUUID(),uploadId,input.sha256,input.title,input.referenceCode,input.panelId,input.size,input.sha256,JSON.stringify(spec),now(),now(),now()).first<FileJob>();
+  if(!job)throw new HTTPException(409,{message:'This file already exists on this destination. Check Transfers or resume with the original title and code.'});
+  await appendEvent(c.env,job.id,'uploading',{generation:job.generation,sha256:job.sha256},'file:'+job.id+':'+job.generation);
+  if(job.reference_code)await c.env.DB.prepare('INSERT INTO metadata_tasks(id,job_id,created_at) VALUES(?,?,?) ON CONFLICT(job_id) DO NOTHING').bind(crypto.randomUUID(),job.id,now()).run();
+  const receipt=await send(c.env,job,'',{workId:job.id,assetId:job.asset_id,generation:job.generation,sha256:job.sha256,upload:JSON.parse(job.upload_input)});
+  return c.json({id:job.id,generation:job.generation,status:receipt.status,assets:receipt.assets,partChecksum:receipt.partChecksum});
+});
+uploadRoutes.post('/uploads/:id/:operation',async c=>{
+  const operation=z.enum(['parts','completion']).parse(c.req.param('operation'));
+  const {generation,data}=z.object({generation:z.number().int().positive(),data:z.record(z.string(),z.unknown())}).parse(await boundedJson(c.req.raw,128000));
+  const job=await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND kind='file' AND status='manual_upload' AND generation=?").bind(c.req.param('id'),generation).first<FileJob>();
+  if(!job)throw new HTTPException(409,{message:'This file upload stopped or was replaced.'});
+  const result=await send(c.env,job,'/'+job.upload_id+'/'+operation,data);
+  return c.json(operation==='parts'?result:{status:result.status});
+});

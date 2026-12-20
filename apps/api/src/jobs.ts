@@ -1,0 +1,105 @@
+import { HTTPException } from 'hono/http-exception';
+import { z } from 'zod';
+import type { Env, Job } from './types';
+import { destination } from './connections';
+import { digest, now, random, externalJson } from './security';
+
+const hosts=['jable.tv','supjav.com','missav.ws','missav.ai','missav.com','hanime1.me','www.hanime1.me','huangguoai.com','www.huangguoai.com'];
+export const jobInput=z.object({sourceUrl:z.string().url().max(2048),panelId:z.string().min(1).max(200),title:z.string().trim().min(1).max(200),
+  referenceCode:z.string().trim().max(255).default(''),quality:z.enum(['highest','1080','720','480','360','lowest']).default('highest')});
+export function sourceUrl(value: string, env: Env) {
+  const url=new URL(value);
+  if(url.username || url.password || url.hash || url.port || url.protocol!=='https:' || !hosts.includes(url.hostname)) {
+    if(!(env.ALLOW_LOOPBACK==='true' && url.protocol==='http:' && ['127.0.0.1','localhost'].includes(url.hostname) && !url.username && !url.password && !url.hash))
+      throw new HTTPException(400,{message:'Choose a supported HTTPS video URL.'});
+  }
+  return url.href;
+}
+export async function createJob(env: Env, input: z.infer<typeof jobInput>, watcherId: string|null=null) {
+  const panel=await env.DB.prepare('SELECT id FROM panels WHERE id=? AND enabled=1').bind(input.panelId).first();
+  if(!panel) throw new HTTPException(409,{message:'Choose a connected, accessible panel.'});
+  const url=sourceUrl(input.sourceUrl,env), sourceKey=await digest(url), id=crypto.randomUUID();
+  await env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,watcher_id,available_at,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_key,quality,panel_id) DO NOTHING`)
+    .bind(id,crypto.randomUUID(),crypto.randomUUID(),sourceKey,url,input.quality,input.title,input.referenceCode,input.panelId,watcherId,now(),now(),now()).run();
+  const job=(await env.DB.prepare('SELECT * FROM jobs WHERE source_key=? AND quality=? AND panel_id=?').bind(sourceKey,input.quality,input.panelId).first<Job>())!;
+  if(job.id===id) await appendEvent(env,id,'queued',{assetId:job.asset_id,uploadId:job.upload_id},'created:'+id);
+  if(job.id===id&&input.referenceCode)await env.DB.prepare('INSERT INTO metadata_tasks(id,job_id,created_at) VALUES(?,?,?) ON CONFLICT(job_id) DO NOTHING').bind(crypto.randomUUID(),id,now()).run();
+  return publicJob(job);
+}
+export function publicJob(job: Job) { const {claim_hash:_claim,...safe}=job; return safe; }
+export async function appendEvent(env: Env, jobId: string, kind: string, data: unknown, dedupe: string) {
+  await env.DB.prepare('INSERT INTO events(job_id,kind,data,dedupe,created_at) VALUES(?,?,?,?,?) ON CONFLICT(dedupe) DO NOTHING')
+    .bind(jobId,kind,JSON.stringify(data),dedupe,now()).run();
+}
+export async function claimJob(env: Env, account: string, worker: string) {
+  const claim=random(), hash=await digest(claim);
+  // A single conditional UPDATE is the serialization point across all runners.
+  const job=await env.DB.prepare(`UPDATE jobs SET status='running',generation=generation+1,claim_hash=?,worker_id=?,account_id=?,
+    lease_until=?,attempts=attempts+1,updated_at=? WHERE id=(SELECT id FROM jobs
+    WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts
+    ORDER BY priority DESC,created_at LIMIT 1) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now()).first<Job>();
+  if(!job) return null;
+  await appendEvent(env,job.id,'claimed',{generation:job.generation,worker},`claim:${job.id}:${job.generation}`);
+  return {...publicJob(job),claimToken:claim};
+}
+export async function requireClaim(env: Env,id: string,account: string,claim: string,generation: number) {
+  const job=await env.DB.prepare(`SELECT * FROM jobs WHERE id=? AND account_id=? AND claim_hash=? AND generation=? AND lease_until>?
+    AND status IN ('running','cancel_requested','pause_requested')`).bind(id,account,await digest(claim),generation,now()).first<Job>();
+  if(!job) throw new HTTPException(409,{message:'The worker claim expired or was replaced. Stop this operation.'});
+  return job;
+}
+export const checkpointInput=z.object({claimToken:z.string().length(43),generation:z.number().int().positive(),eventId:z.uuid(),
+  stage:z.enum(['downloading','downloaded','uploading','uploaded','registering','registered','processing','completed']),
+  bytes:z.number().int().nonnegative().optional(),totalBytes:z.number().int().positive().max(8*1024**3).optional(),
+  sha256:z.string().regex(/^[a-f0-9]{64}$/).optional(),mediaId:z.string().min(1).max(100).optional(),objectKey:z.string().max(1024).optional(),metadataRevision:z.number().int().nonnegative().optional(),
+  uploadInput:z.object({id:z.uuid(),title:z.string().min(1).max(200),originalName:z.string().min(1).max(255).regex(/^[^/\\\x00-\x1f]+$/),type:z.literal('video'),hidden:z.boolean(),tags:z.array(z.string().max(80)).max(24),albums:z.array(z.string().regex(/^[\w-]{1,100}$/)).max(24),source:z.object({mime:z.enum(['video/mp4','video/quicktime','video/x-matroska','video/x-msvideo','video/webm','video/x-m4v']),size:z.number().int().positive().max(8*1024**3)})}).optional()});
+const stages=['queued','downloading','downloaded','uploading','uploaded','registering','registered','processing','completed'];
+export async function checkpoint(env: Env,id: string,account: string,input: z.infer<typeof checkpointInput>) {
+  const job=await requireClaim(env,id,account,input.claimToken,input.generation);
+  if(job.status!=='running') throw new HTTPException(409,{message:'This job has a stop request.'});
+  if((job.media_id && input.mediaId && job.media_id!==input.mediaId) || (job.sha256 && input.sha256 && job.sha256!==input.sha256) ||
+     (job.object_key && input.objectKey && job.object_key!==input.objectKey)) throw new HTTPException(409,{message:'The immutable asset or media receipt does not match.'});
+  if(stages.indexOf(input.stage)<stages.indexOf(job.stage)) throw new HTTPException(409,{message:'A checkpoint cannot move backwards.'});
+  const saved=await env.DB.prepare('SELECT upload_input FROM jobs WHERE id=?').bind(id).first<{upload_input:string|null}>();
+  if(input.uploadInput&&(input.uploadInput.id!==job.upload_id||(saved?.upload_input&&JSON.stringify(JSON.parse(saved.upload_input))!==JSON.stringify(input.uploadInput))))throw new HTTPException(409,{message:'The immutable upload request does not match this asset.'});
+  if(stages.indexOf(input.stage)>=stages.indexOf('registered') && !(input.mediaId||job.media_id)) throw new HTTPException(409,{message:'Registration requires an authoritative media receipt.'});
+  const registered=stages.indexOf(input.stage)>=stages.indexOf('registered');
+  if(!registered && input.mediaId) throw new HTTPException(409,{message:'A media ID requires registration.'});
+  if(registered) {
+    if(!job.sha256 || !job.object_key) throw new HTTPException(409,{message:'Missing upload identity.'});
+    const panel=await destination(env,job.panel_id);
+    const receipt=await externalJson(panel.url+'/api/v1/integrations/uploads/'+job.upload_id,{headers:{
+      authorization:'Bearer '+panel.token,'X-Nileframe-Installation':panel.installationId,'X-Nileframe-Generation':String(job.generation)}});
+    if(receipt.status!=='registered'||receipt.assetId!==job.asset_id||receipt.workId!==id||receipt.uploadId!==job.upload_id||
+       receipt.installationId!==panel.installationId||receipt.generation!==job.generation||receipt.declaredSha256!==job.sha256||
+       receipt.objectKey!==job.object_key||receipt.mediaId!==(job.media_id||input.mediaId)||
+       (input.stage==='completed' && receipt.processorStatus!=='ready'))
+      throw new HTTPException(409,{message:'Media Panel could not confirm this exact registration or processing state.'});
+    input.metadataRevision=receipt.metadataRevision;
+  }
+  if(input.totalBytes && (input.bytes??job.bytes)>input.totalBytes) throw new HTTPException(400,{message:'Progress exceeds the file size.'});
+  const statement=env.DB.prepare(`UPDATE jobs SET stage=?,status=?,bytes=max(bytes,?),total_bytes=coalesce(?,total_bytes),sha256=coalesce(sha256,?),
+    media_id=coalesce(media_id,?),object_key=coalesce(object_key,?),metadata_revision=coalesce(?,metadata_revision),updated_at=?
+    ,upload_input=coalesce(upload_input,?)
+    WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND status='running' AND stage=? AND media_id IS ? AND sha256 IS ? AND object_key IS ? AND (?!='completed' OR (metadata_version=? AND (metadata_version=metadata_synced_version OR (metadata_version=0 AND reference_code=''))))`)
+    .bind(input.stage,input.stage==='completed'?'completed':'running',input.bytes??0,input.totalBytes??null,input.sha256??null,input.mediaId??null,input.objectKey??null,
+      input.metadataRevision??null,now(),input.uploadInput?JSON.stringify(input.uploadInput):null,id,input.generation,job.claim_hash,now(),job.stage,job.media_id,job.sha256,job.object_key,input.stage,job.metadata_version);
+  const [result]=await env.DB.batch([statement,env.DB.prepare(`INSERT INTO events(job_id,kind,data,dedupe,created_at)
+    SELECT id,?,?,?,? FROM jobs WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND stage=?
+    ON CONFLICT(dedupe) DO NOTHING`).bind(input.stage,JSON.stringify({generation:input.generation,bytes:input.bytes,mediaId:input.mediaId}),id+':'+input.generation+':'+input.eventId,now(),id,input.generation,job.claim_hash,now(),input.stage)]);
+  if(!result.meta.changes) throw new HTTPException(409,{message:'The worker claim changed.'});
+}
+export async function controlJob(env: Env,id: string,operation: string) {
+  const row=await env.DB.prepare('SELECT * FROM jobs WHERE id=?').bind(id).first<Job>();
+  if(!row) throw new HTTPException(404,{message:'Job not found.'});
+  if(['completed','cancelled'].includes(row.status)) throw new HTTPException(409,{message:'This job is already finished.'});
+  let state: string;
+  if(operation==='cancel') state=row.status==='running'?'cancel_requested':'cancelled';
+  else if(operation==='pause') state=row.status==='running'?'pause_requested':'paused';
+  else if(operation==='retry' && ['failed','paused'].includes(row.status)) state='queued';
+  else throw new HTTPException(409,{message:'This operation is not available in the current state.'});
+  await env.DB.prepare(`UPDATE jobs SET status=?,available_at=?,error=NULL,attempts=CASE WHEN ?='queued' THEN 0 ELSE attempts END,
+    updated_at=? WHERE id=? AND status=?`).bind(state,now(),state,now(),id,row.status).run();
+  await appendEvent(env,id,operation,{},crypto.randomUUID());
+}

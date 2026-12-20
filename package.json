@@ -1,0 +1,13 @@
+{
+  "name": "nileframe-flow",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@10.20.0",
+  "scripts": {
+    "dev": "pnpm --filter @nileframe-flow/web dev",
+    "dev:api": "pnpm --filter @nileframe-flow/api dev",
+    "build": "pnpm --filter @nileframe-flow/web build && pnpm --filter @nileframe-flow/api build:pages",
+    "check": "pnpm -r --if-present check",
+    "test": "pnpm -r --if-present test"
+  }
+}

@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict';
+import {createHash,randomBytes,randomUUID} from 'node:crypto';
+import {spawn} from 'node:child_process';
+import {createRequire} from 'node:module';
+import {createServer as httpServer} from 'node:http';
+import {createServer as tcpServer} from 'node:net';
+import {once} from 'node:events';
+import {mkdir,readFile,writeFile,copyFile,cp,access} from 'node:fs/promises';
+import {dirname,join,resolve} from 'node:path';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),folder=join(root,'.runtime');
+const dashboardRoot=resolve(root,'../nileframe-dashboard'),panelRoot=join(folder,'media-panel');
+const dashboardRequire=createRequire(join(dashboardRoot,'package.json')),apiRequire=createRequire(join(root,'apps/api/package.json'));
+const {PGlite}=await import(pathToFileURL(dashboardRequire.resolve('@electric-sql/pglite')));
+const {PGLiteSocketServer}=await import(pathToFileURL(dashboardRequire.resolve('@electric-sql/pglite-socket')));
+const {encode}=await import(pathToFileURL(dashboardRequire.resolve('next-auth/jwt')));
+const {Miniflare}=await import(pathToFileURL(apiRequire.resolve('miniflare')));
+const secret=()=>randomBytes(32).toString('base64url'),hash=value=>createHash('sha256').update(value).digest('hex');
+const results=[],children=[],databases=[],sockets=[];let mf,storage;
+const keep=process.argv.includes('--keep');
+await mkdir(folder,{recursive:true});
+async function port(){const probe=tcpServer().listen(0,'127.0.0.1');await once(probe,'listening');const value=probe.address().port;await new Promise(resolve=>probe.close(resolve));return value;}
+async function database(){const db=new PGlite();databases.push(db);const socket=new PGLiteSocketServer({db,host:'127.0.0.1',port:0,maxConnections:10});await socket.start();sockets.push(socket);return {db,url:`postgres://sample:sample@${socket.getServerConn()}/postgres?sslmode=disable`};}
+function processRun(name,entry,args,options={}){
+  const child=spawn(entry,args,{windowsHide:true,stdio:['ignore','pipe','pipe'],...options});children.push(child);child.auditLog='';
+  const capture=chunk=>{child.auditLog=(child.auditLog+chunk).slice(-24000);};child.stdout.on('data',capture);child.stderr.on('data',capture);
+  child.done=once(child,'close').then(([code])=>code);return child;
+}
+async function waitHttp(url,child){const end=Date.now()+300000;while(Date.now()<end){if(child?.exitCode!==null&&child?.exitCode!==undefined)throw Error(child.auditLog);try{const response=await fetch(url,{redirect:'manual',signal:AbortSignal.timeout(20000)});if(response.status<500)return response;}catch{}await new Promise(resolve=>setTimeout(resolve,500));}throw Error('Server did not become ready: '+url+'\n'+(child?.auditLog??''));}
+async function expect(response,status){const text=await response.text();assert.equal(response.status,status,text.slice(0,1000));return text?JSON.parse(text):null;}
+async function scenario(name,run){const start=Date.now();await run();results.push({name,status:'passed',milliseconds:Date.now()-start});console.log('PASS '+name);}
+async function cleanup(){for(const child of children)if(child.exitCode===null)child.kill();await Promise.all(children.map(child=>child.done));await mf?.dispose();if(storage)await new Promise(resolve=>storage.close(resolve));for(const socket of sockets)await socket.stop();for(const db of databases)await db.close();}
+function formAction(html,values){const action=html.match(/name="(\$ACTION_ID_[^"]+)"/);assert.ok(action,'Expected a rendered native consent form');const form=new FormData();for(const [key,value] of Object.entries({...values,[action[1]]:''}))form.set(key,value);return form;}
+try{
+  await access(join(panelRoot,'.git'));
+  // The detached worktree has no .env file. Only integration files are copied;
+  // the other session's current playback changes remain in its own checkout.
+  for(const path of ['src/access/projects','app/api/v1/integrations','app/integrations'])await cp(resolve(root,'../media-panel',path),join(panelRoot,path),{recursive:true,force:true});
+  await copyFile(resolve(root,'../media-panel/src/access/uploads/jobs.ts'),join(panelRoot,'src/access/uploads/jobs.ts'));
+  await copyFile(resolve(root,'../media-panel/src/access/config.ts'),join(panelRoot,'src/access/config.ts'));
+  // Webpack also compiles instrumentation for edge. Keep the same Node-only
+  // runtime check in a shape Webpack can eliminate before bundling sharp.
+  const instrumentation=await readFile(resolve(root,'../media-panel/instrumentation.ts'),'utf8');
+  await writeFile(join(panelRoot,'instrumentation.ts'), instrumentation.replace("if (process.env.NEXT_RUNTIME !== 'nodejs') return;", "if (process.env.NEXT_RUNTIME === 'nodejs') {").trimEnd()+'\n}\n');
+  const panelRequire=createRequire(join(panelRoot,'package.json'));
+  const ffmpeg=panelRequire('ffmpeg-static'),ffprobe=panelRequire('ffprobe-static').path;
+  const sampleFile=join(folder,'sample.mp4');
+  const generator=processRun('sample-generator',ffmpeg,['-y','-f','lavfi','-i','color=c=0x377d69:s=320x180:r=24','-f','lavfi','-i','anullsrc=r=44100:cl=stereo','-t','2','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',sampleFile]);
+  assert.equal(await generator.done,0,generator.auditLog);
+  const sample=await readFile(sampleFile),objects=new Map();let puts=0;
+  const storagePort=await port(),storageOrigin=`http://127.0.0.1:${storagePort}`;
+  storage=httpServer(async(req,res)=>{try{
+    const url=new URL(req.url,storageOrigin),send=(status,value,headers={})=>{res.writeHead(status,{'Content-Type':'application/json',...headers});res.end(JSON.stringify(value));};
+    if(url.pathname==='/sample.mp4'){res.writeHead(200,{'Content-Type':'video/mp4','Content-Length':sample.length});return res.end(sample);}
+    if(url.pathname.startsWith('/put/')&&req.method==='PUT'){const chunks=[];for await(const chunk of req)chunks.push(chunk);const data=Buffer.concat(chunks),key=decodeURIComponent(url.pathname.slice(5));objects.set(key,data);puts++;res.writeHead(200,{ETag:'"'+createHash('md5').update(data).digest('hex')+'"'});return res.end();}
+    if(url.pathname.startsWith('/api/v1/storage/presigned-url/'))return send(200,{url:storageOrigin+'/put/'+encodeURIComponent(decodeURIComponent(url.pathname.slice('/api/v1/storage/presigned-url/'.length)))});
+    if(url.pathname==='/api/v1/storage/list')return send(200,{objects:[...objects].filter(([key])=>key.startsWith(url.searchParams.get('prefix')??'')).map(([fileName,data])=>({fileName,size:data.length,url:storageOrigin+'/files/sample/'+fileName,uploadedAt:new Date().toISOString()}))});
+    if(url.pathname==='/api/v1/storage/finalize')return send(200,{ok:true});
+    if(url.pathname.startsWith('/files/sample/')){const key=decodeURIComponent(url.pathname.slice('/files/sample/'.length)),data=objects.get(key);if(!data)return send(404,{error:'Not found'});res.writeHead(200,{'Content-Type':key.endsWith('.jpg')?'image/jpeg':'video/mp4','Content-Length':data.length});return res.end(data);}
+    return send(404,{error:'Storage fixture endpoint not implemented',path:url.pathname});
+  }catch{res.writeHead(500);res.end();}}).listen(storagePort,'127.0.0.1');await once(storage,'listening');
+  const hub=await database(),panel=await database();
+  const hubPort=await port(),panelPort=await port(),flowPort=keep?8795:await port();
+  const hubOrigin=`http://127.0.0.1:${hubPort}`,panelOrigin=`http://127.0.0.1:${panelPort}`,flowOrigin=`http://127.0.0.1:${flowPort}`;
+  const hubSecret=secret(),panelSecret=secret(),connector=secret(),processorSecret=secret(),installationId=randomUUID(),localId=randomUUID();
+  const hubProcess=processRun('dashboard',process.execPath,[join(dashboardRoot,'.next/standalone/server.js')],{cwd:dashboardRoot,env:{...process.env,NODE_ENV:'production',HOSTNAME:'127.0.0.1',PORT:String(hubPort),DATABASE_URL:hub.url,AUTH_URL:hubOrigin,AUTH_SECRET:hubSecret,AUTH_GOOGLE_ID:'',AUTH_GOOGLE_SECRET:'',AUTH_RESEND_KEY:''}});
+  await waitHttp(hubOrigin+'/setup',hubProcess);
+  const subject='email:flow-system-sample',email='flow-sample@example.test';
+  await hub.db.query(`INSERT INTO nileframe_access.directory_users(id,subject,email,name,email_verified) VALUES('flow-system-sample',$1,$2,'Sample administrator',now())`,[subject,email]);
+  await hub.db.query('INSERT INTO nileframe_access.operators(subject) VALUES($1)',[subject]);
+  await hub.db.query('INSERT INTO nileframe_access.installations(id,name,origin,credential_hash,last_sync) VALUES($1,$2,$3,$4,now())',[installationId,'Local sample Media Panel',panelOrigin,hash(connector)]);
+  await hub.db.query(`INSERT INTO nileframe_access.members(installation_id,local_id,name,email,role,status,methods,mfa_required,email_verified) VALUES($1,$2,'Sample administrator',$3,'superadmin','active','{}',false,true)`,[installationId,localId,email]);
+  const hubCookie='nileframe-dashboard.session-token='+await encode({secret:hubSecret,salt:'nileframe-dashboard.session-token',maxAge:3600,token:{sub:subject,email,sessionVersion:0}});
+  const env={SETUP_KEY:'sample-local-installation-key-2026',ENCRYPTION_KEY:randomBytes(32).toString('hex'),PUBLIC_ORIGIN:flowOrigin,NILEFRAME_DASHBOARD_URL:hubOrigin,ALLOW_LOOPBACK:'true'};
+  mf=new Miniflare({modules:true,script:(await readFile(join(root,'apps/api/dist/worker.mjs'),'utf8')).replace(/console.warn\("Flow request failed", (error\d*)\.name\)/,'console.warn("Flow request failed", $1.stack)'),compatibilityDate:'2026-08-06',port:flowPort,host:'127.0.0.1',d1Databases:['DB'],bindings:env,serviceBindings:{ASSETS:async request=>{
+    const path=new URL(request.url).pathname;
+    if(!/^\/[a-zA-Z0-9_./-]*$/.test(path)||path.includes('..')) return new Response(null,{status:404});
+    const ext=path.split('.').pop(),type={js:'text/javascript',css:'text/css',woff2:'font/woff2',svg:'image/svg+xml',ico:'image/x-icon',txt:'text/plain'}[ext]||'text/html';
+    try{return new Response(await readFile(join(root,'apps/web/out',path==='/'?'index.html':path)),{headers:{'Content-Type':type}});}
+    catch{return new Response(null,{status:404});}
+  }}});
+  await mf.ready;const flowDb=await mf.getD1Database('DB');
+  for(const sql of (await readFile(join(root,'apps/api/migrations/0001_initial.sql'),'utf8')).split(';').map(s=>s.trim()).filter(Boolean))await flowDb.prepare(sql).run();
+  let flowCookie='';
+  const flowCall=(path,data,method=data?'POST':'GET')=>fetch(flowOrigin+'/api'+path,{method,redirect:'manual',headers:{origin:flowOrigin,...(flowCookie?{cookie:flowCookie}:{}),...(data?{'Content-Type':'application/json'}:{})},body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(60000)});
+  await scenario('Flow unlock and environment-only Dashboard discovery',async()=>{const response=await flowCall('/setup',{key:env.SETUP_KEY});await expect(response,200);flowCookie=response.headers.get('set-cookie').split(';')[0];assert.equal((await expect(await flowCall('/settings'),200)).dashboard,hubOrigin);});
+  await scenario('Automatic project registration, real consent, and selected account connection',async()=>{
+    const start=await flowCall('/connect/start');assert.equal(start.status,302);const target=new URL(start.headers.get('location'));assert.equal(target.pathname,'/applications/connect');
+    const page=await fetch(target,{headers:{cookie:hubCookie}}),html=await page.text();assert.equal(page.status,200);
+    const approved=await fetch(target,{method:'POST',redirect:'manual',headers:{cookie:hubCookie,origin:hubOrigin},body:formAction(html,{...Object.fromEntries(target.searchParams),decision:'approve',panelMode:'all'})});
+    assert.equal(approved.status,303,(await approved.text()).slice(-1200));
+    const callback=await fetch(approved.headers.get('location'),{redirect:'manual',headers:{cookie:flowCookie}});assert.equal(callback.status,302,await callback.text());
+    const connections=await expect(await flowCall('/connections'),200);assert.equal(connections.panels.length,1);assert.equal(connections.panels[0].installation_id,installationId);
+  });
+  const connection=(await flowDb.prepare('SELECT * FROM connections').first()),settingsRow=await flowDb.prepare('SELECT value FROM settings WHERE id=1').first();
+  const encryptionKey=await crypto.subtle.importKey('raw',Buffer.from(env.ENCRYPTION_KEY,'hex'),{name:'AES-GCM'},false,['decrypt']);
+  async function decrypt(value,purpose){const [iv,data]=value.split('.');return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:Buffer.from(iv,'base64'),additionalData:new TextEncoder().encode(purpose)},encryptionKey,Buffer.from(data,'base64'))));}
+  const tokens=await decrypt(connection.tokens,'connection:'+connection.id),clientSettings=await decrypt(settingsRow.value,'settings');
+  const panelEnvironment={...process.env,NODE_PATH:join(panelRoot,'node_modules'),NODE_ENV:'development',NEXT_TELEMETRY_DISABLED:'1',DATABASE_URL:panel.url,POSTGRES_URL:panel.url,DISABLE_POSTGRES_SSL:'1',AUTH_URL:panelOrigin,AUTH_SECRET:panelSecret,NEXT_PUBLIC_DOMAIN:panelOrigin,
+    AUTH_GOOGLE_ID:'',AUTH_GOOGLE_SECRET:'',RESEND_API_KEY:'',TEXTLK_API_TOKEN:'',AUTOMATION_API_SECRET:'',NILEFRAME_DASHBOARD_URL:hubOrigin,NILEFRAME_ACCESS_INSTALLATION_ID:installationId,NILEFRAME_ACCESS_CONNECTOR_KEY:connector,
+    DRIVE_STORAGE_BASE_URL:storageOrigin+'/files',NEXT_PUBLIC_DRIVE_STORAGE_PROJECT_ID:'sample-project',NEXT_PUBLIC_DRIVE_STORAGE_BUCKET:'sample',DRIVE_STORAGE_API_KEY:'sample-storage-fixture-key',NEXT_PUBLIC_DRIVE_ENABLED:'1',NEXT_PUBLIC_R2_ENABLED:'0',
+    BACKEND_PROCESSOR_SHARED_SECRET:processorSecret,MEDIA_PANEL_LOCAL_AUTH_BYPASS:'0'};
+  const {createStore}=panelRequire('./configuration/store.cjs');
+  const store=createStore(async(sql,values)=>{const result=values?await panel.db.query(sql,values):(await panel.db.exec(sql)).at(-1);return {rows:result.rows??[],rowCount:result.affectedRows??result.rows?.length??0};},panelEnvironment);
+  await store.read();await panel.db.query('UPDATE panel_configuration SET completed_at=now() WHERE id');
+  await panel.db.exec(`CREATE TABLE processing_configuration(key text PRIMARY KEY,value text NOT NULL,updated_at timestamptz DEFAULT now());`);
+  for(const [key,value] of Object.entries({separateWorkerEnabled:'false',registrationEnabled:'false',processorSharedSecret:processorSecret,processorPollIntervalMs:'1000',processorIdleIntervalMs:'1000'}))await panel.db.query('INSERT INTO processing_configuration(key,value) VALUES($1,$2)',[key,value]);
+  // Isolate the approval page from the unrelated gallery, analytics and
+  // Google Fonts. Keep real authentication, page, server actions and API.
+  const layout=join(panelRoot,'app/layout.tsx');
+  if(process.argv.includes('--full-layout'))await copyFile(resolve(root,'../media-panel/app/layout.tsx'),layout);
+  else await writeFile(layout,'export default function Layout({children}:{children:React.ReactNode}){return <html><body>{children}</body></html>}');
+  const fixtureRoute=join(panelRoot,'app/api/fixture-ready');
+  await mkdir(fixtureRoute,{recursive:true});
+  await writeFile(join(fixtureRoute,'route.ts'), `import {ensureAuthTables} from '@/auth/users';
+    import {ensureWebSessionTables} from '@/auth/web-sessions';
+    export async function GET(){await ensureAuthTables();await ensureWebSessionTables();return Response.json({ready:true});}`);
+  const panelProcess=processRun('panel',process.execPath,[panelRequire.resolve('next/dist/bin/next'),'dev','--webpack','--hostname','127.0.0.1','--port',String(panelPort)],{cwd:panelRoot,env:panelEnvironment});
+  console.log('Waiting for sample Media Panel');await expect(await waitHttp(panelOrigin+'/api/fixture-ready',panelProcess),200);console.log('Panel schema ready');
+  // The isolated fixture initializes the normal local account schema. The fixture account
+  // is an active verified local superadmin; no production account is touched.
+  await panel.db.query(`INSERT INTO auth_users(id,name,email,role,status,email_verified) VALUES($1,'Sample administrator',$2,'superadmin','active',true)`,[localId,email]);
+  const webSessionId=randomUUID();
+  await panel.db.query("INSERT INTO auth_web_sessions(id,user_id,idle_expires_at,expires_at) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour')",[webSessionId,localId]);
+  const panelCookie='authjs.session-token='+await encode({secret:panelSecret,salt:'authjs.session-token',maxAge:3600,token:{sub:localId,id:localId,email,role:'superadmin',status:'active',sessionKind:'web',webSessionId}});
+  const panelHeaders={authorization:'Bearer '+tokens.access_token,'X-Nileframe-Installation':installationId,'X-Nileframe-Generation':'1'};
+  await scenario('Media Panel requires verified local project approval',async()=>{
+    const response=await fetch(panelOrigin+'/api/v1/integrations/session',{headers:panelHeaders});const value=await expect(response,428);assert.ok(value.approvalUrl);
+    const page=await fetch(value.approvalUrl,{redirect:'manual',headers:{cookie:panelCookie}}),html=await page.text();assert.equal(page.status,200,(page.headers.get("location")??"")+html.slice(-1000));
+    const approved=await fetch(value.approvalUrl,{method:'POST',redirect:'manual',headers:{cookie:panelCookie,origin:panelOrigin},body:formAction(html,{request:new URL(value.approvalUrl).searchParams.get('request')})});
+    assert.equal(approved.status,303,(await approved.text()).slice(-1000));
+    await expect(await fetch(panelOrigin+'/api/v1/integrations/session',{headers:panelHeaders}),200);
+  });
+  const accountId=randomUUID(),workerToken=secret();
+  await flowDb.prepare('INSERT INTO accounts(id,login,token,updated_at) VALUES(?,?,?,?)').bind(accountId,'local-sample-runner','not-a-real-github-token',Math.floor(Date.now()/1000)).run();
+  await flowDb.prepare('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,?,?)').bind(hash(workerToken),accountId,Math.floor(Date.now()/1000)+3600).run();
+  const selected=(await expect(await flowCall('/connections'),200)).panels[0];let job;
+  await scenario('Create an exact-asset sample download job',async()=>{job=(await expect(await flowCall('/jobs',{sourceUrl:storageOrigin+'/sample.mp4',title:'Synthetic sample video',referenceCode:'SAMPLE-001',panelId:selected.id}),201)).job;});
+  // Metadata providers are not contacted for a synthetic reference code.
+  await flowDb.prepare("UPDATE metadata_tasks SET status='no_match' WHERE job_id=?").bind(job.id).run();
+  const python=resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe');
+  async function runWorker(){const worker=processRun('download-worker',python,['-X','utf8',join(root,'workers/flow-worker.py'),'--once'],{cwd:root,env:{...process.env,FLOW_URL:flowOrigin,FLOW_WORKER_TOKEN:workerToken,FLOW_SAMPLE_MODE:'1',FLOW_DOWNLOAD_DIR:join(folder,'sample-downloads'),FLOW_MAX_SECONDS:'120'}});assert.equal(await worker.done,0,worker.auditLog);return worker.auditLog;}
+  await scenario('Actual worker file transfer and authoritative registration',async()=>{
+    await runWorker();const trace=await expect(await flowCall('/jobs/'+job.id),200);assert.ok(trace.job.media_id,JSON.stringify(trace));
+    const rows=await panel.db.query('SELECT * FROM media WHERE id=$1',[trace.job.media_id]);assert.equal(rows.rows.length,1);assert.equal(rows.rows[0].transcode_status,'pending');
+    const saved=objects.get(trace.job.object_key);assert.ok(saved);assert.equal(hash(saved),hash(sample));assert.equal(trace.job.sha256,hash(sample));job={...job,...trace.job};
+  });
+  await scenario('Lost registration response reconciles without another media row or upload',async()=>{
+    const before=puts;await flowDb.prepare("UPDATE jobs SET available_at=0 WHERE id=?").bind(job.id).run();await runWorker();assert.equal(puts,before);
+    assert.equal((await panel.db.query('SELECT count(*)::int AS total FROM media')).rows[0].total,1);
+    const receipt=await expect(await fetch(panelOrigin+'/api/v1/integrations/uploads/'+job.upload_id,{headers:panelHeaders}),200);assert.equal(receipt.mediaId,job.media_id);
+  });
+  await scenario('Flow metadata targets its media ID and preserves manual panel edits',async()=>{
+    await expect(await flowCall('/jobs/'+job.id+'/metadata/approve',{patch:{title:'Approved sample title',referenceCode:'SAMPLE-001',studio:'Sample studio',performers:['Sample performer'],tags:['sample'],categories:['Documentary']},provenance:{},projectData:{releaseDate:'2026-12-20'}}),200);
+    await flowDb.prepare('UPDATE jobs SET available_at=0 WHERE id=?').bind(job.id).run();await runWorker();
+    await panel.db.query("UPDATE media SET title='Manual panel title' WHERE id=$1",[job.media_id]);
+    await expect(await flowCall('/jobs/'+job.id+'/metadata/approve',{patch:{title:'Another provider title',studio:'Updated sample studio'},provenance:{},projectData:{}}),200);
+    await flowDb.prepare('UPDATE jobs SET available_at=0 WHERE id=?').bind(job.id).run();await runWorker();
+    const row=(await panel.db.query('SELECT title,studio,reference_code,transcode_status FROM media WHERE id=$1',[job.media_id])).rows[0];assert.equal(row.title,'Manual panel title');assert.equal(row.studio,'Updated sample studio');assert.equal(row.reference_code,'SAMPLE-001');
+    const trace=await expect(await flowCall('/jobs/'+job.id),200);assert.equal(trace.job.metadata_status,'conflict');
+  });
+  await writeFile(join(folder,'audit-results.json'),JSON.stringify({at:new Date().toISOString(),results,sample:{bytes:sample.length,sha256:hash(sample)},urls:{flow:flowOrigin,dashboard:hubOrigin,mediaPanel:panelOrigin},registration:{assetId:job.asset_id,uploadId:job.upload_id,mediaId:job.media_id},limits:['Storage is an isolated Drive API fixture. GitHub runners and external metadata websites are not contacted. Dedicated processing validation remains pending.']},null,2));
+  console.log('Audit results: .runtime/audit-results.json');
+  if(keep){
+    await writeFile(join(folder,'preview.json'),JSON.stringify({flow:flowOrigin,dashboard:hubOrigin,mediaPanel:panelOrigin,sampleMode:true,pid:process.pid},null,2));
+    console.log('Local sample preview: '+flowOrigin);console.log('Dashboard: '+hubOrigin);console.log('Media Panel: '+panelOrigin);
+    process.on('SIGINT',async()=>{await cleanup();process.exit(0);});process.on('SIGTERM',async()=>{await cleanup();process.exit(0);});
+  }else await cleanup();
+}catch(error){
+  for(const [index,child]of children.entries())if(child.auditLog)await writeFile(join(folder,`audit-child-${index}.log`),child.auditLog);
+  await writeFile(join(folder,'audit-failure.txt'),String(error?.stack??error));
+  console.error(String(error?.message??error).slice(0,2500));await cleanup();process.exitCode=1;
+}
