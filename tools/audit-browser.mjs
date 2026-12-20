@@ -1,0 +1,55 @@
+import {createRequire} from 'node:module';
+import {randomBytes} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+import {readFile} from 'node:fs/promises';
+const {chromium}=createRequire(new URL('../.runtime/browser-tests/package.json',import.meta.url))('playwright-core');
+const ffmpeg=createRequire(new URL('../../media-panel/package.json',import.meta.url))('ffmpeg-static');
+const preview=JSON.parse(await readFile('.runtime/preview.json','utf8'));
+if(!preview.sampleMode||preview.flow!=='http://127.0.0.1:8795')throw Error('Start the isolated sample audit with --keep.');
+execFileSync(ffmpeg,['-loglevel','error','-y','-f','lavfi','-i','color=c=0x'+randomBytes(3).toString('hex')+':s=320x180:r=24','-t','1','-c:v','libx264','-pix_fmt','yuv420p','.runtime/browser.mp4'],{windowsHide:true});
+import assert from 'node:assert/strict';
+const browser=await chromium.launch({channel:'chrome',headless:true});
+try{
+const page=await browser.newPage({viewport:{width:1366,height:920}});
+const errors=[];
+page.on('pageerror',e=>errors.push(e.message));
+page.setDefaultTimeout(30000);
+await page.goto('http://127.0.0.1:8795/');
+await page.getByLabel('Installation key').fill('sample-local-installation-key-2026');
+await page.getByRole('button',{name:'Unlock workspace'}).click();
+await page.getByRole('button',{name:'New transfer'}).first().waitFor();
+console.log('Unlocked');
+await page.getByText('Synthetic sample video',{exact:true}).first().waitFor();
+await page.evaluate(()=>document.fonts.ready);
+await page.waitForTimeout(1200);
+console.log('Font',await page.locator('body').evaluate(el=>getComputedStyle(el).fontFamily));
+assert.equal(await page.locator('main').count(),1);
+
+await page.screenshot({path:'.runtime/overview.png'});
+for(const view of ['Transfers','Watchers','Metadata','Workers','Connections','Settings']){
+ await page.getByText(view,{exact:true}).first().click();
+ await page.getByRole('heading',{name:view,exact:true}).first().waitFor();
+}
+await page.getByRole('button',{name:'New transfer'}).first().click();
+await page.getByRole('button',{name:'Local file'}).click();
+await page.locator('input[type=file]').waitFor();
+await page.locator('input[type=file]').setInputFiles('.runtime/browser.mp4');
+await page.locator('#video-title').fill('Browser sample');
+const result=page.waitForResponse(r=>r.url().endsWith('/completion')&&r.request().method()==='POST');
+await page.getByRole('button',{name:'Upload file'}).click();
+const completed=await result;
+assert.equal(completed.status(),200);
+console.log('Browser upload',await completed.text());
+await page.getByRole('dialog').waitFor({state:'hidden'});
+await page.getByText('Metadata',{exact:true}).first().click();
+await page.getByRole('listitem').filter({hasText:'SAMPLE-001'}).getByRole('button',{name:'Review'}).click();
+await page.getByText(/Panel edit preserved/).waitFor();
+console.log('Conflict visible');
+await page.keyboard.press('Escape');
+
+await page.setViewportSize({width:390,height:844});
+await page.waitForTimeout(600);
+await page.getByText('SAMPLE-001',{exact:true}).first().scrollIntoViewIfNeeded();await page.screenshot({path:'.runtime/mobile.png'});
+assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390);
+assert.deepEqual(errors,[]);
+}finally{await browser.close();}

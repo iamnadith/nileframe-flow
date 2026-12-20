@@ -11,3 +11,5 @@ Nileframe Dashboard is the connection hub for web, desktop, and mobile projects 
 Flow owns source lookup, editorial approval and synchronization. Media Panel registers and processes the source. An identical release code never authorizes writing to a different upload. The integration uses the installation, project, job, asset, upload and media identifiers to preserve that distinction.
 
 See the [connectivity guide](docs/connectivity.md) for account enrollment, consent, upload grants, registration and metadata synchronization.
+
+Run the [local integration audit](docs/audit.md) to exercise Dashboard consent, media registration, processor readiness and metadata conflict handling with generated test files.

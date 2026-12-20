@@ -55,5 +55,33 @@ export function WorkersView({onChange}:{onChange:()=>void}){
   async function connect(event:FormEvent<HTMLFormElement>){event.preventDefault();setBusy(true);const element=event.currentTarget,form=new FormData(element);if(await action('/github/accounts',{token:form.get('token')})){element.reset();refresh();onChange();}setBusy(false);}
   return <div className="flex flex-col gap-5"><div className="grid gap-4 md:grid-cols-2">{data?.accounts.map(account=><Card key={account.id}><CardHeader><CardTitle className="flex items-center gap-2"><Github className="size-4" />{account.login}</CardTitle><CardDescription>{account.repository||'No worker repository provisioned'}</CardDescription><CardAction><Status value={account.state} /></CardAction></CardHeader><CardContent><p className="text-xs leading-relaxed text-muted-foreground">Dedicated repository. Finite runs. Progress and receipts persist between runs.</p></CardContent><CardFooter className="flex-wrap gap-2"><Button variant="outline" size="sm" onClick={async()=>{await action('/github/accounts/'+account.id+'/provision',{});refresh();onChange();}}>Provision / sync</Button><Button size="sm" disabled={!account.repository} onClick={()=>action('/github/accounts/'+account.id+'/dispatch',{})}><Play data-icon="inline-start" />Start worker</Button><Button variant="ghost" size="sm" onClick={async()=>{await action('/github/accounts/'+account.id+'/control',{enabled:!account.enabled});refresh();}}>{account.enabled?'Disable':'Enable'}</Button></CardFooter></Card>)}</div><Card><CardHeader><CardTitle>Connect a GitHub account</CardTitle><CardDescription>Add multiple accounts, each with its own repository and capacity.</CardDescription></CardHeader><CardContent><form id="connect-github" onSubmit={connect}><FieldGroup><Field><FieldLabel htmlFor="github-token">GitHub access token</FieldLabel><Input id="github-token" name="token" type="password" required autoComplete="off" /><FieldDescription>Needs repository and workflow management access. Tokens are encrypted on the server and never returned to the browser.</FieldDescription></Field></FieldGroup></form></CardContent><CardFooter><Button form="connect-github" disabled={busy}><Github data-icon="inline-start" />Connect account</Button></CardFooter></Card></div>;
 }
-export function MetadataView({jobs,onTrace,onChange}:{jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void}){return <Card><CardHeader><CardTitle>Reference & provenance</CardTitle><CardDescription>Review exact matches and preserve independent panel edits.</CardDescription><CardAction><Fingerprint className="size-5 text-muted-foreground" /></CardAction></CardHeader><CardContent>{!jobs.length?<Blank title="Your metadata library starts here" description="Add a reference code to a transfer. Provider matches stay attached to that exact asset." icon={Fingerprint} />:<Table><TableHeader><TableRow><TableHead>Media</TableHead><TableHead>Reference</TableHead><TableHead>Action</TableHead></TableRow></TableHeader><TableBody>{jobs.map(job=><TableRow key={job.id}><TableCell><button className="text-left font-medium" onClick={()=>onTrace(job.id)}>{job.title}</button></TableCell><TableCell><code>{job.reference_code||'—'}</code></TableCell><TableCell><Button variant="outline" size="sm" disabled={!job.reference_code} onClick={async()=>{await action('/jobs/'+job.id+'/metadata/enrich',{});onChange();}}><Sparkles data-icon="inline-start" />Find metadata</Button><MetadataReview job={job} onChange={onChange}/></TableCell></TableRow>)}</TableBody></Table>}</CardContent><CardFooter><p className="text-xs text-muted-foreground">Reference codes identify releases. Upload and media IDs identify exact files.</p></CardFooter></Card>;}
+export function MetadataView({jobs,onTrace,onChange}:{jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void}){
+  return <Card>
+    <CardHeader>
+      <CardTitle>Reference & provenance</CardTitle>
+      <CardDescription>Review exact matches and preserve independent panel edits.</CardDescription>
+      <CardAction><Fingerprint className="size-5 text-muted-foreground" /></CardAction>
+    </CardHeader>
+    <CardContent>
+      {!jobs.length?<Blank title="Your metadata library starts here" description="Add a reference code to a transfer. Provider matches stay attached to that exact asset." icon={Fingerprint} />:
+        <ul className="divide-y">
+          {jobs.map(job=><li key={job.id} className="grid min-w-0 items-center gap-3 py-4 first:pt-0 sm:grid-cols-[minmax(0,1fr)_auto]">
+            <div className="min-w-0">
+              <button className="block max-w-full truncate text-left text-sm font-medium hover:underline" onClick={()=>onTrace(job.id)}>{job.title}</button>
+              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                {job.reference_code&&<code className="break-all text-foreground">{job.reference_code}</code>}
+                <span>{job.media_id?'Media '+job.media_id:'Asset '+job.asset_id.slice(0,8)}</span>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {job.reference_code&&<Button variant="outline" size="sm" onClick={async()=>{await action('/jobs/'+job.id+'/metadata/enrich',{});onChange();}}><Sparkles data-icon="inline-start" />Find metadata</Button>}
+              <MetadataReview job={job} onChange={onChange}/>
+            </div>
+          </li>)}
+        </ul>}
+    </CardContent>
+    <CardFooter><p className="text-xs text-muted-foreground">Reference codes identify releases. Upload and media IDs identify exact files.</p></CardFooter>
+  </Card>;
+}
+
 export function SettingsView(){const {data}=useResource<{dashboard:string;callbackUrl:string}>('/settings');return <Card><CardHeader><CardTitle>Universal connectivity</CardTitle><CardDescription>One Dashboard URL, configured on the server.</CardDescription></CardHeader><CardContent className="flex flex-col gap-5"><FieldGroup><Field><FieldLabel>Dashboard URL</FieldLabel><Input readOnly value={data?.dashboard??''} /><FieldDescription>Set NILEFRAME_DASHBOARD_URL in the environment. To change domains, update it and reconnect.</FieldDescription></Field><Field><FieldLabel>Flow callback</FieldLabel><Input readOnly value={data?.callbackUrl??''} /><FieldDescription>Registered automatically during approval.</FieldDescription></Field></FieldGroup><Alert><Database /><AlertTitle>Persistent records</AlertTitle><AlertDescription>Back up your D1 database and ENCRYPTION_KEY together.</AlertDescription></Alert></CardContent><CardFooter><Button variant="outline" onClick={async()=>{if(await action('/logout',{}))location.reload();}}>Lock workspace</Button></CardFooter></Card>;}

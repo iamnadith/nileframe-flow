@@ -1,4 +1,4 @@
-﻿"""Offline contract tests for the same Python source distributed to runners."""
+"""Offline contract tests for the same Python source distributed to runners."""
 import importlib.util
 from pathlib import Path
 import unittest
@@ -40,6 +40,43 @@ class MetadataContract(unittest.TestCase):
         with patch.object(runner, 'public_html', return_value=sample):
             self.assertIsNone(runner.published_date({'url':'https://example.test/'},object()))
         self.assertEqual(runner.parse_date('2026-06-01T05:30:00+05:30'),runner.parse_date('2026-06-01'))
+
+class UavContract(unittest.TestCase):
+    def test_latest_feeds_report_dates_and_codes(self):
+        from uav_downloader.apps.watch_categories import SITES
+        from tempfile import TemporaryDirectory
+        for provider,config in SITES.items():
+            with self.subTest(provider=provider), TemporaryDirectory() as root:
+                worker=runner.Worker('https://flow.example.test','fixture',root)
+                reports=[]
+                worker.api=lambda path,data:reports.append(data)
+                row={'title':'Sample ABC-001','date':'2026-06-01','url':'https://jable.tv/videos/abc-001/'}
+                with patch.object(config['browser'],'fetch_page',return_value=[row]):
+                    worker.scan({'provider':provider,'category':'latest','baseline':0,'claimToken':'test','id':'sample'})
+                self.assertNotIn('error',reports[-1])
+                self.assertTrue(reports[-1]['complete'])
+                self.assertEqual(reports[0]['items'][0]['referenceCode'],'ABC-001')
+                self.assertEqual(reports[0]['items'][0]['publishedAt'],runner.parse_date(row['date']))
+
+    def test_worker_invokes_uav_queue_and_uses_exact_output(self):
+        from tempfile import TemporaryDirectory
+        from uav_downloader.web import queue
+        import threading
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            worker.api=lambda *args:None
+            class SampleSite:
+                _dest_folder=root
+                _temp_folder=str(Path(root)/'temp')
+                def is_url_vaildate(self):return True
+                def start_download(self):
+                    (Path(root)/'sample.mp4').write_bytes(b'synthetic fixture')
+                    return True
+            with patch.object(queue.sites,'CreateSite',return_value=SampleSite()) as adapter:
+                job={'id':'test','stage':'queued','source_url':'https://jable.tv/videos/abc-001/','quality':'highest','generation':1,'claimToken':'test'}
+                output=worker.download(job,Path(root),threading.Event())
+                self.assertEqual(output.read_bytes(),b'synthetic fixture')
+                adapter.assert_called_once()
 
 if __name__ == '__main__':
     unittest.main()

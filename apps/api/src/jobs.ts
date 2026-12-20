@@ -4,7 +4,7 @@ import type { Env, Job } from './types';
 import { destination } from './connections';
 import { digest, now, random, externalJson } from './security';
 
-const hosts=['jable.tv','supjav.com','missav.ws','missav.ai','missav.com','hanime1.me','www.hanime1.me','huangguoai.com','www.huangguoai.com'];
+const hosts=['jable.tv','fs1.app','jablet.com','jablet.tv','supjav.com','missav.ws','missav.ai','missav.live','missav123.com','www.missav.ws','www.missav.ai','www.missav.live','www.missav123.com','hanime1.me','www.hanime1.me','huangguoai.com','www.huangguoai.com'];
 export const jobInput=z.object({sourceUrl:z.string().url().max(2048),panelId:z.string().min(1).max(200),title:z.string().trim().min(1).max(200),
   referenceCode:z.string().trim().max(255).default(''),quality:z.enum(['highest','1080','720','480','360','lowest']).default('highest')});
 export function sourceUrl(value: string, env: Env) {

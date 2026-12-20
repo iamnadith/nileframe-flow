@@ -5,15 +5,13 @@ import {createRequire} from 'node:module';
 import {createServer as httpServer} from 'node:http';
 import {createServer as tcpServer} from 'node:net';
 import {once} from 'node:events';
-import {mkdir,readFile,writeFile,copyFile,cp,access} from 'node:fs/promises';
+import {mkdir,readFile,writeFile,copyFile,cp,access,unlink} from 'node:fs/promises';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),folder=join(root,'.runtime');
 const dashboardRoot=resolve(root,'../nileframe-dashboard'),panelRoot=join(folder,'media-panel');
 const dashboardRequire=createRequire(join(dashboardRoot,'package.json')),apiRequire=createRequire(join(root,'apps/api/package.json'));
-const {PGlite}=await import(pathToFileURL(dashboardRequire.resolve('@electric-sql/pglite')));
-const {PGLiteSocketServer}=await import(pathToFileURL(dashboardRequire.resolve('@electric-sql/pglite-socket')));
 const {encode}=await import(pathToFileURL(dashboardRequire.resolve('next-auth/jwt')));
 const {Miniflare}=await import(pathToFileURL(apiRequire.resolve('miniflare')));
 const secret=()=>randomBytes(32).toString('base64url'),hash=value=>createHash('sha256').update(value).digest('hex');
@@ -21,7 +19,39 @@ const results=[],children=[],databases=[],sockets=[];let mf,storage;
 const keep=process.argv.includes('--keep');
 await mkdir(folder,{recursive:true});
 async function port(){const probe=tcpServer().listen(0,'127.0.0.1');await once(probe,'listening');const value=probe.address().port;await new Promise(resolve=>probe.close(resolve));return value;}
-async function database(){const db=new PGlite();databases.push(db);const socket=new PGLiteSocketServer({db,host:'127.0.0.1',port:0,maxConnections:10});await socket.start();sockets.push(socket);return {db,url:`postgres://sample:sample@${socket.getServerConn()}/postgres?sslmode=disable`};}
+// The storage gateway reads runtime settings during upload transactions.
+// Use a real multi-connection PostgreSQL cluster for the HTTP audit.
+const pgBin=process.env.FLOW_PG_BIN||join(folder,'pg-tools/node_modules/@embedded-postgres/windows-x64/native/bin');
+const cluster=join(process.env.FLOW_AUDIT_CACHE||folder,'pg-'+randomUUID());
+let pgPort,pgPassword,started=false;
+async function pgTool(name,args){
+  if(name==='pg_ctl'){
+    const proc=spawn(join(pgBin,process.platform==='win32'?'pg_ctl.exe':'pg_ctl'),args,{stdio:'ignore',windowsHide:true});
+    const [code]=await once(proc,'exit');if(code!==0)throw Error('PostgreSQL control failed. Check the isolated cluster log.');
+    return;
+  }
+  const command=processRun(name,join(pgBin,name+(process.platform==='win32'?'.exe':'')),args);
+  if(await command.done!==0)throw Error(command.auditLog);
+}
+async function database(){
+  const {Pool}=dashboardRequire('pg');
+  if(!started){
+    pgPort=await port();pgPassword=secret();
+    const passwordFile=cluster+'.pw';
+    await writeFile(passwordFile,pgPassword+'\n',{mode:0o600,flag:'wx'});
+    try{await pgTool('initdb',['-D',cluster,'-U','sample','--auth=scram-sha-256','--pwfile='+passwordFile,'-E','UTF8','--locale=C','--no-sync']);}
+    finally{await unlink(passwordFile);}
+    await pgTool('pg_ctl',['-D',cluster,'-o','-h 127.0.0.1 -p '+pgPort+' -c shared_buffers=16MB -c max_connections=40','-l',join(cluster,'audit.log'),'-w','start']);
+    started=true;
+  }
+  const base='postgres://sample:'+pgPassword+'@127.0.0.1:'+pgPort+'/';
+  const name=databases.length?'sample_panel':'sample_hub';
+  const admin=new Pool({connectionString:base+'postgres'});
+  try{await admin.query('CREATE DATABASE '+name);}finally{await admin.end();}
+  const url=base+name+'?sslmode=disable',pool=new Pool({connectionString:url,max:3});
+  const db={query:(...args)=>pool.query(...args),exec:async sql=>[await pool.query(sql)].flat(),close:()=>pool.end()};
+  databases.push(db);return {db,url};
+}
 function processRun(name,entry,args,options={}){
   const child=spawn(entry,args,{windowsHide:true,stdio:['ignore','pipe','pipe'],...options});children.push(child);child.auditLog='';
   const capture=chunk=>{child.auditLog=(child.auditLog+chunk).slice(-24000);};child.stdout.on('data',capture);child.stderr.on('data',capture);
@@ -30,7 +60,7 @@ function processRun(name,entry,args,options={}){
 async function waitHttp(url,child){const end=Date.now()+300000;while(Date.now()<end){if(child?.exitCode!==null&&child?.exitCode!==undefined)throw Error(child.auditLog);try{const response=await fetch(url,{redirect:'manual',signal:AbortSignal.timeout(20000)});if(response.status<500)return response;}catch{}await new Promise(resolve=>setTimeout(resolve,500));}throw Error('Server did not become ready: '+url+'\n'+(child?.auditLog??''));}
 async function expect(response,status){const text=await response.text();assert.equal(response.status,status,text.slice(0,1000));return text?JSON.parse(text):null;}
 async function scenario(name,run){const start=Date.now();await run();results.push({name,status:'passed',milliseconds:Date.now()-start});console.log('PASS '+name);}
-async function cleanup(){for(const child of children)if(child.exitCode===null)child.kill();await Promise.all(children.map(child=>child.done));await mf?.dispose();if(storage)await new Promise(resolve=>storage.close(resolve));for(const socket of sockets)await socket.stop();for(const db of databases)await db.close();}
+async function cleanup(){for(const child of children)if(child.exitCode===null)child.kill();await Promise.all(children.map(child=>child.done));await mf?.dispose();if(storage)await new Promise(resolve=>storage.close(resolve));for(const socket of sockets)await socket.stop();for(const db of databases)await db.close();if(started)await pgTool('pg_ctl',['-D',cluster,'-m','fast','-w','stop']);}
 function formAction(html,values){const action=html.match(/name="(\$ACTION_ID_[^"]+)"/);assert.ok(action,'Expected a rendered native consent form');const form=new FormData();for(const [key,value] of Object.entries({...values,[action[1]]:''}))form.set(key,value);return form;}
 try{
   await access(join(panelRoot,'.git'));
@@ -48,10 +78,43 @@ try{
   const sampleFile=join(folder,'sample.mp4');
   const generator=processRun('sample-generator',ffmpeg,['-y','-f','lavfi','-i','color=c=0x377d69:s=320x180:r=24','-f','lavfi','-i','anullsrc=r=44100:cl=stereo','-t','2','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',sampleFile]);
   assert.equal(await generator.done,0,generator.auditLog);
-  const sample=await readFile(sampleFile),objects=new Map();let puts=0;
+  const sample=await readFile(sampleFile),objects=new Map(),multipart=new Map();let puts=0;
   const storagePort=await port(),storageOrigin=`http://127.0.0.1:${storagePort}`;
   storage=httpServer(async(req,res)=>{try{
     const url=new URL(req.url,storageOrigin),send=(status,value,headers={})=>{res.writeHead(status,{'Content-Type':'application/json',...headers});res.end(JSON.stringify(value));};
+    res.setHeader('Access-Control-Allow-Origin','http://127.0.0.1:8795');
+    res.setHeader('Access-Control-Allow-Methods','GET, PUT, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers','Content-Type, Content-MD5');
+    res.setHeader('Access-Control-Expose-Headers','ETag');
+    if(req.method==='OPTIONS'){res.writeHead(204);return res.end();}
+    const read=async()=>{const chunks=[];for await(const chunk of req)chunks.push(chunk);return Buffer.concat(chunks);};
+    if(url.pathname==='/api/v1/files/download'){
+      const key=url.searchParams.get('key');
+      return objects.has(key)?send(200,{url:storageOrigin+'/files/sample/'+encodeURIComponent(key)}):send(404,{error:'Missing source'});
+    }
+    if(url.pathname.startsWith('/api/v1/storage/object/')){
+      const key=decodeURIComponent(url.pathname.slice('/api/v1/storage/object/'.length));
+      if(req.method==='HEAD'){res.writeHead(405);return res.end();}
+      if(req.method==='PUT'){objects.set(key,await read());puts++;return send(200,{ok:true});}
+      if(req.method==='DELETE'){objects.delete(key);return send(200,{ok:true});}
+    }
+    if(url.pathname==='/api/v1/storage/multipart'){
+      const {action,key,uploadId,partNumber,parts}=JSON.parse((await read()).toString());
+      if(action==='start'){const id=randomUUID();multipart.set(id,{key,parts:new Map()});return send(200,{uploadId:id});}
+      const state=multipart.get(uploadId);
+      if(!state||state.key!==key)return send(409,{error:'Upload mismatch'});
+      if(action==='part')return send(200,{url:storageOrigin+'/part/'+uploadId+'/'+partNumber});
+      if(action==='complete'){
+        const chunks=parts.map(p=>state.parts.get(p.partNumber));
+        if(chunks.some((chunk,i)=>!chunk||chunk.etag!==parts[i].etag))return send(409,{error:'Invalid part'});
+        objects.set(key,Buffer.concat(chunks.map(chunk=>chunk.data)));
+      }
+      multipart.delete(uploadId);return send(200,{ok:true});
+    }
+    if(url.pathname.startsWith('/part/')&&req.method==='PUT'){
+      const [,,id,part]=url.pathname.split('/'),data=await read(),etag='"'+createHash('md5').update(data).digest('hex')+'"';
+      multipart.get(id).parts.set(Number(part),{data,etag});puts++;res.writeHead(200,{ETag:etag});return res.end();
+    }
     if(url.pathname==='/sample.mp4'){res.writeHead(200,{'Content-Type':'video/mp4','Content-Length':sample.length});return res.end(sample);}
     if(url.pathname.startsWith('/put/')&&req.method==='PUT'){const chunks=[];for await(const chunk of req)chunks.push(chunk);const data=Buffer.concat(chunks),key=decodeURIComponent(url.pathname.slice(5));objects.set(key,data);puts++;res.writeHead(200,{ETag:'"'+createHash('md5').update(data).digest('hex')+'"'});return res.end();}
     if(url.pathname.startsWith('/api/v1/storage/presigned-url/'))return send(200,{url:storageOrigin+'/put/'+encodeURIComponent(decodeURIComponent(url.pathname.slice('/api/v1/storage/presigned-url/'.length)))});
