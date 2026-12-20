@@ -1,17 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { Miniflare } from 'miniflare';
+import { connect, database } from '../src/database';
 import { app } from '../src/index';
 import { digest, now, seal } from '../src/security';
 import type { Env } from '../src/types';
 
-test('durable queue, authorization and recovery with isolated D1 sample data',async t=>{
-  const mf=new Miniflare({modules:true,script:'export default {fetch(){return new Response("fixture")}}',compatibilityDate:'2026-08-06',d1Databases:['DB']});
-  t.after(()=>mf.dispose());
-  const db=await mf.getD1Database('DB');
-  const migration=await readFile(new URL('../migrations/0001_initial.sql',import.meta.url),'utf8');
-  for(const sql of migration.split(';').map(s=>s.trim()).filter(Boolean)) await db.prepare(sql).run();
+test('durable queue, authorization and recovery with isolated PostgreSQL sample data',async t=>{
+  assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to a disposable PostgreSQL database.');
+  const url=new URL(process.env.TEST_DATABASE_URL);
+  const admin=connect(url.href);
+  const schema='test_'+crypto.randomUUID().replaceAll('-','');
+  await admin`CREATE SCHEMA ${admin(schema)}`;
+  url.searchParams.set('search_path',schema);
+  const db=database(url.href,12);
+  const migrationClient=connect(url.href);
+  t.after(async()=>{
+    await db.close();
+    await migrationClient.end();
+    await admin`DROP SCHEMA ${admin(schema)} CASCADE`;
+    await admin.end();
+  });
+  assert.equal(await db.prepare('SELECT current_schema() AS name').first('name'),schema);
+  await migrationClient.unsafe(await readFile(new URL('../migrations/0001_initial.sql',import.meta.url),'utf8')).simple();
+  await t.test('a failed batch rolls back all writes',async()=>{
+    await assert.rejects(db.batch([db.prepare("INSERT INTO sessions VALUES('rollback',1)"),db.prepare("INSERT INTO sessions VALUES('rollback',2)")]));
+    assert.equal(await db.prepare("SELECT * FROM sessions WHERE hash='rollback'").first(),null);
+  });
   const env={DB:db,SETUP_KEY:'sample-setup-key-which-is-at-least-32-characters',ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test',ALLOW_LOOPBACK:'true',NILEFRAME_DASHBOARD_URL:'https://dashboard.example.test'} as unknown as Env;
   let cookie='';
   const call=(path:string,data?:unknown,token?:string,method=data?'POST':'GET')=>app.request('https://flow.example.test/api'+path,{method,headers:{origin:env.PUBLIC_ORIGIN,...(cookie?{cookie}:{}),...(data?{'Content-Type':'application/json'}:{}),...(token?{authorization:'Bearer '+token}:{})},body:data?JSON.stringify(data):undefined},env);
@@ -24,7 +39,7 @@ test('durable queue, authorization and recovery with isolated D1 sample data',as
     const settings=await expect(await call('/settings'),200);assert.equal(settings.dashboard,env.NILEFRAME_DASHBOARD_URL);assert.equal(settings.configuredByEnvironment,true);assert.equal(settings.clientId,'');
     await expect(await app.request(env.PUBLIC_ORIGIN+'/api/jobs',{method:'POST',headers:{cookie,'Content-Type':'application/json'},body:'{}'},env),403);
   });
-  await db.prepare('INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES(?,?,?,?,?,?)').bind('connection',env.NILEFRAME_DASHBOARD_URL,'sample-subject','Sample account',await seal(env,{access_token:'sample-access',refresh_token:'sample-refresh'},'connection:connection'),now()+3600).run();
+  await db.prepare('INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES(?,?,?,?,?,?)').bind('connection',env.NILEFRAME_DASHBOARD_URL!,'sample-subject','Sample account',await seal(env,{access_token:'sample-access',refresh_token:'sample-refresh'},'connection:connection'),now()+3600).run();
   await db.prepare('INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES(?,?,?,?,?,?)').bind('panel','connection','Sample panel','https://panel.example.test',crypto.randomUUID(),'admin').run();
   await db.prepare('INSERT INTO accounts(id,login,token,updated_at) VALUES(?,?,?,?)').bind('account','sample-github','not-a-real-token',now()).run();
   const workerToken='w'.repeat(43);await db.prepare('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,?,?)').bind(await digest(workerToken),'account',now()+3600).run();
@@ -40,6 +55,23 @@ test('durable queue, authorization and recovery with isolated D1 sample data',as
     const alternate=(await expect(await call('/jobs',{...input,sourceUrl:'https://jable.tv/videos/sample-001-version-b/'}),201)).job;
     assert.notEqual(alternate.asset_id,job.asset_id);assert.notEqual(alternate.upload_id,job.upload_id);
     await expect(await call('/jobs/'+alternate.id+'/control',{operation:'pause'}),200);
+  });
+  await t.test('new connections recover exact upload identity and 8 GiB counters',async()=>{
+    const bytes=8*1024**3;
+    const writer=database(url.href);
+    try{
+      await writer.prepare('UPDATE jobs SET bytes=?,total_bytes=? WHERE id=?').bind(bytes,bytes,job.id).run();
+    }finally{await writer.close();}
+    const reader=database(url.href);
+    try{
+      const row=await reader.prepare('SELECT asset_id,upload_id,total_bytes FROM jobs WHERE id=?').bind(job.id).first();
+      assert.deepEqual(row,{asset_id:job.asset_id,upload_id:job.upload_id,total_bytes:bytes});
+      const overview=await expect(await call('/overview'),200);
+      assert.equal(overview.counts.find((item:{status:string})=>item.status==='queued').bytes,bytes);
+    }finally{
+      await reader.close();
+      await db.prepare('UPDATE jobs SET bytes=0,total_bytes=NULL WHERE id=?').bind(job.id).run();
+    }
   });
   await t.test('competing workers cannot claim the same job; browser credentials cannot act as workers',async()=>{
     await expect(await call('/worker/claim',{workerId:'unauthorized'}),401);

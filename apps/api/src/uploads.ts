@@ -49,7 +49,7 @@ uploadRoutes.post('/uploads',async c=>{
   await destination(c.env,input.panelId);
   const job=await c.env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,kind,status,stage,generation,total_bytes,sha256,upload_input,available_at,created_at,updated_at)
     VALUES(?,?,?,?,'','original',?,?,?,'file','manual_upload','uploading',1,?,?,?,?,?,?)
-    ON CONFLICT(source_key,quality,panel_id) DO UPDATE SET generation=generation+1,updated_at=excluded.updated_at
+    ON CONFLICT(source_key,quality,panel_id) DO UPDATE SET generation=jobs.generation+1,updated_at=excluded.updated_at
     WHERE jobs.status='manual_upload' AND jobs.reference_code=excluded.reference_code AND jobs.title=excluded.title RETURNING *`)
     .bind(id,crypto.randomUUID(),uploadId,input.sha256,input.title,input.referenceCode,input.panelId,input.size,input.sha256,JSON.stringify(spec),now(),now(),now()).first<FileJob>();
   if(!job)throw new HTTPException(409,{message:'This file already exists on this destination. Check Transfers or resume with the original title and code.'});

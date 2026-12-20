@@ -13,7 +13,7 @@ The control panel is a new project. It does not replace UAV Downloader's desktop
 ## Deployment
 
 1. A statically exported Next.js interface runs on Cloudflare Pages.
-2. A Cloudflare API Worker owns sessions, application configuration, job state, schedules, account/repository provisioning, and dispatch. A relational database retains the authoritative job and media catalogue across runner lifetimes.
+2. A Cloudflare API Worker owns sessions, application configuration, job state, schedules, account/repository provisioning, and dispatch. The API uses DATABASE_URL to connect directly to PostgreSQL. A dedicated Flow database retains the authoritative job and media catalogue across runner lifetimes.
 3. GitHub Actions runner jobs perform bounded scans, metadata lookup, downloads, and uploads. GitHub-hosted jobs have finite execution windows and temporary disks. Runner labels are configurable, and the same worker can run on self-hosted GitHub runners. GitHub service terms and account limits apply.
 4. Large video bytes move from source to runner to the destination panel's signed storage URLs. They do not pass through Pages or an API request body.
 5. Media Panel owns final registration, thumbnails, preview/transcode processing, playback, and publication. Automation records the returned upload job, object, media, and processing identifiers.

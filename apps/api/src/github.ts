@@ -130,10 +130,12 @@ export async function dispatchWorker(env:Env,id:string){
     if(match)await env.DB.prepare("UPDATE dispatches SET state='observed',run_id=?,updated_at=? WHERE id=? AND account_id=? AND run_id IS NULL")
       .bind(String(run.id),now(),match[1],id).run();
   }
-  const lock=await env.DB.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at)
+  const [,lock]=await env.DB.batch([
+    env.DB.prepare('SELECT id FROM accounts WHERE id=? FOR UPDATE').bind(id),
+    env.DB.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at)
     SELECT ?,id,'dispatching',?,? FROM accounts WHERE id=? AND enabled=1 AND state='ready' AND NOT EXISTS(
       SELECT 1 FROM dispatches WHERE account_id=? AND state IN ('dispatching','dispatched','uncertain') AND updated_at>?)`)
-    .bind(idempotency,now(),now(),id,id,now()-300).run();
+    .bind(idempotency,now(),now(),id,id,now()-300)]);
   if(!lock.meta.changes)return {state:'pending'};
   try{await github(env,account,'/repos/'+account.repository+'/actions/workflows/flow-worker.yml/dispatches','POST',{ref:account.branch,inputs:{dispatch_id:idempotency}});}
   catch(error){await env.DB.prepare("UPDATE dispatches SET state='uncertain',updated_at=? WHERE id=?").bind(now(),idempotency).run();throw error;}

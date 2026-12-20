@@ -11,7 +11,7 @@ export async function getSettings(env: Env): Promise<Settings | null> {
   let row=await env.DB.prepare('SELECT value FROM settings WHERE id=1').first<{value:string}>();
   if(!row && env.NILEFRAME_DASHBOARD_URL) {
     const value={dashboard:origin(env.NILEFRAME_DASHBOARD_URL,env),instanceId:crypto.randomUUID()};
-    await env.DB.prepare('INSERT OR IGNORE INTO settings(id,value,updated_at) VALUES(1,?,?)').bind(await seal(env,value,'settings'),now()).run();
+    await env.DB.prepare('INSERT INTO settings(id,value,updated_at) VALUES(1,?,?) ON CONFLICT(id) DO NOTHING').bind(await seal(env,value,'settings'),now()).run();
     row=await env.DB.prepare('SELECT value FROM settings WHERE id=1').first<{value:string}>();
   }
   if(!row) return null;

@@ -22,8 +22,11 @@ npm install --prefix .runtime/pg-tools --ignore-scripts --no-audit --no-fund @em
 node tools/generate-worker.mjs
 pnpm --dir apps/api build
 pnpm build
+node tools/audit-local.mjs --test-api
 node tools/audit-local.mjs --keep
 ~~~
+
+The harness creates separate PostgreSQL databases for Dashboard, Media Panel and Flow. It runs the Flow migration twice before serving the API. The --test-api option runs the API suite alone on an isolated local PostgreSQL cluster.
 
 The sample preview uses http://127.0.0.1:8795 and the fixture-only key sample-local-installation-key-2026. Never use this key in another environment. The console prints the other two loopback URLs. The local test seeds verified sample sessions, performs consent through the real forms, and uses short-lived credentials. The test invokes finite workers during the scenarios. It does not run ongoing workers after the audit. Stop with Ctrl+C. Omitting --keep shuts down after testing. The report appears in .runtime/audit-results.json.
 

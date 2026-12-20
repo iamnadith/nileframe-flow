@@ -45,7 +45,7 @@ async function database(){
     started=true;
   }
   const base='postgres://sample:'+pgPassword+'@127.0.0.1:'+pgPort+'/';
-  const name=databases.length?'sample_panel':'sample_hub';
+  const name=['sample_hub','sample_panel','sample_flow'][databases.length];
   const admin=new Pool({connectionString:base+'postgres'});
   try{await admin.query('CREATE DATABASE '+name);}finally{await admin.end();}
   const url=base+name+'?sslmode=disable',pool=new Pool({connectionString:url,max:3});
@@ -62,7 +62,14 @@ async function expect(response,status){const text=await response.text();assert.e
 async function scenario(name,run){const start=Date.now();await run();results.push({name,status:'passed',milliseconds:Date.now()-start});console.log('PASS '+name);}
 async function cleanup(){for(const child of children)if(child.exitCode===null)child.kill();await Promise.all(children.map(child=>child.done));await mf?.dispose();if(storage)await new Promise(resolve=>storage.close(resolve));for(const socket of sockets)await socket.stop();for(const db of databases)await db.close();if(started)await pgTool('pg_ctl',['-D',cluster,'-m','fast','-w','stop']);}
 function formAction(html,values){const action=html.match(/name="(\$ACTION_ID_[^"]+)"/);assert.ok(action,'Expected a rendered native consent form');const form=new FormData();for(const [key,value] of Object.entries({...values,[action[1]]:''}))form.set(key,value);return form;}
-try{
+if(process.argv.includes('--test-api')){
+  try{
+    const pg=await database();
+    const tests=processRun('tests',process.execPath,['--import','tsx','--test','test/jobs.test.ts'],{cwd:join(root,'apps/api'),env:{...process.env,TEST_DATABASE_URL:pg.url}});
+    process.exitCode=await tests.done;
+    console.log(tests.auditLog);
+  }finally{await cleanup();}
+}else try{
   await access(join(panelRoot,'.git'));
   // The detached worktree has no .env file. Only integration files are copied;
   // the other session's current playback changes remain in its own checkout.
@@ -123,7 +130,14 @@ try{
     if(url.pathname.startsWith('/files/sample/')){const key=decodeURIComponent(url.pathname.slice('/files/sample/'.length)),data=objects.get(key);if(!data)return send(404,{error:'Not found'});res.writeHead(200,{'Content-Type':key.endsWith('.jpg')?'image/jpeg':'video/mp4','Content-Length':data.length});return res.end(data);}
     return send(404,{error:'Storage fixture endpoint not implemented',path:url.pathname});
   }catch{res.writeHead(500);res.end();}}).listen(storagePort,'127.0.0.1');await once(storage,'listening');
-  const hub=await database(),panel=await database();
+  const hub=await database(),panel=await database(),flow=await database();
+  await scenario('Repeat PostgreSQL migrations and verify a single persisted version',async()=>{
+    for(let i=0;i<2;i++){
+      const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:join(root,'apps/api'),env:{...process.env,DATABASE_URL:flow.url}});
+      assert.equal(await migrate.done,0,migrate.auditLog);
+    }
+    assert.equal((await flow.db.query('SELECT * FROM flow_migrations')).rowCount,1);
+  });
   const hubPort=await port(),panelPort=await port(),flowPort=keep?8795:await port();
   const hubOrigin=`http://127.0.0.1:${hubPort}`,panelOrigin=`http://127.0.0.1:${panelPort}`,flowOrigin=`http://127.0.0.1:${flowPort}`;
   const hubSecret=secret(),panelSecret=secret(),connector=secret(),processorSecret=secret(),installationId=randomUUID(),localId=randomUUID();
@@ -135,16 +149,16 @@ try{
   await hub.db.query('INSERT INTO nileframe_access.installations(id,name,origin,credential_hash,last_sync) VALUES($1,$2,$3,$4,now())',[installationId,'Local sample Media Panel',panelOrigin,hash(connector)]);
   await hub.db.query(`INSERT INTO nileframe_access.members(installation_id,local_id,name,email,role,status,methods,mfa_required,email_verified) VALUES($1,$2,'Sample administrator',$3,'superadmin','active','{}',false,true)`,[installationId,localId,email]);
   const hubCookie='nileframe-dashboard.session-token='+await encode({secret:hubSecret,salt:'nileframe-dashboard.session-token',maxAge:3600,token:{sub:subject,email,sessionVersion:0}});
-  const env={SETUP_KEY:'sample-local-installation-key-2026',ENCRYPTION_KEY:randomBytes(32).toString('hex'),PUBLIC_ORIGIN:flowOrigin,NILEFRAME_DASHBOARD_URL:hubOrigin,ALLOW_LOOPBACK:'true'};
-  mf=new Miniflare({modules:true,script:(await readFile(join(root,'apps/api/dist/worker.mjs'),'utf8')).replace(/console.warn\("Flow request failed", (error\d*)\.name\)/,'console.warn("Flow request failed", $1.stack)'),compatibilityDate:'2026-08-06',port:flowPort,host:'127.0.0.1',d1Databases:['DB'],bindings:env,serviceBindings:{ASSETS:async request=>{
+  const env={DATABASE_URL:flow.url,SETUP_KEY:'sample-local-installation-key-2026',ENCRYPTION_KEY:randomBytes(32).toString('hex'),PUBLIC_ORIGIN:flowOrigin,NILEFRAME_DASHBOARD_URL:hubOrigin,ALLOW_LOOPBACK:'true'};
+  mf=new Miniflare({modules:true,script:(await readFile(join(root,'apps/api/dist/worker.mjs'),'utf8')).replace(/console.warn\("Flow request failed", (error\d*)\.name\)/,'console.warn("Flow request failed", $1.stack)'),compatibilityDate:'2026-08-06',port:flowPort,host:'127.0.0.1',compatibilityFlags:['nodejs_compat'],bindings:env,serviceBindings:{ASSETS:async request=>{
     const path=new URL(request.url).pathname;
     if(!/^\/[a-zA-Z0-9_./-]*$/.test(path)||path.includes('..')) return new Response(null,{status:404});
     const ext=path.split('.').pop(),type={js:'text/javascript',css:'text/css',woff2:'font/woff2',svg:'image/svg+xml',ico:'image/x-icon',txt:'text/plain'}[ext]||'text/html';
     try{return new Response(await readFile(join(root,'apps/web/out',path==='/'?'index.html':path)),{headers:{'Content-Type':type}});}
     catch{return new Response(null,{status:404});}
   }}});
-  await mf.ready;const flowDb=await mf.getD1Database('DB');
-  for(const sql of (await readFile(join(root,'apps/api/migrations/0001_initial.sql'),'utf8')).split(';').map(s=>s.trim()).filter(Boolean))await flowDb.prepare(sql).run();
+  await mf.ready;
+
   let flowCookie='';
   const flowCall=(path,data,method=data?'POST':'GET')=>fetch(flowOrigin+'/api'+path,{method,redirect:'manual',headers:{origin:flowOrigin,...(flowCookie?{cookie:flowCookie}:{}),...(data?{'Content-Type':'application/json'}:{})},body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(60000)});
   await scenario('Flow unlock and environment-only Dashboard discovery',async()=>{const response=await flowCall('/setup',{key:env.SETUP_KEY});await expect(response,200);flowCookie=response.headers.get('set-cookie').split(';')[0];assert.equal((await expect(await flowCall('/settings'),200)).dashboard,hubOrigin);});
@@ -156,7 +170,7 @@ try{
     const callback=await fetch(approved.headers.get('location'),{redirect:'manual',headers:{cookie:flowCookie}});assert.equal(callback.status,302,await callback.text());
     const connections=await expect(await flowCall('/connections'),200);assert.equal(connections.panels.length,1);assert.equal(connections.panels[0].installation_id,installationId);
   });
-  const connection=(await flowDb.prepare('SELECT * FROM connections').first()),settingsRow=await flowDb.prepare('SELECT value FROM settings WHERE id=1').first();
+  const connection=(await flow.db.query('SELECT * FROM connections')).rows[0],settingsRow=(await flow.db.query('SELECT value FROM settings WHERE id=1')).rows[0];
   const encryptionKey=await crypto.subtle.importKey('raw',Buffer.from(env.ENCRYPTION_KEY,'hex'),{name:'AES-GCM'},false,['decrypt']);
   async function decrypt(value,purpose){const [iv,data]=value.split('.');return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:Buffer.from(iv,'base64'),additionalData:new TextEncoder().encode(purpose)},encryptionKey,Buffer.from(data,'base64'))));}
   const tokens=await decrypt(connection.tokens,'connection:'+connection.id),clientSettings=await decrypt(settingsRow.value,'settings');
@@ -204,12 +218,12 @@ try{
     await expect(await fetch(panelOrigin+'/api/v1/integrations/session',{headers:panelHeaders}),200);
   });
   const accountId=randomUUID(),workerToken=secret();
-  await flowDb.prepare('INSERT INTO accounts(id,login,token,updated_at) VALUES(?,?,?,?)').bind(accountId,'local-sample-runner','not-a-real-github-token',Math.floor(Date.now()/1000)).run();
-  await flowDb.prepare('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,?,?)').bind(hash(workerToken),accountId,Math.floor(Date.now()/1000)+3600).run();
+  await flow.db.query('INSERT INTO accounts(id,login,token,updated_at) VALUES($1,$2,$3,$4)',[accountId,'local-sample-runner','not-a-real-github-token',Math.floor(Date.now()/1000)]);
+  await flow.db.query('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES($1,$2,$3)',[hash(workerToken),accountId,Math.floor(Date.now()/1000)+3600]);
   const selected=(await expect(await flowCall('/connections'),200)).panels[0];let job;
   await scenario('Create an exact-asset sample download job',async()=>{job=(await expect(await flowCall('/jobs',{sourceUrl:storageOrigin+'/sample.mp4',title:'Synthetic sample video',referenceCode:'SAMPLE-001',panelId:selected.id}),201)).job;});
   // Metadata providers are not contacted for a synthetic reference code.
-  await flowDb.prepare("UPDATE metadata_tasks SET status='no_match' WHERE job_id=?").bind(job.id).run();
+  await flow.db.query("UPDATE metadata_tasks SET status='no_match' WHERE job_id=$1",[job.id]);
   const python=resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe');
   async function runWorker(){const worker=processRun('download-worker',python,['-X','utf8',join(root,'workers/flow-worker.py'),'--once'],{cwd:root,env:{...process.env,FLOW_URL:flowOrigin,FLOW_WORKER_TOKEN:workerToken,FLOW_SAMPLE_MODE:'1',FLOW_DOWNLOAD_DIR:join(process.env.FLOW_AUDIT_CACHE||folder,'sample-downloads'),FLOW_MAX_SECONDS:'120'}});assert.equal(await worker.done,0,worker.auditLog);return worker.auditLog;}
   await scenario('Actual worker file transfer and authoritative registration',async()=>{
@@ -218,16 +232,16 @@ try{
     const saved=objects.get(trace.job.object_key);assert.ok(saved);assert.equal(hash(saved),hash(sample));assert.equal(trace.job.sha256,hash(sample));job={...job,...trace.job};
   });
   await scenario('Lost registration response reconciles without another media row or upload',async()=>{
-    const before=puts;await flowDb.prepare("UPDATE jobs SET available_at=0 WHERE id=?").bind(job.id).run();await runWorker();assert.equal(puts,before);
+    const before=puts;await flow.db.query("UPDATE jobs SET available_at=0 WHERE id=$1",[job.id]);await runWorker();assert.equal(puts,before);
     assert.equal((await panel.db.query('SELECT count(*)::int AS total FROM media')).rows[0].total,1);
     const receipt=await expect(await fetch(panelOrigin+'/api/v1/integrations/uploads/'+job.upload_id,{headers:panelHeaders}),200);assert.equal(receipt.mediaId,job.media_id);
   });
   await scenario('Flow metadata targets its media ID and preserves manual panel edits',async()=>{
     await expect(await flowCall('/jobs/'+job.id+'/metadata/approve',{patch:{title:'Approved sample title',referenceCode:'SAMPLE-001',studio:'Sample studio',performers:['Sample performer'],tags:['sample'],categories:['Documentary']},provenance:{},projectData:{releaseDate:'2026-12-20'}}),200);
-    await flowDb.prepare('UPDATE jobs SET available_at=0 WHERE id=?').bind(job.id).run();await runWorker();
+    await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);await runWorker();
     await panel.db.query("UPDATE media SET title='Manual panel title' WHERE id=$1",[job.media_id]);
     await expect(await flowCall('/jobs/'+job.id+'/metadata/approve',{patch:{title:'Another provider title',studio:'Updated sample studio'},provenance:{},projectData:{}}),200);
-    await flowDb.prepare('UPDATE jobs SET available_at=0 WHERE id=?').bind(job.id).run();await runWorker();
+    await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);await runWorker();
     const row=(await panel.db.query('SELECT title,studio,reference_code,transcode_status FROM media WHERE id=$1',[job.media_id])).rows[0];assert.equal(row.title,'Manual panel title');assert.equal(row.studio,'Updated sample studio');assert.equal(row.reference_code,'SAMPLE-001');
     const trace=await expect(await flowCall('/jobs/'+job.id),200);assert.equal(trace.job.metadata_status,'conflict');
   });
@@ -238,7 +252,7 @@ try{
     assert.equal(await processor.done,0,processor.auditLog.slice(-1600));
     const media=(await panel.db.query('SELECT transcode_status FROM media WHERE id=$1',[job.media_id])).rows[0];
     assert.equal(media.transcode_status,'ready',processor.auditLog.slice(-1800));
-    await flowDb.prepare('UPDATE jobs SET available_at=0 WHERE id=?').bind(job.id).run();await runWorker();
+    await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);await runWorker();
     const trace=await expect(await flowCall('/jobs/'+job.id),200);
     assert.equal(trace.job.status,'completed',JSON.stringify(trace.job));assert.equal(trace.job.media_id,job.media_id);
   });

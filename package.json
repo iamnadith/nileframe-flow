@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "packageManager": "pnpm@10.20.0",
   "scripts": {
+    "db:migrate": "pnpm --dir apps/api db:migrate",
     "dev": "pnpm --filter @nileframe-flow/web dev",
     "dev:api": "pnpm --filter @nileframe-flow/api dev",
     "build": "pnpm --filter @nileframe-flow/web build && pnpm --filter @nileframe-flow/api build:pages",

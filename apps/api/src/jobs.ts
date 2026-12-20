@@ -20,7 +20,7 @@ export async function createJob(env: Env, input: z.infer<typeof jobInput>, watch
   if(!panel) throw new HTTPException(409,{message:'Choose a connected, accessible panel.'});
   const url=sourceUrl(input.sourceUrl,env), sourceKey=await digest(url), id=crypto.randomUUID();
   await env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,watcher_id,available_at,created_at,updated_at)
-    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ? IS NULL OR EXISTS(
+    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ?::text IS NULL OR EXISTS(
       SELECT 1 FROM watchers WHERE id=? AND enabled=1 AND scan_token=? AND scan_until>?)
     ON CONFLICT(source_key,quality,panel_id) DO NOTHING`)
     .bind(id,crypto.randomUUID(),crypto.randomUUID(),sourceKey,url,input.quality,input.title,input.referenceCode,input.panelId,watcherId,now(),now(),now(),watcherId,watcherId,scanHash,now()).run();
@@ -41,7 +41,7 @@ export async function claimJob(env: Env, account: string, worker: string) {
   const job=await env.DB.prepare(`UPDATE jobs SET status='running',generation=generation+1,claim_hash=?,worker_id=?,account_id=?,
     lease_until=?,attempts=attempts+1,updated_at=? WHERE id=(SELECT id FROM jobs
     WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts
-    ORDER BY priority DESC,created_at LIMIT 1) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now()).first<Job>();
+    ORDER BY priority DESC,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now()).first<Job>();
   if(!job) return null;
   await appendEvent(env,job.id,'claimed',{generation:job.generation,worker},`claim:${job.id}:${job.generation}`);
   return {...publicJob(job),claimToken:claim};
@@ -82,10 +82,10 @@ export async function checkpoint(env: Env,id: string,account: string,input: z.in
     input.metadataRevision=receipt.metadataRevision;
   }
   if(input.totalBytes && (input.bytes??job.bytes)>input.totalBytes) throw new HTTPException(400,{message:'Progress exceeds the file size.'});
-  const statement=env.DB.prepare(`UPDATE jobs SET stage=?,status=?,bytes=max(bytes,?),total_bytes=coalesce(?,total_bytes),sha256=coalesce(sha256,?),
+  const statement=env.DB.prepare(`UPDATE jobs SET stage=?,status=?,bytes=greatest(bytes,?),total_bytes=coalesce(?,total_bytes),sha256=coalesce(sha256,?),
     media_id=coalesce(media_id,?),object_key=coalesce(object_key,?),metadata_revision=coalesce(?,metadata_revision),updated_at=?
     ,upload_input=coalesce(upload_input,?)
-    WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND status='running' AND stage=? AND media_id IS ? AND sha256 IS ? AND object_key IS ? AND (?!='completed' OR (metadata_version=? AND (metadata_version=metadata_synced_version OR (metadata_version=0 AND reference_code=''))))`)
+    WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND status='running' AND stage=? AND media_id IS NOT DISTINCT FROM ? AND sha256 IS NOT DISTINCT FROM ? AND object_key IS NOT DISTINCT FROM ? AND (?!='completed' OR (metadata_version=? AND (metadata_version=metadata_synced_version OR (metadata_version=0 AND reference_code=''))))`)
     .bind(input.stage,input.stage==='completed'?'completed':'running',input.bytes??0,input.totalBytes??null,input.sha256??null,input.mediaId??null,input.objectKey??null,
       input.metadataRevision??null,now(),input.uploadInput?JSON.stringify(input.uploadInput):null,id,input.generation,job.claim_hash,now(),job.stage,job.media_id,job.sha256,job.object_key,input.stage,job.metadata_version);
   const [result]=await env.DB.batch([statement,env.DB.prepare(`INSERT INTO events(job_id,kind,data,dedupe,created_at)

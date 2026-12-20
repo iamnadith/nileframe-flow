@@ -1,7 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "nileframe-flow", "main": "src/index.ts", "compatibility_date": "2026-08-06",
-  "d1_databases": [{"binding":"DB","database_name":"nileframe-flow","database_id":"REPLACE_WITH_D1_DATABASE_ID","migrations_dir":"migrations"}],
+  "compatibility_flags": ["nodejs_compat"],
   "vars": {"PUBLIC_ORIGIN":"http://localhost:8795","ALLOW_LOOPBACK":"true"},
   "observability": {"enabled":true}
 }

@@ -1,12 +1,28 @@
 {
-  "name": "@nileframe-flow/api", "private": true, "type": "module",
+  "name": "@nileframe-flow/api",
+  "private": true,
+  "type": "module",
   "scripts": {
     "dev": "wrangler dev --port 8795",
-    "build": "esbuild src/index.ts --bundle --format=esm --platform=browser --outfile=dist/worker.mjs",
-    "build:pages": "esbuild src/index.ts --bundle --format=esm --platform=browser --outfile=../web/out/_worker.js",
-    "check": "tsc --noEmit", "test": "tsx --test test/*.test.ts",
-    "db:local": "wrangler d1 migrations apply DB --local", "db:remote": "wrangler d1 migrations apply DB --remote"
+    "build": "esbuild src/index.ts --bundle --format=esm --platform=browser --conditions=workerd --external:node:* --external:cloudflare:sockets --outfile=dist/worker.mjs",
+    "build:pages": "esbuild src/index.ts --bundle --format=esm --platform=browser --conditions=workerd --external:node:* --external:cloudflare:sockets --outfile=../web/out/_worker.js",
+    "check": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "db:migrate": "node --env-file-if-exists=.dev.vars --import tsx scripts/migrate.ts"
   },
-  "dependencies": { "hono": "^4.12.0", "jose": "^6.1.0", "zod": "4.6.7" },
-  "devDependencies": { "@cloudflare/workers-types": "latest", "@types/node": "^22", "esbuild": "^0.27.0", "miniflare": "^4.0.0", "tsx": "^4.20.0", "typescript": "5.9.3", "wrangler": "^4.0.0" }
+  "dependencies": {
+    "hono": "^4.12.0",
+    "jose": "^6.1.0",
+    "postgres": "3.4.7",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "latest",
+    "@types/node": "^22",
+    "esbuild": "^0.27.0",
+    "miniflare": "^4.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "5.9.3",
+    "wrangler": "^4.0.0"
+  }
 }

@@ -1,3 +1,4 @@
+import { database } from './database';
 import { Hono } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { HTTPException } from 'hono/http-exception';
@@ -142,7 +143,7 @@ app.get('/api/worker/work-state',async c=>{
     EXISTS(SELECT 1 FROM jobs WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
     EXISTS(SELECT 1 FROM metadata_tasks WHERE status='queued' OR (status='running' AND lease_until<?)) OR
     EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready`)
-    .bind(now(),now(),now(),now(),now()).first<{ready:number}>();return c.json({hasWork:!!ready?.ready});
+    .bind(now(),now(),now(),now(),now()).first<{ready:boolean}>();return c.json({hasWork:!!ready?.ready});
 });
 const claimInput=z.object({claimToken:z.string().length(43),generation:z.number().int().positive()});
 app.post('/api/worker/claim',async c=>{
@@ -166,7 +167,7 @@ app.post('/api/worker/jobs/:id/release',async c=>{
   const waiting=input.outcome==='processing';
   if(waiting && (job.stage!=='processing'||!job.media_id)) throw new HTTPException(409,{message:'Processing requires a registered media receipt.'});
   const state=job.status==='cancel_requested'?'cancelled':job.status==='pause_requested'?'paused':waiting?'queued':input.outcome==='retry'?(job.attempts>=job.max_attempts?'failed':'queued'):input.outcome;
-  const released=await c.env.DB.prepare(`UPDATE jobs SET status=?,error=?,available_at=?,claim_hash=NULL,lease_until=NULL,updated_at=?,attempts=CASE WHEN ? THEN 0 ELSE attempts END WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND status=?`)
+  const released=await c.env.DB.prepare(`UPDATE jobs SET status=?,error=?,available_at=?,claim_hash=NULL,lease_until=NULL,updated_at=?,attempts=CASE WHEN ?=1 THEN 0 ELSE attempts END WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND status=?`)
      .bind(state,waiting?null:input.reason,now()+(waiting?60:Math.min(900,2**job.attempts*5)),now(),Number(waiting),job.id,job.generation,job.claim_hash,now(),job.status).run();
   if(!released.meta.changes) throw new HTTPException(409,{message:'The job changed before release.'});
   await appendEvent(c.env,job.id,state,{reason:input.reason,generation:job.generation},crypto.randomUUID()); return c.json({ok:true});
@@ -182,4 +183,20 @@ export async function maintain(env: Env) {
 }
 app.notFound(async c=>{ if(c.req.path.startsWith('/api/')) return c.json({error:'Endpoint not found.'},404); if(c.env.ASSETS) return c.env.ASSETS.fetch(c.req.raw); return c.text('Nileframe Flow API. Start the web app on port 3000.',200); });
 export { app };
-export default { fetch:app.fetch, scheduled:async(_event:ScheduledEvent,env:Env,ctx:ExecutionContext)=>{ctx.waitUntil(maintain(env));} };
+
+type RuntimeEnv=Omit<Env,'DB'> & {DATABASE_URL:string};
+async function withDatabase<T>(env:RuntimeEnv,ctx:ExecutionContext,run:(bindings:Env)=>T|Promise<T>){
+  const DB=database(env.DATABASE_URL);
+  try{return await run({...env,DB});}
+  finally{ctx.waitUntil(DB.close());}
+}
+export default {
+  fetch(request:Request,env:RuntimeEnv,ctx:ExecutionContext){
+    if(!new URL(request.url).pathname.startsWith('/api/') && env.ASSETS)return env.ASSETS.fetch(request);
+    if(!env.DATABASE_URL)return Response.json({error:'DATABASE_URL is missing.'},{status:503});
+    return withDatabase(env,ctx,bindings=>app.fetch(request,bindings,ctx));
+  },
+  scheduled(_event:ScheduledEvent,env:RuntimeEnv,ctx:ExecutionContext){
+    ctx.waitUntil(withDatabase(env,ctx,maintain));
+  }
+};

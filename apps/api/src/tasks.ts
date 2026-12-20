@@ -38,7 +38,7 @@ export const workerTasks=new Hono<ContextEnv>();
 workerTasks.post('/metadata/claim',async c=>{
   const token=random();
   const task=await c.env.DB.prepare(`UPDATE metadata_tasks SET status='running',claim_hash=?,account_id=?,lease_until=?
-    WHERE id=(SELECT id FROM metadata_tasks WHERE status='queued' OR (status='running' AND lease_until<?) ORDER BY created_at LIMIT 1) RETURNING *`)
+    WHERE id=(SELECT id FROM metadata_tasks WHERE status='queued' OR (status='running' AND lease_until<?) ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`)
     .bind(await digest(token),c.get('account'),now()+120,now()).first<{id:string;job_id:string}>();
   if(!task)return c.json({task:null});
   const job=await c.env.DB.prepare('SELECT reference_code FROM jobs WHERE id=?').bind(task.job_id).first<{reference_code:string}>();
@@ -95,7 +95,7 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
 workerTasks.post('/scans/claim',async c=>{
   const token=random();
   const watcher=await c.env.DB.prepare(`UPDATE watchers SET scan_token=?,scan_account=?,scan_until=? WHERE id=(SELECT id FROM watchers
-    WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?) ORDER BY next_scan LIMIT 1) RETURNING id,provider,category,baseline`)
+    WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?) ORDER BY next_scan LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,provider,category,baseline`)
     .bind(await digest(token),c.get('account'),now()+120,now(),now()).first();
   return c.json({scan:watcher?{...watcher,claimToken:token}:null});
 });
@@ -112,8 +112,8 @@ workerTasks.post('/scans/:id/result',async c=>{
     if(state==='queued'){await createJob(c.env,jobInput.parse({sourceUrl:item.url,title:item.title,panelId:watcher.panel_id,referenceCode:item.referenceCode}),watcher.id,await digest(input.claimToken));queued++;}
     if(state==='date_review')review++;
   }
-  await c.env.DB.prepare(`UPDATE watchers SET last_scan=CASE WHEN ?=1 AND ? IS NULL THEN ? ELSE last_scan END,next_scan=CASE WHEN ?=1 THEN ? ELSE next_scan END,
-    scan_error=?,scan_until=CASE WHEN ?=1 THEN NULL ELSE ? END,scan_token=CASE WHEN ?=1 THEN NULL ELSE scan_token END WHERE id=? AND scan_token=?`)
+  await c.env.DB.prepare(`UPDATE watchers SET last_scan=CASE WHEN ?=1 AND ?::text IS NULL THEN ? ELSE last_scan END,next_scan=CASE WHEN ?=1 THEN ? ELSE next_scan END,
+    scan_error=?,scan_until=CASE WHEN ?=1 THEN NULL ELSE ?::bigint END,scan_token=CASE WHEN ?=1 THEN NULL ELSE scan_token END WHERE id=? AND scan_token=?`)
     .bind(input.complete?1:0,input.error??null,now(),input.complete?1:0,now()+(input.error?900:watcher.interval_minutes*60),input.error??null,input.complete?1:0,now()+120,input.complete?1:0,watcher.id,await digest(input.claimToken)).run();
   return c.json({queued,review});
 });

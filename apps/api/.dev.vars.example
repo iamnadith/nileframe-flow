@@ -1,3 +1,4 @@
+DATABASE_URL=postgresql://flow:replace-me@localhost:5432/nileframe_flow
 SETUP_KEY=replace-with-a-long-random-setup-key
 ENCRYPTION_KEY=replace-with-64-random-hex-characters
 NILEFRAME_DASHBOARD_URL=https://dashboard.example.com
