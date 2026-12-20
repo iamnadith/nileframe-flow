@@ -20,8 +20,7 @@ git -C ../media-panel worktree add --detach ../nileframe-flow/.runtime/media-pan
 New-Item -ItemType Junction -Path .runtime/media-panel/node_modules -Target (Resolve-Path ../media-panel/node_modules).Path
 npm install --prefix .runtime/pg-tools --ignore-scripts --no-audit --no-fund @embedded-postgres/windows-x64@17.12.0-beta.19
 node tools/generate-worker.mjs
-pnpm --dir apps/api build
-pnpm build
+node tools/audit-local.mjs --test-build
 node tools/audit-local.mjs --test-api
 node tools/audit-local.mjs --keep
 ~~~

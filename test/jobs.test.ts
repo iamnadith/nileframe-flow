@@ -1,10 +1,11 @@
 import test from 'node:test';
+import {exportJWK,generateKeyPair,SignJWT} from 'jose';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { connect, database } from '../src/database';
-import { app } from '../src/index';
-import { digest, now, seal } from '../src/security';
-import type { Env } from '../src/types';
+import { connect, database } from '../src/server/database';
+import { app } from '../src/server/index';
+import { digest, now, seal } from '../src/server/security';
+import type { Env } from '../src/server/types';
 
 test('durable queue, authorization and recovery with isolated PostgreSQL sample data',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to a disposable PostgreSQL database.');
@@ -22,7 +23,9 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await admin.end();
   });
   assert.equal(await db.prepare('SELECT current_schema() AS name').first('name'),schema);
-  await migrationClient.unsafe(await readFile(new URL('../migrations/0001_initial.sql',import.meta.url),'utf8')).simple();
+  await migrationClient`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
+  for(const name of ['0001_initial.sql','0002_github_oauth.sql'])
+    await migrationClient.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
   await t.test('a failed batch rolls back all writes',async()=>{
     await assert.rejects(db.batch([db.prepare("INSERT INTO sessions VALUES('rollback',1)"),db.prepare("INSERT INTO sessions VALUES('rollback',2)")]));
     assert.equal(await db.prepare("SELECT * FROM sessions WHERE hash='rollback'").first(),null);
@@ -168,55 +171,138 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       await expect(await call('/uploads',input),409);
     }finally{globalThis.fetch=original;}
   });
-  await t.test('dedicated GitHub repository provisioning, dispatch race and repository identity checks',async()=>{
+  await t.test('OAuth, fork discovery, safe sync and automatic five-slot scheduling',async t=>{
     const original=globalThis.fetch;
-    let repo:any=null,attempts=0,files:Record<string,string>={},head='start',accountId='';
-    const token='sample-github-api-credential-only';
+    env.GITHUB_CLIENT_ID='client';env.GITHUB_CLIENT_SECRET='fixture-secret';
+    const {publicKey,privateKey}=await generateKeyPair('RS256');
+    const source={id:1504166396,owner:{login:'iamnadith',id:1},private:false,fork:false};
+    let user={id:2,login:'sample-a'},forks=0,posts=0;
+    const repos:any[]=[{id:41,private:false,owner:{id:3,login:'sample-b'},source,fork:true,default_branch:'main',full_name:'sample-b/renamed'}];
+    const files:Record<number,Record<string,string>>={},runs:any[]=[];
     globalThis.fetch=async(url,init)=>{
-      if(!String(url).startsWith('https://api.github.com/'))return original(url,init);
-      const path=new URL(String(url)).pathname;
+      const path=new URL(String(url)).pathname,method=init?.method??'GET';
       const body=init?.body?JSON.parse(String(init.body)):null;
-      assert.equal(new Headers(init?.headers).get('authorization'),'Bearer '+token);
-      if(path==='/user')return Response.json({login:'fixture-user'});
-      if(path==='/user/repos'){
-        assert.equal(body.private,true);assert.match(body.name,/^nileframe-flow-worker-[a-f0-9]{8}$/);
-        repo={private:true,owner:{login:'fixture-user'},id:41,default_branch:'main',full_name:'fixture-user/'+body.name};
-        return Response.json(repo);
+      if(path==='/.well-known/jwks')return Response.json({keys:[{...await exportJWK(publicKey),kid:'local-fixture',alg:'RS256'}]});
+      if(path==='/login/oauth/access_token'){
+        assert.equal(body.client_secret,env.GITHUB_CLIENT_SECRET);
+        assert.equal(body.code_verifier.length,43);
+        return Response.json({access_token:'fixture-token-'+user.id});
       }
+      assert.match(new Headers(init?.headers).get('authorization')!,/^Bearer fixture-token-/);
+      if(path==='/user')return Response.json(user);
+      if(path==='/repos/iamnadith/nileframe-flow')return Response.json(source);
+      if(path==='/repos/iamnadith/nileframe-flow/forks'){
+        if(method==='GET')return Response.json(repos);
+        forks++;
+        const repo={id:42,owner:user,fork:true,private:false,source,default_branch:'main',full_name:user.login+'/'+body.name};
+        repos.push(repo);return Response.json(repo);
+      }
+      if(path==='/user/repos'){
+        assert.equal(body.private,true);
+        const repo={id:43,owner:user,private:true,default_branch:'main',full_name:user.login+'/'+body.name};
+        repos.push(repo);return Response.json(repo);
+      }
+      const repo=repos.find(r=>path==='/repositories/'+r.id||path.startsWith('/repos/'+r.full_name+'/'));
       if(!repo)return new Response(null,{status:404});
-      assert.ok(path.startsWith('/repos/'+repo.full_name));
+      if(path.startsWith('/repositories/'))return Response.json(repo);
       const relative=path.slice(('/repos/'+repo.full_name).length);
-      if(!relative)return Response.json(repo);
-      if(relative==='/git/ref/heads/main')return Response.json({object:{sha:head}});
-      if(relative==='/git/commits/'+head)return Response.json({tree:{sha:'old'}});
+      if(relative==='/git/ref/heads/main')return Response.json({object:{sha:'head'}});
+      if(relative==='/git/commits/head')return Response.json({tree:{sha:'old'}});
       if(relative==='/git/trees'){
-        files=Object.fromEntries(body.tree.map((entry:any)=>[entry.path,entry.content]));
+        files[repo.id]=Object.fromEntries(body.tree.map((entry:any)=>[entry.path,entry.content]));
         return Response.json({sha:'new'});
       }
       if(relative==='/git/commits')return Response.json({sha:'commit'});
-      if(relative==='/git/refs/heads/main'){assert.equal(body.force,false);head=body.sha;return Response.json({});}
+      if(relative==='/git/refs/heads/main'){assert.equal(body.force,false);return Response.json({});}
       if(relative==='/actions/permissions')return Response.json({enabled:true});
       if(relative==='/actions/workflows/flow-worker.yml')return Response.json({state:'active'});
-      if(relative.startsWith('/contents/'))return Response.json({content:Buffer.from(files[relative.slice(10)]).toString('base64')});
-      if(relative.endsWith('/runs'))return Response.json({workflow_runs:[]});
-      if(relative.endsWith('/dispatches')){attempts++;assert.equal(body.ref,'main');return new Response(null,{status:204});}
+      if(relative.startsWith('/contents/')){
+        const content=files[repo.id]?.[relative.slice(10)];
+        return content?Response.json({content:Buffer.from(content).toString('base64')}):new Response(null,{status:404});
+      }
+      if(relative.startsWith('/actions/runs/'))return Response.json(runs.find(r=>String(r.id)===relative.split('/').at(-1)));
+      if(relative.endsWith('/runs'))return Response.json({workflow_runs:runs.filter(r=>r.repo===repo.id&&!r.hidden)});
+      if(relative.endsWith('/dispatches')){
+        posts++;
+        runs.push({id:posts,repo:repo.id,hidden:true,display_title:'Flow '+body.inputs.dispatch_id,status:'queued',html_url:'https://github.com/fixture'});
+        return new Response(null,{status:204});
+      }
       throw Error('Unexpected GitHub request '+relative);
     };
+    async function connect(){
+      const start=await call('/github/connect');
+      assert.equal(start.status,302);
+      const link=new URL(start.headers.get('location')!);
+      assert.equal(link.searchParams.get('scope'),'repo workflow');
+      assert.equal(link.searchParams.get('code_challenge_method'),'S256');
+      const path='/github/callback?code=fixture&state='+link.searchParams.get('state');
+      const finish=await call(path);
+      assert.equal(finish.headers.get('location'),'/?view=workers&github=connected',await finish.text());
+      await expect(await call(path),409);
+      const row=await db.prepare('SELECT * FROM accounts WHERE github_id=?').bind(String(user.id)).first<any>();
+      assert.equal(row.state,'ready');assert.ok(!row.token.includes('fixture-token'));
+      return '/github/accounts/'+row.id;
+    }
     try{
-      accountId=(await expect(await call('/github/accounts',{token}),201)).id;
-      const account='/github/accounts/'+accountId;
-      await expect(await call(account+'/provision',{}),200);
-      assert.equal(head,'commit');
-      assert.deepEqual(Object.keys(files).sort(),['.github/workflows/flow-worker.yml','flow-worker.py','nileframe-flow-worker.json']);
-      assert.ok(!JSON.stringify(files).includes(token));
-      assert.match(files['.github/workflows/flow-worker.yml'],/id-token: write/);
-      const submissions=await Promise.all([call(account+'/dispatch',{}),call(account+'/dispatch',{})]);
-      for(const response of submissions)await expect(response,200);
-      assert.equal(attempts,1);
-      repo.id=42;
-      await expect(await call(account+'/dispatch',{}),409);
-      await expect(await call(account+'/provision',{}),409);
-      assert.equal(attempts,1);
+      await expect(await call('/github/callback?code=fake&state=wrong'),409);
+      const a=await connect();
+      assert.equal(forks,1);
+      user={id:3,login:'sample-b'};
+      const b=await connect();assert.equal(forks,1);
+      assert.equal(await connect(),b);assert.equal(forks,1);
+      assert.match(files[41]['.github/workflows/flow-worker.yml'],/id-token: write/);
+      assert.match(files[41]['.github/workflows/flow-worker.yml'],/runs-on: ubuntu-latest/);
+      assert.ok(!JSON.stringify(files).includes('fixture-token'));
+      assert.equal(files[source.id],undefined);
+      await expect(await call(a+'/control',{enabled:true,maxWorkers:6}),400);
+      await expect(await call(a+'/control',{enabled:true,maxWorkers:2}),200);
+      await expect(await call(b+'/control',{enabled:true,maxWorkers:5}),200);
+      for(const res of await Promise.all(Array.from({length:8},()=>call(a+'/dispatch',{}))))await expect(res,200);
+      await expect(await call(a+'/dispatch',{}),200);
+      await expect(await call(a+'/dispatch',{}),200);
+      assert.equal(posts,2);
+      for(let i=0;i<5;i++)await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/test-'+i+'/',panelId:'panel',title:'Fixture '+i}),201);
+      await expect(await call('/github/auto',{}),200);
+      assert.equal(posts,5);
+      for(const run of runs)run.hidden=false;
+      await expect(await call('/github/auto',{}),200);
+      assert.equal(posts,5);
+      assert.equal(runs.filter(r=>r.repo===42).length,2);
+      await t.test('OIDC only accepts the authorized workflow, commit, dispatch and account',async()=>{
+        const repository=repos[1].full_name;
+        const claims={sub:'repo:'+repository+':ref:refs/heads/main',sha:'head',repository,repository_id:'42',
+          repository_owner_id:'2',repository_visibility:'public',runner_environment:'github-hosted',run_id:'1',event_name:'workflow_dispatch',
+          ref:'refs/heads/main',workflow_ref:repository+'/.github/workflows/flow-worker.yml@refs/heads/main'};
+        const exchange=async(overrides:Record<string,unknown>)=>{
+          const assertion=await new SignJWT({...claims,...overrides}).setProtectedHeader({alg:'RS256',kid:'local-fixture'})
+            .setIssuer('https://token.actions.githubusercontent.com').setAudience(env.PUBLIC_ORIGIN).setIssuedAt().setExpirationTime('5m').sign(privateKey);
+          return call('/worker/exchange',{accountId:a.split('/').at(-1),assertion});
+        };
+        runs[0].status='in_progress';runs[0].run_attempt=1;
+        await expect(await exchange({sha:'unexpected'}),403);
+        await expect(await exchange({repository_id:'41'}),403);
+        await expect(await exchange({event_name:'pull_request'}),403);
+        await expect(await exchange({run_id:'2',repository_owner_id:'8'}),403);
+        const auth=await expect(await exchange({}),200);
+        assert.equal(auth.expiresIn,3600);
+        await expect(await call('/worker/work-state',undefined,auth.token),200);
+        runs[0].run_attempt=2;
+        await expect(await exchange({}),403);
+        const scheduled=await expect(await exchange({event_name:'schedule'}),200);
+        assert.deepEqual(scheduled,{scheduled:true});
+      });
+      runs[0].hidden=true;
+      await expect(await call('/github/auto',{}),200);assert.equal(posts,5);
+      runs[0].status='completed';
+      await expect(await call('/github/auto',{}),200);assert.equal(posts,6);
+      repos[0].full_name='sample-b/renamed-again';
+      await expect(await call('/github/refresh',{}),200);
+      assert.equal(await db.prepare('SELECT repository FROM accounts WHERE github_id=?').bind('3').first('repository'),repos[0].full_name);
+      repos[0].owner.id=999;
+      await expect(await call(b+'/dispatch',{}),409);
+      await expect(await call(b+'/provision',{}),409);
+      user=source.owner;
+      await connect();assert.ok(files[43]);assert.equal(forks,1);
     }finally{globalThis.fetch=original;}
   });
   await t.test('revoking a runner prevents further claims without affecting browser sessions',async()=>{

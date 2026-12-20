@@ -36,6 +36,7 @@ metadataRoutes.post('/jobs/:id/metadata/approve',async c=>{
 });
 export const workerTasks=new Hono<ContextEnv>();
 workerTasks.post('/metadata/claim',async c=>{
+  if(c.req.raw.body)await boundedJson(c.req.raw);
   const token=random();
   const task=await c.env.DB.prepare(`UPDATE metadata_tasks SET status='running',claim_hash=?,account_id=?,lease_until=?
     WHERE id=(SELECT id FROM metadata_tasks WHERE status='queued' OR (status='running' AND lease_until<?) ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`)
@@ -93,6 +94,7 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
   return c.json({status,revision:receipt.revision});
 });
 workerTasks.post('/scans/claim',async c=>{
+  if(c.req.raw.body)await boundedJson(c.req.raw);
   const token=random();
   const watcher=await c.env.DB.prepare(`UPDATE watchers SET scan_token=?,scan_account=?,scan_until=? WHERE id=(SELECT id FROM watchers
     WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?) ORDER BY next_scan LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,provider,category,baseline`)

@@ -2,14 +2,10 @@
 
 A self-hostable control panel for UAV video downloads, watcher rules, reference-code metadata, GitHub Actions worker accounts, and uploads to connected Nileframe Media Panels.
 
-The Next.js interface and control API target Cloudflare Pages. Flow uses its own PostgreSQL database through `DATABASE_URL`. Run `pnpm db:migrate` before starting the API. Finite runner jobs perform the heavy transfers. Media Panel owns registration and processing; Flow retains exact per-media identity, metadata provenance, synchronization history, and recovery state.
+Deploy this repository as one Next.js application. Set the seven server variables in the [installation guide](docs/install.md), then run `pnpm install --frozen-lockfile`, `pnpm build` and `pnpm start`. The build migrates PostgreSQL automatically. Supabase transaction mode is supported with prepared statements disabled.
 
-Nileframe Dashboard is the connection hub for web, desktop, and mobile projects through registered OAuth applications and versioned scoped APIs.
+Connect each GitHub account via OAuth. Flow finds renamed forks, manages worker files, and reconciles Actions runs against durable dispatch records. See the [worker audit](docs/github-workers.md) for limits, hosting terms and live checks.
 
-**Development preview.** Read the [installation and deployment guide](docs/install.md), [architecture](docs/architecture.md) and [trace model](docs/trace-model.md). Requires the companion integration changes in Nileframe Dashboard and Media Panel. Deployment and live runner validation are pending.
+Nileframe Dashboard authorizes access. Media Panel registers and processes uploads. Flow tracks each asset, metadata revision and synchronization receipt independently of the reference code.
 
-Flow owns source lookup, editorial approval and synchronization. Media Panel registers and processes the source. An identical release code never authorizes writing to a different upload. The integration uses the installation, project, job, asset, upload and media identifiers to preserve that distinction.
-
-See the [connectivity guide](docs/connectivity.md) for account enrollment, consent, upload grants, registration and metadata synchronization.
-
-Run the [local integration audit](docs/audit.md) to exercise Dashboard consent, media registration, processor readiness and metadata conflict handling with generated test files.
+[Architecture](docs/architecture.md) | [Trace model](docs/trace-model.md) | [Local integration tests](docs/audit.md)

@@ -1,7 +1,7 @@
 'use client';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowDownToLine, ArrowRight, ArrowUpRight, Database, Fingerprint, GitFork as Github, Link2, LoaderCircle, Play, Plus, Radio, RefreshCw, Sparkles, Square } from 'lucide-react';
-import { type Job, type Panel, type Watcher, useResource } from '@/lib/api';
+import { api, type Job, type Panel, type Watcher, useResource } from '@/lib/api';
 import { toast } from 'sonner';
 import { uploadFile } from '@/lib/upload';
 import { MetadataReview } from './metadata-review';
@@ -50,11 +50,73 @@ export function ConnectionsView({data,onChange}:{data?:Connections;onChange:()=>
     else if(result?.authorized)toast.success('Panel access confirmed');
   }}>Verify access</Button>}</div>)}</div></CardContent><CardFooter className="gap-2"><Button variant="outline" size="sm" onClick={async()=>{await action('/connections/'+connection.id+'/sync',{});onChange();}}><RefreshCw data-icon="inline-start" />Sync panels</Button><Button variant="ghost" size="sm" onClick={async()=>{await action('/connections/'+connection.id,undefined,'DELETE');onChange();}}>Disconnect</Button></CardFooter></Card>)}</div>;
 }
+type WorkerAccount={id:string;login:string;repository:string|null;state:string;enabled:number;max_workers:number;visibility:string;
+  runs:{id:string;status:string;url:string}[];last_error:string|null;checked_at:number|null};
 export function WorkersView({onChange}:{onChange:()=>void}){
-  const {data,refresh}=useResource<{accounts:{id:string;login:string;repository:string|null;state:string;enabled:number}[]}>('/github/accounts');const [busy,setBusy]=useState(false);
-  async function connect(event:FormEvent<HTMLFormElement>){event.preventDefault();setBusy(true);const element=event.currentTarget,form=new FormData(element);if(await action('/github/accounts',{token:form.get('token')})){element.reset();refresh();onChange();}setBusy(false);}
-  return <div className="flex flex-col gap-5"><div className="grid gap-4 md:grid-cols-2">{data?.accounts.map(account=><Card key={account.id}><CardHeader><CardTitle className="flex items-center gap-2"><Github className="size-4" />{account.login}</CardTitle><CardDescription>{account.repository||'No worker repository provisioned'}</CardDescription><CardAction><Status value={account.state} /></CardAction></CardHeader><CardContent><p className="text-xs leading-relaxed text-muted-foreground">Dedicated repository. Finite runs. Progress and receipts persist between runs.</p></CardContent><CardFooter className="flex-wrap gap-2"><Button variant="outline" size="sm" onClick={async()=>{await action('/github/accounts/'+account.id+'/provision',{});refresh();onChange();}}>Provision / sync</Button><Button size="sm" disabled={!account.repository} onClick={()=>action('/github/accounts/'+account.id+'/dispatch',{})}><Play data-icon="inline-start" />Start worker</Button><Button variant="ghost" size="sm" onClick={async()=>{await action('/github/accounts/'+account.id+'/control',{enabled:!account.enabled});refresh();}}>{account.enabled?'Disable':'Enable'}</Button></CardFooter></Card>)}</div><Card><CardHeader><CardTitle>Connect a GitHub account</CardTitle><CardDescription>Add multiple accounts, each with its own repository and capacity.</CardDescription></CardHeader><CardContent><form id="connect-github" onSubmit={connect}><FieldGroup><Field><FieldLabel htmlFor="github-token">GitHub access token</FieldLabel><Input id="github-token" name="token" type="password" required autoComplete="off" /><FieldDescription>Needs repository and workflow management access. Tokens are encrypted on the server and never returned to the browser.</FieldDescription></Field></FieldGroup></form></CardContent><CardFooter><Button form="connect-github" disabled={busy}><Github data-icon="inline-start" />Connect account</Button></CardFooter></Card></div>;
+  const {data,refresh}=useResource<{configured:boolean;accounts:WorkerAccount[]}>('/github/accounts');
+  const [busy,setBusy]=useState(false);
+  const active=data?.accounts.reduce((n,a)=>n+a.runs.length,0)??0;
+  useEffect(()=>{
+    if(!data?.accounts.length)return;
+    const check=()=>{if(!document.hidden)void api('/github/refresh',{}).catch(()=>{});};
+    check();
+    const timer=setInterval(check,30000);
+    return ()=>clearInterval(timer);
+  },[data?.accounts.length]);
+  async function run(path:string,body:unknown={}){
+    setBusy(true);
+    try{
+      const result=await api<{state?:string;submitted?:string[]}>('/github/'+path,body);
+      if(result.state==='capacity')toast.info('No available slots or no work due.');
+      else if(result.state==='pending')toast.info('A pool check is already running.');
+      else toast.success(result.submitted?.length?'Worker dispatch requested':'Workers updated');
+    }catch(error){toast.error(error instanceof Error?error.message:'Worker update failed');}
+    finally{setBusy(false);refresh();onChange();}
+  }
+  return <div className="flex flex-col gap-5">
+    <Card>
+      <CardHeader><CardTitle>GitHub Actions</CardTitle>
+        <CardDescription>{active} of 5 transfer slots active or queued across {data?.accounts.length??0} accounts. Run status refreshes every 30 seconds.</CardDescription>
+        <CardAction><Badge variant="secondary">{active} / 5</Badge></CardAction>
+      </CardHeader>
+      <CardContent>
+        <div className="mb-4 flex gap-1">{[0,1,2,3,4].map(i=><span key={i} className={'h-1.5 flex-1 rounded-full transition-colors '+(i<active?'bg-primary':'bg-muted')}/>)}</div>
+        <p className="text-sm text-muted-foreground">{data?.configured?'Connect an account to find its Flow fork or create one automatically. Forks and their Actions logs are public.':'Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET on the server to enable GitHub OAuth.'}</p>
+      </CardContent>
+      <CardFooter className="flex-wrap gap-2">
+        <Button disabled={!data?.configured||busy} onClick={()=>location.assign('/api/github/connect')}><Github/>Connect GitHub</Button>
+        <Button variant="outline" disabled={busy||!data?.accounts.length} onClick={()=>run('auto')}><Play/>Run due work</Button>
+        <Button variant="ghost" disabled={busy} onClick={()=>run('refresh')}><RefreshCw className={busy?'animate-spin':''}/>Refresh</Button>
+      </CardFooter>
+    </Card>
+    <div className="grid gap-4 md:grid-cols-2">{data?.accounts.map(account=>{
+      const path='accounts/'+account.id+'/';
+      return <Card key={account.id}>
+        <CardHeader><CardTitle>{account.login}</CardTitle>
+          <CardDescription>{account.repository?<a href={'https://github.com/'+account.repository+'/actions'} target="_blank" rel="noreferrer" className="break-all hover:underline">{account.repository} ({account.visibility})</a>:'Waiting for repository sync'}</CardDescription>
+          <CardAction><Status value={account.enabled?account.state:'disabled'}/></CardAction>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {account.last_error&&<p className="text-sm text-destructive">{account.last_error}</p>}
+          <div className="flex items-center justify-between gap-3 text-sm"><span>Worker limit</span>
+            <Select value={String(account.max_workers)} disabled={busy} onValueChange={value=>run(path+'control',{enabled:!!account.enabled,maxWorkers:Number(value)})}>
+              <SelectTrigger aria-label={'Maximum workers for '+account.login}><SelectValue/></SelectTrigger>
+              <SelectContent>{[1,2,3,4,5].map(n=><SelectItem key={n} value={String(n)}>{n}</SelectItem>)}</SelectContent>
+            </Select>
+          </div>
+          {account.runs.map(r=><a key={r.id} href={r.url} target="_blank" rel="noreferrer" className="flex justify-between text-sm hover:underline">Run #{r.id}<Status value={r.status}/></a>)}
+          <p className="text-xs text-muted-foreground">{account.checked_at?'Checked '+new Date(account.checked_at*1000).toLocaleTimeString():'Waiting for run status'}</p>
+        </CardContent>
+        <CardFooter className="flex-wrap gap-2">
+          <Button size="sm" disabled={busy||!account.enabled||account.state!=='ready'} onClick={()=>run(path+'dispatch')}><Play/>Start worker</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={()=>run(path+'provision')}>Sync</Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={()=>run(path+'control',{enabled:!account.enabled})}>{account.enabled?'Disable':'Enable'}</Button>
+        </CardFooter>
+      </Card>;
+    })}</div>
+  </div>;
 }
+
 export function MetadataView({jobs,onTrace,onChange}:{jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void}){
   return <Card>
     <CardHeader>

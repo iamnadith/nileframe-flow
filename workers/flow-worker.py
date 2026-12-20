@@ -442,7 +442,10 @@ def runtime_token(origin, account_id):
     audience = urllib.parse.quote(origin, safe='')
     oidc = json_request(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + audience,
                         os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN'])['value']
-    return json_request(origin + '/api/worker/exchange', data={'accountId': account_id, 'assertion': oidc})['token']
+    result = json_request(origin + '/api/worker/exchange', data={'accountId': account_id, 'assertion': oidc})
+    if result.get('scheduled'):
+        raise SystemExit(0)
+    return result['token']
 
 def main():
     origin = os.environ['FLOW_URL'].rstrip('/')

@@ -11,11 +11,10 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),folder=join(root,'.runtime');
 const dashboardRoot=resolve(root,'../nileframe-dashboard'),panelRoot=join(folder,'media-panel');
-const dashboardRequire=createRequire(join(dashboardRoot,'package.json')),apiRequire=createRequire(join(root,'apps/api/package.json'));
+const dashboardRequire=createRequire(join(dashboardRoot,'package.json')),apiRequire=createRequire(join(root,'package.json'));
 const {encode}=await import(pathToFileURL(dashboardRequire.resolve('next-auth/jwt')));
-const {Miniflare}=await import(pathToFileURL(apiRequire.resolve('miniflare')));
 const secret=()=>randomBytes(32).toString('base64url'),hash=value=>createHash('sha256').update(value).digest('hex');
-const results=[],children=[],databases=[],sockets=[];let mf,storage;
+const results=[],children=[],databases=[],sockets=[];let storage;
 const keep=process.argv.includes('--keep');
 await mkdir(folder,{recursive:true});
 async function port(){const probe=tcpServer().listen(0,'127.0.0.1');await once(probe,'listening');const value=probe.address().port;await new Promise(resolve=>probe.close(resolve));return value;}
@@ -60,12 +59,23 @@ function processRun(name,entry,args,options={}){
 async function waitHttp(url,child){const end=Date.now()+300000;while(Date.now()<end){if(child?.exitCode!==null&&child?.exitCode!==undefined)throw Error(child.auditLog);try{const response=await fetch(url,{redirect:'manual',signal:AbortSignal.timeout(20000)});if(response.status<500)return response;}catch{}await new Promise(resolve=>setTimeout(resolve,500));}throw Error('Server did not become ready: '+url+'\n'+(child?.auditLog??''));}
 async function expect(response,status){const text=await response.text();assert.equal(response.status,status,text.slice(0,1000));return text?JSON.parse(text):null;}
 async function scenario(name,run){const start=Date.now();await run();results.push({name,status:'passed',milliseconds:Date.now()-start});console.log('PASS '+name);}
-async function cleanup(){for(const child of children)if(child.exitCode===null)child.kill();await Promise.all(children.map(child=>child.done));await mf?.dispose();if(storage)await new Promise(resolve=>storage.close(resolve));for(const socket of sockets)await socket.stop();for(const db of databases)await db.close();if(started)await pgTool('pg_ctl',['-D',cluster,'-m','fast','-w','stop']);}
+async function cleanup(){for(const child of children)if(child.exitCode===null)child.kill();await Promise.all(children.map(child=>child.done));if(storage)await new Promise(resolve=>storage.close(resolve));for(const socket of sockets)await socket.stop();for(const db of databases)await db.close();if(started)await pgTool('pg_ctl',['-D',cluster,'-m','fast','-w','stop']);}
 function formAction(html,values){const action=html.match(/name="(\$ACTION_ID_[^"]+)"/);assert.ok(action,'Expected a rendered native consent form');const form=new FormData();for(const [key,value] of Object.entries({...values,[action[1]]:''}))form.set(key,value);return form;}
-if(process.argv.includes('--test-api')){
+if(process.argv.includes('--test-build')){
   try{
     const pg=await database();
-    const tests=processRun('tests',process.execPath,['--import','tsx','--test','test/jobs.test.ts'],{cwd:join(root,'apps/api'),env:{...process.env,TEST_DATABASE_URL:pg.url}});
+    for(let i=0;i<(process.argv.includes('--once')?1:2);i++){
+      const build=processRun('build',process.platform==='win32'?'cmd.exe':'pnpm',process.platform==='win32'?['/d','/c','pnpm build']:['build'],{cwd:root,env:{...process.env,DATABASE_URL:pg.url}});
+      const code=await build.done;
+      console.log(build.auditLog);
+      assert.equal(code,0);
+      assert.equal((await pg.db.query('SELECT * FROM flow_migrations')).rowCount,2);
+    }
+  }finally{await cleanup();}
+}else if(process.argv.includes('--test-api')){
+  try{
+    const pg=await database();
+    const tests=processRun('tests',process.execPath,['--import','tsx','--test','test/jobs.test.ts'],{cwd:root,env:{...process.env,TEST_DATABASE_URL:pg.url}});
     process.exitCode=await tests.done;
     console.log(tests.auditLog);
   }finally{await cleanup();}
@@ -133,10 +143,10 @@ if(process.argv.includes('--test-api')){
   const hub=await database(),panel=await database(),flow=await database();
   await scenario('Repeat PostgreSQL migrations and verify a single persisted version',async()=>{
     for(let i=0;i<2;i++){
-      const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:join(root,'apps/api'),env:{...process.env,DATABASE_URL:flow.url}});
+      const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:flow.url}});
       assert.equal(await migrate.done,0,migrate.auditLog);
     }
-    assert.equal((await flow.db.query('SELECT * FROM flow_migrations')).rowCount,1);
+    assert.equal((await flow.db.query('SELECT * FROM flow_migrations')).rowCount,2);
   });
   const hubPort=await port(),panelPort=await port(),flowPort=keep?8795:await port();
   const hubOrigin=`http://127.0.0.1:${hubPort}`,panelOrigin=`http://127.0.0.1:${panelPort}`,flowOrigin=`http://127.0.0.1:${flowPort}`;
@@ -150,15 +160,8 @@ if(process.argv.includes('--test-api')){
   await hub.db.query(`INSERT INTO nileframe_access.members(installation_id,local_id,name,email,role,status,methods,mfa_required,email_verified) VALUES($1,$2,'Sample administrator',$3,'superadmin','active','{}',false,true)`,[installationId,localId,email]);
   const hubCookie='nileframe-dashboard.session-token='+await encode({secret:hubSecret,salt:'nileframe-dashboard.session-token',maxAge:3600,token:{sub:subject,email,sessionVersion:0}});
   const env={DATABASE_URL:flow.url,SETUP_KEY:'sample-local-installation-key-2026',ENCRYPTION_KEY:randomBytes(32).toString('hex'),PUBLIC_ORIGIN:flowOrigin,NILEFRAME_DASHBOARD_URL:hubOrigin,ALLOW_LOOPBACK:'true'};
-  mf=new Miniflare({modules:true,script:(await readFile(join(root,'apps/api/dist/worker.mjs'),'utf8')).replace(/console.warn\("Flow request failed", (error\d*)\.name\)/,'console.warn("Flow request failed", $1.stack)'),compatibilityDate:'2026-08-06',port:flowPort,host:'127.0.0.1',compatibilityFlags:['nodejs_compat'],bindings:env,serviceBindings:{ASSETS:async request=>{
-    const path=new URL(request.url).pathname;
-    if(!/^\/[a-zA-Z0-9_./-]*$/.test(path)||path.includes('..')) return new Response(null,{status:404});
-    const ext=path.split('.').pop(),type={js:'text/javascript',css:'text/css',woff2:'font/woff2',svg:'image/svg+xml',ico:'image/x-icon',txt:'text/plain'}[ext]||'text/html';
-    try{return new Response(await readFile(join(root,'apps/web/out',path==='/'?'index.html':path)),{headers:{'Content-Type':type}});}
-    catch{return new Response(null,{status:404});}
-  }}});
-  await mf.ready;
-
+  const flowProcess=processRun('flow',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,...env,NODE_ENV:'production'}});
+  await waitHttp(flowOrigin+'/api/health',flowProcess);
   let flowCookie='';
   const flowCall=(path,data,method=data?'POST':'GET')=>fetch(flowOrigin+'/api'+path,{method,redirect:'manual',headers:{origin:flowOrigin,...(flowCookie?{cookie:flowCookie}:{}),...(data?{'Content-Type':'application/json'}:{})},body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(60000)});
   await scenario('Flow unlock and environment-only Dashboard discovery',async()=>{const response=await flowCall('/setup',{key:env.SETUP_KEY});await expect(response,200);flowCookie=response.headers.get('set-cookie').split(';')[0];assert.equal((await expect(await flowCall('/settings'),200)).dashboard,hubOrigin);});

@@ -29,6 +29,17 @@ await page.screenshot({path:'.runtime/overview.png'});
 for(const view of ['Transfers','Watchers','Metadata','Workers','Connections','Settings']){
  await page.getByText(view,{exact:true}).first().click();
  await page.getByRole('heading',{name:view,exact:true}).first().waitFor();
+ if(view==='Workers'){
+   await page.getByRole('button',{name:'Connect GitHub'}).waitFor();
+   await page.getByText('local-sample-runner',{exact:true}).first().waitFor();
+   const limit=page.getByLabel('Maximum workers for local-sample-runner');
+   await limit.click();
+   await page.getByRole('option',{name:'5',exact:true}).click();
+   await page.waitForFunction(()=>document.querySelector('[aria-label="Maximum workers for local-sample-runner"]')?.textContent==='5');
+   assert.equal(await page.locator('#github-token').count(),0);
+   await page.screenshot({path:'.runtime/workers.png'});
+   console.log('OAuth controls and worker limit verified');
+ }
 }
 await page.getByRole('button',{name:'New transfer'}).first().click();
 await page.getByRole('button',{name:'Local file'}).click();

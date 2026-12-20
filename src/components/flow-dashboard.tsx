@@ -19,7 +19,7 @@ const navigation=[{id:'overview',label:'Overview',icon:LayoutDashboard},{id:'tra
 type Overview={counts:{status:string;total:number;bytes:number}[];recent:Job[];workers:{id:string;login:string;repository:string|null;state:string;enabled:number}[];watchers:{total:number;enabled:number}};
 export type Connections={connections:{id:string;dashboard:string;name:string;status:string}[];panels:Panel[]};
 export function FlowDashboard(){
-  const [view,setView]=useState(()=>typeof window!=='undefined'&&new URLSearchParams(window.location.search).get('view')==='connections'?'connections':'overview'),[query,setQuery]=useState(''),[trace,setTrace]=useState<string|null>(null);
+  const [view,setView]=useState(()=>typeof window==='undefined'?'overview':new URLSearchParams(window.location.search).get('view')==='workers'?'workers':new URLSearchParams(window.location.search).get('view')==='connections'?'connections':'overview'),[query,setQuery]=useState(''),[trace,setTrace]=useState<string|null>(null);
   const overview=useResource<Overview>('/overview'),connections=useResource<Connections>('/connections',!overview.error),jobs=useResource<{jobs:Job[]}>('/jobs',!overview.error),watchers=useResource<{watchers:Watcher[]}>('/watchers',!overview.error);
   const panels=connections.data?.panels.filter(p=>p.enabled)??[];
   const total=(states:string[])=>overview.data?.counts.filter(c=>states.includes(c.status)).reduce((sum,c)=>sum+c.total,0)??0;

@@ -33,7 +33,7 @@ uploadRoutes.post('/panels/:id/authorize',async c=>{
   const panel=await destination(c.env,c.req.param('id'));
   const response=await fetch(panel.url+'/api/v1/integrations/session',{headers:{authorization:'Bearer '+panel.token,
     'X-Nileframe-Installation':panel.installationId},signal:AbortSignal.timeout(15000),redirect:'manual'});
-  const result=await response.json<{authorized?:boolean;approvalUrl?:string;installationId?:string}>();
+  const result=await response.json() as {authorized?:boolean;approvalUrl?:string;installationId?:string};
   if(response.ok && result.authorized && result.installationId===panel.installationId)return c.json({authorized:true});
   if(response.status===428 && result.approvalUrl){
     const url=new URL(result.approvalUrl);

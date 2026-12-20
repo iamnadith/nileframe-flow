@@ -1,57 +1,66 @@
-﻿# Install Nileframe Flow
+# Deploy Nileframe Flow
 
-Flow is a single-operator workspace. Anyone holding the installation key can administer all connected accounts. Keep it private. Use separate deployments and databases for separate operators.
+Flow is a single-operator Next.js application. It serves the UI and API together. The setup key unlocks every connected account. Use separate installations and databases for separate operators.
 
-## Services
+## Runtime
 
-1. Install the companion Dashboard and Media Panel integration code before connecting Flow. They require their own PostgreSQL databases. Keep Media Panel's normal storage, connector enrollment and processing workers configured. Flow does not replace the processor.
-2. Set NILEFRAME_DASHBOARD_URL to the same HTTPS Dashboard origin on Flow and Media Panel. Do not include a path. The legacy NILEFRAME_ACCESS_ORIGIN variable is a fallback for existing Media Panels. A changed Dashboard is a new trust boundary. Reauthorize accounts and check installation IDs before resuming jobs.
-3. Use Node.js 22.9 or newer and pnpm 10.20.0. Run the following from the Flow root.
+Use Node 22.9 or later and pnpm 10.20.0. Set the following seven server-side variables in your hosting provider or in a local .env.local copied from .env.example. Never prefix them with NEXT_PUBLIC.
 
-~~~sh
-pnpm install --frozen-lockfile
-node tools/generate-worker.mjs
-pnpm check
-pnpm build
-~~~
+| Variable | Value |
+| --- | --- |
+| DATABASE_URL | A dedicated PostgreSQL database or Supabase transaction-pooler URI |
+| PUBLIC_ORIGIN | The canonical HTTPS Flow origin without a trailing slash |
+| NILEFRAME_DASHBOARD_URL | The HTTPS origin of the central Dashboard |
+| SETUP_KEY | A random operator password, 24 to 256 characters |
+| ENCRYPTION_KEY | 64 random hexadecimal characters. Back it up separately |
+| GITHUB_CLIENT_ID | The GitHub OAuth App client ID |
+| GITHUB_CLIENT_SECRET | The GitHub OAuth App client secret |
 
-## Local development
-
-Copy apps/api/.dev.vars.example to apps/api/.dev.vars. Replace every placeholder. Generate two independent random values by running this command twice. Use one for SETUP_KEY and one for ENCRYPTION_KEY. Keep the latter as 64 hexadecimal characters. Save it separately from the database backup.
+Run this twice for separate setup and encryption keys.
 
 ~~~sh
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 ~~~
 
-Create an empty PostgreSQL database dedicated to Flow and set DATABASE_URL in apps/api/.dev.vars. Loopback development uses plain TCP. Hosted databases require a valid TLS certificate. The migration command uses DATABASE_URL from the shell first and falls back to apps/api/.dev.vars. Confirm the target before running it.
+For [Supabase transaction mode](https://supabase.com/docs/guides/database/connecting-to-postgres), copy the transaction connection string from Connect. Use the exact region, project-qualified username, URL-encoded password and port 6543 from your project. Example format:
 
-For the Next development server, set PUBLIC_ORIGIN=http://localhost:3000 in .dev.vars, then run the database command and start the two dev processes in separate terminals.
-
-~~~sh
-pnpm db:migrate
-pnpm dev:api
-pnpm dev
+~~~text
+postgresql://postgres.PROJECT_REF:ENCODED_PASSWORD@POOLER_HOST:6543/postgres
 ~~~
 
-Open http://localhost:3000. The Next development server forwards /api to the local Worker on port 8795. A hosted runner cannot reach localhost. Keep local test credentials out of production.
+Use the same table-owning role at build time and runtime. Flow uses TLS for remote hosts, disables prepared statements, and keeps migration locks within the transaction. Migrations enable row-level security for the Flow tables and revoke access for the default anonymous and authenticated API roles. Use a dedicated database with no conflicting public table names. Give preview builds separate databases. Only run trusted builds with credentials.
 
-To run API tests, set TEST_DATABASE_URL in your shell to a separate disposable PostgreSQL database and run `pnpm test`. Tests create and drop a unique schema. See [the audit guide](audit.md) for the full local sample setup.
+## Build and run
 
-## Cloudflare Pages
-
-1. Create a dedicated PostgreSQL database for Flow. Use a direct connection URL such as `postgresql://flow:URL_ENCODED_PASSWORD@db.example.com:5432/nileframe_flow`. The hostname must be reachable from the deployed Worker over TCP and support TLS. Set DATABASE_URL in your deployment shell through your secret manager. Run the migration from the repository root before first use and after pulling new migrations. This creates tables in the selected database and skips migrations already recorded. It does not import existing SQLite records.
+On Vercel choose Next.js at the repository root. Use pnpm install --frozen-lockfile and pnpm build. Leave the output directory at its framework default. For a Node server run:
 
 ~~~sh
-pnpm db:migrate
+pnpm install --frozen-lockfile
+pnpm build
+pnpm start
 ~~~
 
-2. In Cloudflare Pages create a project using the private Flow repository. Use the repository root, build command **pnpm build**, output **apps/web/out**, and compatibility date 2026-08-06 or later. The static export includes an advanced-mode _worker.js that handles /api and passes other paths to ASSETS.
-3. Enable the `nodejs_compat` compatibility flag. Add `DATABASE_URL` as an encrypted runtime secret pointing at the same PostgreSQL database. Flow connects directly, with at most one database connection per request. Check your connection limit before increasing worker concurrency. Never put this URL in a NEXT_PUBLIC variable or GitHub runner settings. Configure runtime variables PUBLIC_ORIGIN (the final HTTPS Flow origin without a trailing slash) and NILEFRAME_DASHBOARD_URL. Add SETUP_KEY and ENCRYPTION_KEY as encrypted runtime secrets. Leave ALLOW_LOOPBACK unset. Use independent preview bindings and credentials. Never deploy apps/api/wrangler.jsonc as the production configuration.
-4. Redeploy after binding changes. Verify /api/health, unlock Flow, and open Connections. Select Connect Nileframe and sign in at the configured Dashboard. Grant selected panels or all accessible panels, including future eligible memberships. Check the requesting origin before approving. Flow exchanges the one-time code automatically. No client secret needs to be copied. Choose Verify access on each destination and approve the project under its local Media Panel account. Sync panels after membership changes.
-5. Connect a GitHub account in Workers. The account needs permission to create a dedicated private repository and manage its contents, Actions settings and workflow files. Provision the worker, inspect the generated workflow, then dispatch it. Repeat for other accounts. The runtime uses GitHub OIDC. Keep account tokens out of repository files and Actions inputs. Disable the Flow account and disable the generated workflow in GitHub to stop scheduled runs entirely.
-6. Use New transfer for a supported URL or a local file. For browser uploads, storage CORS must permit PUT from the exact Flow origin, allow signed headers and expose ETag for multipart uploads. The file travels directly to storage. Keep the tab open. On interruption, choose the same file, destination, title and code to retry under the original asset ID. A runner still needs to register the upload through Media Panel.
-7. Start watchers explicitly. The initial baseline is midnight UTC on the start date. Unknown dates are held for review. Use individual URL transfers for older items. Scheduled GitHub runs can start late. Dispatch manually when immediate polling is needed. Use only sources and hosting resources you are authorized to use.
-8. Under Metadata review the returned code, provider and fields before approval. A runner applies approved changes through the bound upload. A panel-side manual edit is preserved as a conflict. Reference-code indexing must be enabled in Media Panel for its dedicated field to be populated.
+The build applies pending SQL migrations under a PostgreSQL advisory lock and records versions in flow_migrations before compiling Next.js. No separate migration command, API service or Cloudflare configuration is required. A migration failure stops the build. Back up before upgrades. The first OAuth upgrade disables legacy token accounts and revokes old runner credentials. Reconnect each account in Workers. Existing job and repository IDs are retained.
+
+For development use pnpm dev with PUBLIC_ORIGIN=http://localhost:3000. Only local sample testing needs ALLOW_LOOPBACK=true. Keep it unset on public hosts. Verify /api/health and unlock the panel.
+
+## GitHub OAuth and Actions
+
+1. [Register an OAuth App](https://github.com/settings/applications/new) with the homepage set to PUBLIC_ORIGIN. Set its one callback URL to PUBLIC_ORIGIN/api/github/callback. No GitHub App installation, private key, personal token or webhook is needed.
+2. Open Workers and choose Connect GitHub. Sign in and authorize the repo and workflow scopes. These grant broad repository access. Use dedicated accounts. Flow stores each authorization encrypted in PostgreSQL. Reconnect to rotate authorization. To revoke GitHub access, revoke the OAuth App in GitHub settings.
+3. Flow searches the public source fork network by owner ID. It reuses a matching fork under any name, otherwise creates one. The source owner gets a separate private repository. Other forks and Actions logs are public. The origin, internal account ID and worker files are visible. Credentials stay on the server. Do not use a fork for unrelated projects.
+4. Set a worker limit of 1 to 5 per account. The pool allows at most five transfer slots in total. Start worker requests one slot. Run due work fills available capacity. The scheduled probe checks for work every 15 minutes and can be delayed by GitHub. A probe is a separate short Actions run. Disable stops new authorization and invalidates current Flow credentials. Disable the workflow in GitHub to stop scheduled probes entirely.
+5. The generated workflow targets ubuntu-latest. Check [Actions terms](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features#actions) before enabling it. GitHub-hosted runners restrict activity unrelated to producing, testing, deploying or publishing the associated software. Routine third-party media transfers fall outside that scope. Use only authorized workloads and infrastructure. Multiple accounts must never be used to bypass limits.
+
+## Nileframe and transfers
+
+Install the companion Dashboard and Media Panel integrations with their own databases and storage. Set the same NILEFRAME_DASHBOARD_URL on Flow and Media Panel. Changing the domain requires reconnecting.
+
+Open Connections. Select Connect Nileframe and sign in at the configured Dashboard. Grant selected panels or all accessible panels, including future eligible memberships. Check the requesting origin before approving. Flow exchanges the one-time code automatically. No client secret needs to be copied. Choose Verify access on each destination and approve the project under its local Media Panel account. Sync panels after membership changes.
+
+1. Use New transfer for a supported URL or a local file. For browser uploads, storage CORS must permit PUT from the exact Flow origin, allow signed headers and expose ETag for multipart uploads. The file travels directly to storage. Keep the tab open. On interruption, choose the same file, destination, title and code to retry under the original asset ID. A runner still needs to register the upload through Media Panel.
+2. Start watchers explicitly. The initial baseline is midnight UTC on the start date. Unknown dates are held for review. Use individual URL transfers for older items. Scheduled GitHub runs can start late. Dispatch manually when immediate polling is needed. Use only sources and hosting resources you are authorized to use.
+3. Under Metadata review the returned code, provider and fields before approval. Flow synchronizes approved changes through the bound upload. A panel-side manual edit is preserved as a conflict. Reference-code indexing must be enabled in Media Panel for its dedicated field to be populated.
 
 ## Recovery
 

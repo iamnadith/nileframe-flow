@@ -2,7 +2,8 @@ node_modules/
 .next/
 out/
 dist/
-.wrangler/
+next-env.d.ts
+/apps/
 .venv/
 __pycache__/
 .pytest_cache/

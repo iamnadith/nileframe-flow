@@ -1,5 +1,5 @@
 export type Env = { DB: ReturnType<typeof import('./database').database>; SETUP_KEY: string; ENCRYPTION_KEY: string; PUBLIC_ORIGIN: string;
-  ALLOW_LOOPBACK?: string; NILEFRAME_DASHBOARD_URL?: string; ASSETS?: Fetcher; GITHUB_CLIENT_ID?: string; GITHUB_CLIENT_SECRET?: string };
+  ALLOW_LOOPBACK?: string; NILEFRAME_DASHBOARD_URL?: string; GITHUB_CLIENT_ID?: string; GITHUB_CLIENT_SECRET?: string };
 export type ContextEnv = { Bindings: Env; Variables: { session: string; account: string } };
 export type Job = { id: string; asset_id: string; upload_id: string; source_url: string; source_key: string; title: string;
   reference_code: string; panel_id: string; status: string; stage: string; generation: number; claim_hash: string | null;

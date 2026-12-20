@@ -1,4 +1,3 @@
-import { database } from './database';
 import { Hono } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { HTTPException } from 'hono/http-exception';
@@ -178,25 +177,9 @@ export async function maintain(env: Env) {
     env.DB.prepare("UPDATE jobs SET status='failed',error='The retry limit was reached.' WHERE status='queued' AND attempts>=max_attempts"),
     env.DB.prepare("UPDATE jobs SET status=CASE status WHEN 'cancel_requested' THEN 'cancelled' WHEN 'pause_requested' THEN 'paused' ELSE 'failed' END,error='The worker lease expired.',claim_hash=NULL WHERE lease_until<? AND (status IN ('cancel_requested','pause_requested') OR (status='running' AND attempts>=max_attempts))").bind(now()),
     env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now()),env.DB.prepare('DELETE FROM oauth_states WHERE expires_at<?').bind(now()),
+    env.DB.prepare('DELETE FROM github_states WHERE expires_at<?').bind(now()),
     env.DB.prepare('DELETE FROM worker_credentials WHERE expires_at<?').bind(now()),
   ]);
 }
-app.notFound(async c=>{ if(c.req.path.startsWith('/api/')) return c.json({error:'Endpoint not found.'},404); if(c.env.ASSETS) return c.env.ASSETS.fetch(c.req.raw); return c.text('Nileframe Flow API. Start the web app on port 3000.',200); });
+app.notFound(c=>c.json({error:'Endpoint not found.'},404));
 export { app };
-
-type RuntimeEnv=Omit<Env,'DB'> & {DATABASE_URL:string};
-async function withDatabase<T>(env:RuntimeEnv,ctx:ExecutionContext,run:(bindings:Env)=>T|Promise<T>){
-  const DB=database(env.DATABASE_URL);
-  try{return await run({...env,DB});}
-  finally{ctx.waitUntil(DB.close());}
-}
-export default {
-  fetch(request:Request,env:RuntimeEnv,ctx:ExecutionContext){
-    if(!new URL(request.url).pathname.startsWith('/api/') && env.ASSETS)return env.ASSETS.fetch(request);
-    if(!env.DATABASE_URL)return Response.json({error:'DATABASE_URL is missing.'},{status:503});
-    return withDatabase(env,ctx,bindings=>app.fetch(request,bindings,ctx));
-  },
-  scheduled(_event:ScheduledEvent,env:RuntimeEnv,ctx:ExecutionContext){
-    ctx.waitUntil(withDatabase(env,ctx,maintain));
-  }
-};
