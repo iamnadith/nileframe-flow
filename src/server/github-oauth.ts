@@ -59,7 +59,8 @@ async function api(token:string,path:string,method='GET',body?:unknown,allow404=
     if(response.status===422)conflict('GitHub rejected this operation. Check the fork network and Actions settings, then sync again.');
     throw new HTTPException(502,{message:'GitHub returned '+response.status+'. Retry synchronization.'});
   }
-  return response.status===204?null:response.json();
+  const text=await response.text();
+  return text?JSON.parse(text):null;
 }
 export async function github(env:Env,account:Account,path:string,method='GET',body?:unknown,allow404=false){
   if(!account.token)conflict('Reconnect this account through GitHub.');
@@ -103,10 +104,13 @@ export async function callback(c:Ctx,provision:(env:Env,account:Account)=>Promis
   const previous=await c.env.DB.prepare('SELECT * FROM accounts WHERE github_id=? OR lower(login)=lower(?) ORDER BY github_id NULLS LAST LIMIT 1')
     .bind(String(user.id),user.login).first<Account>();
   if(previous?.github_id&&previous.github_id!==String(user.id))conflict('This username belongs to a different GitHub identity.');
+  if(previous?.state==='removed'&&await c.env.DB.prepare('SELECT id FROM accounts WHERE id=? AND sync_until>?').bind(previous.id,now()).first())
+    conflict('Account removal is finishing. Reconnect shortly.');
   const id=previous?.id??crypto.randomUUID();
   const account=await c.env.DB.prepare(`INSERT INTO accounts(id,login,github_id,token,updated_at) VALUES(?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET login=excluded.login,github_id=excluded.github_id,token=excluded.token,
-    enabled=CASE WHEN accounts.state='reconnect' THEN 1 ELSE accounts.enabled END,updated_at=excluded.updated_at
+    enabled=CASE WHEN accounts.state IN ('reconnect','removed') THEN 1 ELSE accounts.enabled END,
+    state=CASE WHEN accounts.state='removed' THEN 'connected' ELSE accounts.state END,updated_at=excluded.updated_at
     WHERE accounts.github_id IS NULL OR accounts.github_id=excluded.github_id RETURNING *`)
     .bind(id,user.login,String(user.id),await seal(c.env,token,'github:'+id),now()).first<Account>();
   if(!account)conflict('Reconnect the GitHub account.');

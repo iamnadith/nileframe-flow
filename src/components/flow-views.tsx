@@ -1,6 +1,6 @@
 'use client';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowDownToLine, ArrowRight, ArrowUpRight, Database, Fingerprint, GitFork as Github, Link2, LoaderCircle, Play, Plus, Radio, RefreshCw, Sparkles, Square } from 'lucide-react';
+import { ArrowDownToLine, ArrowRight, ArrowUpRight, Database, Fingerprint, GitFork as Github, Link2, LoaderCircle, Play, Plus, Radio, RefreshCw, Sparkles, Square, Trash2 } from 'lucide-react';
 import { api, type Job, type Panel, type Watcher, useResource } from '@/lib/api';
 import { toast } from 'sonner';
 import { uploadFile } from '@/lib/upload';
@@ -48,7 +48,8 @@ export function ConnectionsView({data,onChange}:{data?:Connections;onChange:()=>
 type WorkerAccount={id:string;login:string;repository:string|null;state:string;enabled:number;max_workers:number;visibility:string;
   runs:{id:string;status:string;url:string}[];last_error:string|null;checked_at:number|null};
 export function WorkersView({onChange}:{onChange:()=>void}){
-  const {data,error,refresh}=useResource<{configured:boolean;accounts:WorkerAccount[]}>('/github/accounts');
+  const {data,error,refresh}=useResource<{configured:boolean;retiring:number;accounts:WorkerAccount[]}>('/github/accounts');
+  const [removing,setRemoving]=useState<WorkerAccount|null>(null);
   const [pending,setPending]=useState('');
   const [notice,setNotice]=useState('');
   const busy=!!pending;
@@ -89,7 +90,7 @@ export function WorkersView({onChange}:{onChange:()=>void}){
     popup.current=window.open('/api/github/connect','flow-github-connect','popup=yes,width=720,height=760,resizable=yes,scrollbars=yes');
     if(!popup.current)location.assign('/api/github/connect');
   }
-  const active=data?.accounts.reduce((n,a)=>n+a.runs.length,0)??0;
+  const active=(data?.accounts.reduce((n,a)=>n+a.runs.length,0)??0)+(data?.retiring??0);
   useEffect(()=>{
     if(!data?.accounts.length)return;
     const check=()=>{if(!document.hidden)void api('/github/refresh',{}).catch(()=>{});};
@@ -97,14 +98,16 @@ export function WorkersView({onChange}:{onChange:()=>void}){
     const timer=setInterval(check,30000);
     return ()=>clearInterval(timer);
   },[data?.accounts.length]);
-  async function run(path:string,body:unknown={}){
+  async function run(path:string,body:unknown={},method='POST'){
     setPending(path);setNotice('');
     try{
-      const result=await api<{state?:string;submitted?:string[]}>('/github/'+path,body);
+      const result=await api<{state?:string;submitted?:string[];removed?:boolean;warning?:string}>('/github/'+path,body,method);
       if(result.state==='capacity')toast.info('No available slots or no work due.');
       else if(result.state==='pending')toast.info('A pool check is already running.');
-      else toast.success(result.submitted?.length?'Worker dispatch requested':'Workers updated');
-    }catch(error){setNotice(error instanceof Error?error.message:'Worker update failed');}
+      else toast.success(result.removed?'GitHub account removed':result.submitted?.length?'Worker dispatch requested':'Workers updated');
+      if(result.warning)setNotice(result.warning);
+      return true;
+    }catch(error){setNotice(error instanceof Error?error.message:'Worker update failed');return false;}
     finally{setPending('');refresh();onChange();}
   }
   return <div className="flex flex-col gap-5">
@@ -118,6 +121,7 @@ export function WorkersView({onChange}:{onChange:()=>void}){
       <CardContent>
         <div className="mb-4 flex gap-1">{[0,1,2,3,4].map(i=><span key={i} className={'h-1.5 flex-1 rounded-full transition-colors '+(i<active?'bg-primary':'bg-muted')}/>)}</div>
         <p className="text-sm text-muted-foreground">{!data?'Loading GitHub accounts...':data.configured?'Connect an account to find its Flow fork or create one automatically. Forks and their Actions logs are public.':'Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET on the server to enable GitHub OAuth.'}</p>
+        {!!data?.retiring&&<p className="mt-3 text-sm text-muted-foreground">{data.retiring} slot(s) reserved while removed workers stop.</p>}
       </CardContent>
       <CardFooter className="flex-wrap gap-2">
         <Button disabled={!data?.configured||busy} onClick={connect}><Github/>Connect GitHub</Button>
@@ -147,9 +151,24 @@ export function WorkersView({onChange}:{onChange:()=>void}){
           <Button size="sm" disabled={busy||!account.enabled||account.state!=='ready'} onClick={()=>run(path+'dispatch')}><Play/>Start worker</Button>
           <Button size="sm" variant="outline" disabled={busy} onClick={()=>run(path+'provision')}>{pending===path+'provision'?<><LoaderCircle className="animate-spin"/>Syncing</>:'Sync'}</Button>
           <Button size="sm" variant="ghost" disabled={busy} onClick={()=>run(path+'control',{enabled:!account.enabled})}>{account.enabled?'Disable':'Enable'}</Button>
+          <Button size="sm" variant="destructive" aria-label={'Remove '+account.login} disabled={busy} onClick={()=>setRemoving(account)}><Trash2 data-icon="inline-start"/>Remove</Button>
         </CardFooter>
       </Card>;
     })}</div>
+    <Dialog open={!!removing} onOpenChange={open=>{if(!open&&!busy)setRemoving(null);}}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Remove GitHub account?</DialogTitle>
+          <DialogDescription>Remove {removing?.login} from Flow and revoke its worker access. Flow will try to disable its worker workflow and cancel active runs. Transfer history and the GitHub repository are preserved. You can reconnect later.</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button variant="outline" disabled={busy} onClick={()=>setRemoving(null)}>Cancel</Button>
+          <Button variant="destructive" disabled={busy} onClick={async()=>{if(removing&&await run('accounts/'+removing.id,{},'DELETE'))setRemoving(null);}}>
+            {busy?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<Trash2 data-icon="inline-start"/>}{busy?'Removing':'Remove account'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   </div>;
 }
 

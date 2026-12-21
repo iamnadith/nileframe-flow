@@ -49,6 +49,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     cookie=created.headers.get('set-cookie')!.split(';')[0];
     await expect(await call('/setup',{...login,key:env.SETUP_KEY}),409);
     await expect(await call('/logout',{}),200);
+    await expect(await call('/github/accounts/not-authorized',undefined,undefined,'DELETE'),401);
     for(const path of ['/overview','/jobs','/settings','/connections','/watchers','/github/accounts','/github/connect'])await expect(await call(path),401);
     await expect(await call('/login',{...login,password:'wrong-password-123'}),401);
     const response=await call('/login',login);await expect(response,200);
@@ -192,10 +193,12 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const source={id:1504166396,owner:{login:'iamnadith',id:1},private:false,fork:false};
     let user={id:2,login:'sample-a'},forks=0,posts=0;
     const repos:any[]=[{id:41,private:false,owner:{id:3,login:'sample-b'},source,fork:true,default_branch:'main',full_name:'sample-b/renamed'}];
-    const files:Record<number,Record<string,string>>={},runs:any[]=[];
+    const files:Record<number,Record<string,string>>={},runs:any[]=[],disabled=new Set<number>();
+    let cancellations=0;
     globalThis.fetch=async(url,init)=>{
       const path=new URL(String(url)).pathname,method=init?.method??'GET';
       const body=init?.body?JSON.parse(String(init.body)):null;
+      assert.notEqual(method,'DELETE','Account removal must never delete a GitHub repository.');
       if(path==='/.well-known/jwks')return Response.json({keys:[{...await exportJWK(publicKey),kid:'local-fixture',alg:'RS256'}]});
       if(path==='/login/oauth/access_token'){
         assert.equal(body.client_secret,env.GITHUB_CLIENT_SECRET);
@@ -230,16 +233,23 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       if(relative==='/git/commits')return Response.json({sha:'commit'});
       if(relative==='/git/refs/heads/main'){assert.equal(body.force,false);return Response.json({});}
       if(relative==='/actions/permissions')return Response.json({enabled:true});
-      if(relative==='/actions/workflows/flow-worker.yml')return Response.json({state:'active'});
+      if(relative==='/actions/workflows/flow-worker.yml')return Response.json({state:disabled.has(repo.id)?'disabled_manually':'active'});
+      if(relative==='/actions/workflows/flow-worker.yml/disable'){disabled.add(repo.id);return new Response(null,{status:204});}
+      if(relative==='/actions/workflows/flow-worker.yml/enable'){disabled.delete(repo.id);return new Response(null,{status:204});}
       if(relative.startsWith('/contents/')){
         const content=files[repo.id]?.[relative.slice(10)];
         return content?Response.json({content:Buffer.from(content).toString('base64')}):new Response(null,{status:404});
+      }
+      if(relative.startsWith('/actions/runs/')&&relative.endsWith('/cancel')){
+        cancellations++;
+        runs.find(r=>String(r.id)===relative.split('/').at(-2)).status='completed';
+        return new Response(null,{status:202});
       }
       if(relative.startsWith('/actions/runs/'))return Response.json(runs.find(r=>String(r.id)===relative.split('/').at(-1)));
       if(relative.endsWith('/runs'))return Response.json({workflow_runs:runs.filter(r=>r.repo===repo.id&&!r.hidden)});
       if(relative.endsWith('/dispatches')){
         posts++;
-        runs.push({id:posts,repo:repo.id,hidden:true,display_title:'Flow '+body.inputs.dispatch_id,status:'queued',html_url:'https://github.com/fixture'});
+        runs.push({id:posts,repo:repo.id,hidden:true,display_title:'Flow '+body.inputs.dispatch_id,status:'queued',path:'.github/workflows/flow-worker.yml',html_url:'https://github.com/fixture'});
         return new Response(null,{status:204});
       }
       throw Error('Unexpected GitHub request '+relative);
@@ -326,7 +336,62 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       await expect(await call(b+'/provision',{}),409);
       user=source.owner;
       await connect();assert.ok(files[43]);assert.equal(forks,1);
+      await t.test('removing an account revokes workers, stops its workflow and retains transfer history',async()=>{
+        const accountId=a.split('/').at(-1)!;
+        const transfer=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/retained-history/',panelId:'panel',title:'Retained transfer'}),201)).job;
+        await db.prepare("UPDATE jobs SET account_id=?,status='completed',stage='completed' WHERE id=?").bind(accountId,transfer.id).run();
+        const revoked='r'.repeat(43);
+        await db.prepare('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,?,?)')
+          .bind(await digest(revoked),accountId,now()+3600).run();
+        await expect(await call('/worker/work-state',undefined,revoked),200);
+        const response=await expect(await call(a,undefined,undefined,'DELETE'),200);
+        assert.deepEqual(response,{removed:true});
+        assert.ok(disabled.has(42));assert.ok(cancellations>0);
+        assert.equal(repos.length,3);
+        const list=await expect(await call('/github/accounts'),200);
+        assert.ok(!list.accounts.some((entry:any)=>entry.id===accountId));
+        assert.ok(!(await expect(await call('/overview'),200)).workers.some((entry:any)=>entry.id===accountId));
+        await expect(await call('/worker/work-state',undefined,revoked),401);
+        assert.equal(await db.prepare('SELECT count(*) AS n FROM worker_credentials WHERE account_id=?').bind(accountId).first('n'),0);
+        const archived=await db.prepare('SELECT * FROM accounts WHERE id=?').bind(accountId).first<any>();
+        assert.equal(archived.state,'removed');assert.equal(archived.token,'');assert.equal(archived.enabled,0);
+        const kept=await db.prepare('SELECT asset_id,upload_id,account_id FROM jobs WHERE id=?').bind(transfer.id).first<any>();
+        assert.deepEqual(kept,{asset_id:transfer.asset_id,upload_id:transfer.upload_id,account_id:accountId});
+        await expect(await call(a+'/control',{enabled:true}),404);
+        await expect(await call(a+'/provision',{}),404);
+        await expect(await call(a+'/dispatch',{}),409);
+        const before=cancellations;
+        await expect(await call(a,undefined,undefined,'DELETE'),200);
+        assert.equal(cancellations,before);
+        user={id:2,login:'sample-a'};
+        assert.equal(await connect(),a);
+        assert.equal(forks,1);assert.ok(!disabled.has(42));
+        assert.equal(await db.prepare('SELECT enabled FROM accounts WHERE id=?').bind(accountId).first('enabled'),1);
+      });
+      await t.test('a repository ownership mismatch cannot prevent local removal or touch the other repository',async()=>{
+        const otherBefore=await db.prepare('SELECT token FROM accounts WHERE github_id=?').bind('2').first('token');
+        const result=await expect(await call(b,undefined,undefined,'DELETE'),200);
+        assert.equal(result.removed,true);assert.match(result.warning,/shutdown could not/);
+        assert.ok(!disabled.has(41));
+        assert.equal(await db.prepare('SELECT token FROM accounts WHERE github_id=?').bind('2').first('token'),otherBefore);
+        assert.ok((await expect(await call('/github/accounts'),200)).retiring>0);
+        runs.filter(run=>run.repo===41).forEach(run=>{run.status='completed';});
+        await expect(await call('/github/refresh',{}),200);
+        assert.equal((await expect(await call('/github/accounts'),200)).retiring,0);
+      });
     }finally{globalThis.fetch=original;}
+  });
+  await t.test('concurrent removal is idempotent even for an account that was never provisioned',async()=>{
+    const id=crypto.randomUUID();
+    await db.prepare('INSERT INTO accounts(id,login,token,updated_at) VALUES(?,?,?,?)').bind(id,'unprovisioned-fixture','invalid-expired-credential',now()).run();
+    await db.prepare("INSERT INTO dispatches(id,account_id,state,created_at,updated_at) VALUES(?,?,'uncertain',?,?)")
+      .bind(crypto.randomUUID(),id,now()-700,now()-700).run();
+    const reservedBefore=(await expect(await call('/github/accounts'),200)).retiring;
+    const responses=await Promise.all([call('/github/accounts/'+id,undefined,undefined,'DELETE'),call('/github/accounts/'+id,undefined,undefined,'DELETE')]);
+    for(const response of responses)assert.deepEqual(await expect(response,200),{removed:true});
+    assert.equal(await db.prepare('SELECT token FROM accounts WHERE id=?').bind(id).first('token'),'');
+    assert.equal((await expect(await call('/github/accounts'),200)).retiring,reservedBefore);
+    await expect(await call('/github/accounts/missing-account',undefined,undefined,'DELETE'),404);
   });
   await t.test('login throttling, expiry and server-side session revocation',async()=>{
     const login={username:'admin',password:'local-test-password-123'};

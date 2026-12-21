@@ -10,8 +10,9 @@ const jwks=createRemoteJWKSet(new URL('https://token.actions.githubusercontent.c
 import {callback,configured,connectGitHub,github,type Account} from './github-oauth';
 import {synchronize} from './github-repository';
 import {pool} from './github-pool';
+import {removeAccount,removedRuns} from './github-removal';
 const workflowPath='.github/workflows/flow-worker.yml';
-async function accountFor(env:Env,id:string){const row=await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(id).first<Account>();if(!row)throw new HTTPException(404,{message:'GitHub account not found.'});return row;}
+async function accountFor(env:Env,id:string){const row=await env.DB.prepare("SELECT * FROM accounts WHERE id=? AND state<>'removed'").bind(id).first<Account>();if(!row)throw new HTTPException(404,{message:'GitHub account not found.'});return row;}
 function workerWorkflow(env:Env,account:Account){
   return `name: Nileframe Flow worker
 run-name: Flow \${{ inputs.dispatch_id || github.run_id }}
@@ -104,8 +105,8 @@ githubRoutes.get('/callback',async c=>{
   }
 });
 githubRoutes.get('/accounts',async c=>{
-  const accounts=await c.env.DB.prepare('SELECT id,login,repository,enabled,max_workers,state,visibility,checked_at,runs,last_error FROM accounts ORDER BY login').all<Account>();
-  return c.json({configured:configured(c.env),accounts:accounts.results.map(a=>{
+  const accounts=await c.env.DB.prepare("SELECT id,login,repository,enabled,max_workers,state,visibility,checked_at,runs,last_error FROM accounts WHERE state<>'removed' ORDER BY login").all<Account>();
+  return c.json({configured:configured(c.env),retiring:(await removedRuns(c.env)).length,accounts:accounts.results.map(a=>{
     try{
       const runs=JSON.parse(a.runs);
       if(Array.isArray(runs))return {...a,runs:runs.filter(r=>r&&typeof r.status==='string'&&typeof r.url==='string'&&r.url.startsWith('https://github.com/'))};
@@ -115,13 +116,15 @@ githubRoutes.get('/accounts',async c=>{
 });
 githubRoutes.post('/refresh',async c=>c.json(await pool(c.env,'inspect')));
 githubRoutes.post('/auto',async c=>c.json(await pool(c.env,'auto')));
+githubRoutes.delete('/accounts/:id',async c=>c.json(await removeAccount(c.env,c.req.param('id'))));
 githubRoutes.post('/accounts/:id/provision',async c=>c.json(await provision(c.env,await accountFor(c.env,c.req.param('id')))));
 githubRoutes.post('/accounts/:id/dispatch',async c=>c.json(await pool(c.env,'manual',c.req.param('id'))));
 githubRoutes.post('/accounts/:id/control',async c=>{
   const {enabled,maxWorkers}=z.object({enabled:z.boolean(),maxWorkers:z.number().int().min(1).max(5).optional()}).parse(await boundedJson(c.req.raw));
   const account=await accountFor(c.env,c.req.param('id'));
-  await c.env.DB.prepare('UPDATE accounts SET enabled=?,max_workers=coalesce(?,max_workers),updated_at=? WHERE id=?')
+  const changed=await c.env.DB.prepare("UPDATE accounts SET enabled=?,max_workers=coalesce(?,max_workers),updated_at=? WHERE id=? AND state<>'removed'")
     .bind(enabled?1:0,maxWorkers??null,now(),account.id).run();
+  if(!changed.meta.changes)throw new HTTPException(404,{message:'GitHub account not found.'});
   if(!enabled)await c.env.DB.prepare('DELETE FROM worker_credentials WHERE account_id=?').bind(account.id).run();
   return c.json({ok:true});
 });

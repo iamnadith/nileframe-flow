@@ -75,7 +75,7 @@ app.get('/api/overview',async c=>{
   const [counts,recent,workers,watchers]=await c.env.DB.batch([
     c.env.DB.prepare('SELECT status,count(*) AS total,sum(bytes) AS bytes FROM jobs GROUP BY status'),
     c.env.DB.prepare('SELECT id,title,status,stage,bytes,total_bytes,updated_at,reference_code,asset_id,upload_id,media_id FROM jobs ORDER BY updated_at DESC LIMIT 12'),
-    c.env.DB.prepare('SELECT id,login,repository,state,enabled FROM accounts'),
+    c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed'"),
     c.env.DB.prepare('SELECT count(*) AS total,sum(enabled) AS enabled FROM watchers')]);
   return c.json({counts:counts.results,recent:recent.results,workers:workers.results,watchers:watchers.results[0]});
 });

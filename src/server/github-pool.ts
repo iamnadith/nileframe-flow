@@ -2,6 +2,7 @@ import { github,conflict,type Account } from './github-oauth';
 import { now,random } from './security';
 import type { Env } from './types';
 import { HTTPException } from 'hono/http-exception';
+import {reconcileRemoved} from './github-removal';
 
 const workflow='/actions/workflows/flow-worker.yml';
 type Run={id:string;status:string;url:string};
@@ -73,9 +74,9 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual',target?:string
     .bind(key,now()+150,now()).run();
   if(!lock.meta.changes)return {state:'pending',submitted:[]};
   try{
-    const accounts=(await env.DB.prepare("SELECT * FROM accounts WHERE repository_id IS NOT NULL AND github_id IS NOT NULL ORDER BY updated_at,id").all<Account>()).results;
+    const accounts=(await env.DB.prepare("SELECT * FROM accounts WHERE state<>'removed' AND repository_id IS NOT NULL AND github_id IS NOT NULL ORDER BY updated_at,id").all<Account>()).results;
     if(target&&!accounts.some(a=>a.id===target&&a.enabled&&a.state==='ready'))conflict('Enable and sync this account first.');
-    let total=0,blocked=false;
+    let total=await reconcileRemoved(env,accounts.find(account=>account.enabled&&!!account.token)),blocked=false;
     const members=[];
     for(const account of accounts){
       if(account.state!=='ready'&&!account.workflow_sha)continue;

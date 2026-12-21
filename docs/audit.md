@@ -23,10 +23,13 @@ node tools/generate-worker.mjs
 node tools/audit-local.mjs --test-build
 node tools/audit-local.mjs --test-api
 node tools/audit-local.mjs --test-migrations
+node tools/audit-local.mjs --test-worker-removal
 node tools/audit-local.mjs --keep
 ~~~
 
 The harness creates separate PostgreSQL databases for Dashboard, Media Panel and Flow. It runs the Flow migration twice before serving the API. The --test-api option runs the API suite alone on an isolated local PostgreSQL cluster.
+
+The --test-worker-removal option runs a lightweight Next.js browser fixture on a fresh PostgreSQL database. Build Flow first and install the browser test dependencies described below. It checks confirmation cancellation, failure recovery, deleting only the selected account, and runner credential revocation without connecting to GitHub.
 
 The sample preview uses http://127.0.0.1:8795 and the fixture-only administrator operator with password local-sample-password-only. Never use these credentials in another environment. The console prints the other two loopback URLs. The local test seeds verified sample sessions, performs consent through the real forms, and uses short-lived credentials. The test invokes finite workers during the scenarios. It does not run ongoing workers after the audit. Stop with Ctrl+C. Omitting --keep shuts down after testing. The report appears in .runtime/audit-results.json.
 

@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+
+const origin=process.env.FLOW_TEST_URL;
+assert.ok(origin&&/^http:\/\/127\.0\.0\.1:\d+$/.test(origin),'Requires an isolated loopback fixture.');
+const {chromium}=createRequire(new URL('../.runtime/browser-tests/package.json',import.meta.url))('playwright-core');
+const browser=await chromium.launch({channel:'chrome',headless:true});
+try{
+  const page=await browser.newPage({viewport:{width:1280,height:900}});
+  const errors=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  await page.goto(origin);
+  await page.getByLabel('Installation key').fill(process.env.FLOW_TEST_SETUP_KEY);
+  await page.getByLabel('Username').fill('removal-admin');
+  await page.getByLabel('Password',{exact:true}).fill('fixture-removal-password');
+  await page.getByLabel('Confirm password').fill('fixture-removal-password');
+  await page.getByRole('button',{name:'Create administrator',exact:true}).click();
+  await page.getByText('Workers',{exact:true}).first().click();
+  await page.getByText('removal-fixture',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'Remove removal-fixture',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'Remove GitHub account?'});
+  await dialog.waitFor();
+  await dialog.getByRole('button',{name:'Cancel',exact:true}).click();
+  await dialog.waitFor({state:'hidden'});
+  await page.getByText('removal-fixture',{exact:true}).waitFor();
+  console.log('Cancel keeps the account connected.');
+  await page.route('**/api/github/accounts/*',route=>route.request().method()==='DELETE'?route.fulfill({status:503,json:{error:'Fixture removal failed'}}):route.continue());
+  await page.getByRole('button',{name:'Remove removal-fixture',exact:true}).click();
+  await dialog.getByRole('button',{name:'Remove account',exact:true}).click();
+  await dialog.getByRole('button',{name:'Remove account',exact:true}).waitFor();
+  await page.getByText('Fixture removal failed',{exact:true}).waitFor();
+  await page.getByText('removal-fixture',{exact:true}).waitFor();
+  console.log('Failed removal preserves the account and permits retry.');
+  await page.unroute('**/api/github/accounts/*');
+  await dialog.getByRole('button',{name:'Remove account',exact:true}).click();
+  await dialog.waitFor({state:'hidden'});
+  await page.getByText('removal-fixture',{exact:true}).waitFor({state:'hidden'});
+  await page.getByText('keep-fixture',{exact:true}).waitFor();
+  const accounts=await (await page.request.get(origin+'/api/github/accounts')).json();
+  assert.deepEqual(accounts.accounts.map(a=>a.login),['keep-fixture']);
+  const revoked=await page.request.get(origin+'/api/worker/work-state',{headers:{authorization:'Bearer '+process.env.FLOW_TEST_WORKER_TOKEN}});
+  assert.equal(revoked.status(),401);
+  assert.deepEqual(errors,[]);
+  await page.screenshot({path:'.runtime/worker-removal.png'});
+  console.log('Confirmed removal hides only the selected account and revokes its runner access.');
+}finally{await browser.close();}

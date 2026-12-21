@@ -72,6 +72,25 @@ if(process.argv.includes('--test-build')){
       assert.equal((await pg.db.query('SELECT * FROM flow_migrations')).rowCount,3);
     }
   }finally{await cleanup();}
+}else if(process.argv.includes('--test-worker-removal')){
+  try{
+    const pg=await database(),flowPort=await port(),flowOrigin='http://127.0.0.1:'+flowPort;
+    const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:pg.url}});
+    assert.equal(await migrate.done,0,migrate.auditLog);
+    const fixtureId=randomUUID(),otherId=randomUUID(),token=secret();
+    await pg.db.query("INSERT INTO accounts(id,login,token,updated_at) VALUES($1,'removal-fixture','fixture-token',0),($2,'keep-fixture','fixture-token',0)",[fixtureId,otherId]);
+    await pg.db.query('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES($1,$2,$3)',[hash(token),fixtureId,Math.floor(Date.now()/1000)+3600]);
+    const key=secret();
+    const server=processRun('flow',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,NODE_ENV:'production',DATABASE_URL:pg.url,PUBLIC_ORIGIN:flowOrigin,SETUP_KEY:key,ENCRYPTION_KEY:randomBytes(32).toString('hex'),ALLOW_LOOPBACK:'true',GITHUB_CLIENT_ID:'',GITHUB_CLIENT_SECRET:'',NILEFRAME_DASHBOARD_URL:''}});
+    await waitHttp(flowOrigin+'/api/health',server);
+    const check=processRun('worker-removal-browser',process.execPath,['tools/audit-worker-removal.mjs'],{cwd:root,env:{...process.env,FLOW_TEST_URL:flowOrigin,FLOW_TEST_SETUP_KEY:key,FLOW_TEST_WORKER_TOKEN:token}});
+    const code=await check.done;
+    console.log(check.auditLog);
+    assert.equal(code,0,check.auditLog);
+    const row=(await pg.db.query('SELECT state,token,enabled FROM accounts WHERE id=$1',[fixtureId])).rows[0];
+    assert.deepEqual(row,{state:'removed',token:'',enabled:'0'});
+    assert.equal((await pg.db.query('SELECT * FROM worker_credentials WHERE account_id=$1',[fixtureId])).rowCount,0);
+  }finally{await cleanup();}
 }else if(process.argv.includes('--test-api')||process.argv.includes('--test-migrations')){
   try{
     const pg=await database();
