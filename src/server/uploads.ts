@@ -8,6 +8,30 @@ import { boundedJson,externalJson,now } from './security';
 import type { ContextEnv,Env,Job } from './types';
 
 export const uploadRoutes=new Hono<ContextEnv>();
+export async function authorizePanel(env:Env,id:string){
+  const panel=await destination(env,id);
+  const response=await fetch(panel.url+'/api/v1/integrations/session',{headers:{authorization:'Bearer '+panel.token,
+    'X-Nileframe-Installation':panel.installationId},signal:AbortSignal.timeout(15000),redirect:'manual'});
+  const result=await response.json() as {authorized?:boolean;approvalUrl?:string;installationId?:string};
+  if(response.ok&&result.authorized&&result.installationId===panel.installationId){
+    // Consent belongs to Media Panel. Only its verified session can resume these
+    // jobs, keeping their asset, upload, registration and metadata identities.
+    const recovered=await env.DB.prepare(`WITH recovered AS (
+      UPDATE jobs SET status='queued',error=NULL,attempts=0,available_at=?,updated_at=?,claim_hash=NULL,lease_until=NULL
+      WHERE panel_id=? AND status IN ('failed','blocked') AND error='panel_approval_required' AND kind='download'
+      RETURNING id,generation)
+      INSERT INTO events(job_id,kind,data,dedupe,created_at)
+      SELECT id,'panel_access_confirmed',json_build_object('generation',generation)::text,?||id,? FROM recovered RETURNING job_id`)
+      .bind(now(),now(),id,'panel-access:'+crypto.randomUUID()+':',now()).all();
+    return {authorized:true as const,recoveredJobs:recovered.results.length};
+  }
+  if(response.status===428&&result.approvalUrl){
+    const url=new URL(result.approvalUrl);
+    if(url.origin===panel.url&&url.pathname==='/integrations/approve'&&!url.username&&!url.password)
+      return {authorized:false as const,approvalUrl:url.href};
+  }
+  throw new HTTPException(409,{message:'Check panel permissions and sync your connection.'});
+}
 type FileJob=Job & {upload_input:string};
 const fileInput=jobInput.omit({sourceUrl:true,quality:true}).extend({
   sha256:z.string().regex(/^[a-f0-9]{64}$/),size:z.number(),mime:z.string(),name:z.string()
@@ -31,17 +55,7 @@ async function send(env:Env,job:FileJob,path:string,data:unknown){
   return result;
 }
 uploadRoutes.post('/panels/:id/authorize',async c=>{
-  const panel=await destination(c.env,c.req.param('id'));
-  const response=await fetch(panel.url+'/api/v1/integrations/session',{headers:{authorization:'Bearer '+panel.token,
-    'X-Nileframe-Installation':panel.installationId},signal:AbortSignal.timeout(15000),redirect:'manual'});
-  const result=await response.json() as {authorized?:boolean;approvalUrl?:string;installationId?:string};
-  if(response.ok && result.authorized && result.installationId===panel.installationId)return c.json({authorized:true});
-  if(response.status===428 && result.approvalUrl){
-    const url=new URL(result.approvalUrl);
-    if(url.origin===panel.url && url.pathname==='/integrations/approve'&&!url.username&&!url.password)
-      return c.json({approvalUrl:url.href});
-  }
-  throw new HTTPException(409,{message:'Check panel permissions and sync your connection.'});
+  return c.json(await authorizePanel(c.env,c.req.param('id')));
 });
 uploadRoutes.post('/uploads',async c=>{
   const input=fileInput.parse(await boundedJson(c.req.raw));

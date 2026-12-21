@@ -23,6 +23,9 @@ node tools/generate-worker.mjs
 node tools/audit-local.mjs --test-build
 node tools/audit-local.mjs --test-api
 node tools/audit-local.mjs --test-migrations
+node tools/audit-local.mjs --test-library
+node tools/audit-local.mjs --test-metadata-ui
+node tools/audit-local.mjs --test-panel-access-ui
 node tools/audit-local.mjs --test-worker-removal
 node tools/audit-local.mjs --test-site-browser
 node tools/audit-local.mjs --keep
@@ -52,3 +55,7 @@ node tools/audit-browser.mjs
 The browser check verifies login and sign-out, injects a 502 HTML overview response, checks navigation and simulates a failed worker sync and account refresh. It also uploads a fresh one-second generated file, confirms the stored title conflict is visible, and captures desktop and mobile screenshots under .runtime. This extra sample remains queued because the preview has no continuous runner.
 
 The --test-site-browser fixture uses generated sample listing records rather than live source videos. It checks category/site menus, search, worker claim/result loading, selection across pages, oversized-page continuation, failed refresh recovery, exact per-asset bulk transfer identity, duplicate prevention, and desktop/mobile layouts. The Python tests separately exercise all five pinned provider adapters and strict metadata parsing.
+
+The metadata library test exercises provider IDs, aliases, English display priority, exact asset/media associations, stale approvals, edited cast membership and concurrent indexing. The metadata UI test uses intercepted sample API responses for review drafts, missing English fields, actor/release links, original text and mobile layout. The panel access UI test holds and cancels consent requests, checks immutable input snapshots and verifies that unmounted or stale requests cannot queue transfers. The source browser test also verifies that panel consent preserves selections and resumes the original operation.
+
+The full integration audit verifies that real Media Panel consent recovers a previously approval-blocked asset, then checks English metadata, actor identities and project data in both Flow and the exact registered Media Panel record. Live provider availability is checked separately with [the read-only metadata audit](metadata-providers.md).

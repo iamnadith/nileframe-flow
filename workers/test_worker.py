@@ -28,6 +28,9 @@ HTML = """
 """
 
 class MetadataContract(unittest.TestCase):
+    def setUp(self):
+        missing=patch.object(runner,'r18dev_metadata',side_effect=ValueError('The provider did not return a matching release identifier'))
+        missing.start();self.addCleanup(missing.stop)
     def test_exact_code_and_per_field_provenance(self):
         result = runner.javbus_metadata('abc-001', HTML)
         self.assertEqual(result['patch'], dict(referenceCode='ABC-001', title='Example release',
@@ -78,12 +81,12 @@ class MetadataContract(unittest.TestCase):
                     return {'job': {'id': 'unrelated-transfer'}}
                 self.fail('Unexpected operation ' + path)
             worker.api = api
-            with patch.object(runner, 'javbus_metadata', return_value={'malformed': 'private content'}), patch.object(worker, 'process') as transfer, redirect_stderr(io.StringIO()):
+            with patch.object(runner, 'javdb_metadata', side_effect=ValueError('The provider returned a different reference code')), patch.object(runner, 'javbus_metadata', return_value={'malformed': 'private content'}), patch.object(runner,'english_metadata',return_value={'malformed':'private content'}), patch.object(worker, 'process') as transfer, redirect_stderr(io.StringIO()):
                 worker.run(once=True)
             transfer.assert_called_once_with({'id': 'unrelated-transfer'})
             self.assertEqual(len(reports), 2)
             self.assertEqual(reports[1]['candidates'], [])
-            self.assertEqual(reports[1]['errors'], [{'provider': 'javbus', 'error': 'Provider metadata was rejected by Flow (HTTP 400).'}])
+            self.assertEqual(reports[1]['errors'], [{'provider': 'multi-source', 'error': 'Provider metadata was rejected by Flow (HTTP 400).'}])
 
     def test_metadata_report_outage_and_stale_claim_have_finite_recovery(self):
         with TemporaryDirectory() as root:
@@ -104,7 +107,7 @@ class MetadataContract(unittest.TestCase):
                     patch.object(worker, 'api') as report, redirect_stderr(io.StringIO()):
                 worker.lookup_metadata({'id': 'fixture', 'referenceCode': 'ABC-001', 'claimToken': 'c' * 43})
             self.assertEqual(report.call_args.args[1]['candidates'], [])
-            self.assertEqual(report.call_args.args[1]['errors'][0]['error'], 'The provider did not return a recognized metadata page')
+            self.assertEqual(next(e['error'] for e in report.call_args.args[1]['errors'] if e['provider']=='javbus'), 'The provider did not return a recognized metadata page')
 
 class JavDBContract(unittest.TestCase):
     DETAIL = '''<h2 class="title"><strong class="current-title">Fixture release</strong></h2>
@@ -137,7 +140,7 @@ class JavDBContract(unittest.TestCase):
                     if supplied == listing:
                         result = runner.javdb_metadata('ABC-001')
                         self.assertEqual(result['provider'], 'javdb')
-                        self.assertEqual(fetch.call_args.args[0], 'https://javdb.com/v/fixture')
+                        self.assertEqual(fetch.call_args.args[0], 'https://javdb.com/v/fixture?locale=en')
                         self.assertEqual(fetch.call_args.kwargs['allowed_hosts'], {'javdb.com', 'www.javdb.com'})
                     else:
                         with self.assertRaises(ValueError):
@@ -154,12 +157,120 @@ class JavDBContract(unittest.TestCase):
         result = runner.javdb_metadata('ABC-001', self.DETAIL)
         with TemporaryDirectory() as root:
             worker = runner.Worker('https://flow.example.test', 'fixture', root)
-            with patch.object(runner, 'javbus_metadata', side_effect=ValueError('The provider did not return a recognized metadata page')), \
+            with patch.object(runner, 'r18dev_metadata', side_effect=ValueError('The provider did not return a matching release identifier')), \
                     patch.object(runner, 'javdb_metadata', return_value=result), patch.object(worker, 'api') as report, redirect_stderr(io.StringIO()):
                 worker.lookup_metadata({'id': 'fixture', 'referenceCode': 'ABC-001', 'claimToken': 'c' * 43})
             body = report.call_args.args[1]
-            self.assertEqual(body['candidates'][0]['provider'], 'javdb')
-            self.assertEqual(body['errors'][0]['provider'], 'javbus')
+            self.assertEqual(body['candidates'][0]['provider'], 'multi-source')
+            self.assertEqual(body['candidates'][0]['provenance']['title']['provider'], 'javdb')
+            self.assertEqual(body['errors'][0]['provider'], 'r18dev')
+
+
+class EnglishMetadataContract(unittest.TestCase):
+    DATA={'dvd_id':'ABC-001','content_id':'abc00001','title_en':'Example release','title_ja':'\u30b5\u30f3\u30d7\u30eb\u4f5c\u54c1',
+          'title_en_is_machine_translation':False,'maker_id':1,'maker_name_en':'Example studio','maker_name_ja':'\u30b9\u30bf\u30b8\u30aa',
+          'actresses':[{'id':2,'name_romaji':'Example Performer','name_kanji':'\u4f8b\u540d'}],
+          'categories':[{'id':3,'name_en':'Example tag','name_ja':'\u5206\u985e'}],
+          'directors':[{'id':4,'name_romaji':'Example Director','name_kanji':'\u76e3\u7763'}],
+          'series_id':5,'series_name_en':'Example series','series_name_ja':'\u4f5c\u54c1\u96c6'}
+
+    def candidate(self,**overrides):
+        return runner.r18dev_metadata('ABC-001',{'content_id':'abc00001'},{**self.DATA,**overrides})
+
+    def test_exact_dvd_code_is_required_even_when_lookup_returns_a_content_id(self):
+        for identity in (None,'ABC-002'):
+            with self.subTest(identity=identity),self.assertRaises(ValueError):self.candidate(dvd_id=identity)
+
+    def test_verified_provider_english_fields_keep_originals_and_stable_entity_ids(self):
+        result=runner.english_metadata('ABC-001',[self.candidate()])
+        self.assertEqual(result['provider'],'multi-source')
+        self.assertEqual(result['patch']['title'],'Example release')
+        self.assertEqual(result['patch']['performers'],['Example Performer'])
+        self.assertEqual(result['projectData']['original']['title'],self.DATA['title_ja'])
+        self.assertEqual(result['projectData']['presentation']['formatVersion'],2)
+        self.assertTrue(all(e['provider']=='r18dev' and e['sourceId'] for e in result['projectData']['entities']))
+        self.assertTrue(all(p['referenceCode']=='ABC-001' and p['provider']=='r18dev' for p in result['provenance'].values()))
+
+    def test_provider_machine_title_and_untranslated_names_are_not_invented_as_english(self):
+        raw=self.candidate(title_en_is_machine_translation=True,actresses=[{'id':2,'name_romaji':'','name_kanji':'\u4f8b\u540d'}])
+        result=runner.english_metadata('ABC-001',[raw])
+        self.assertEqual(result['patch']['title'],'ABC-001')
+        self.assertNotIn('performers',result['patch'])
+        self.assertIn('title',result['projectData']['presentation']['untranslatedFields'])
+        self.assertIn('English title unavailable',result['projectData']['presentation']['notes'])
+        self.assertEqual(result['projectData']['entities'][0]['originalName'],'\u4f8b\u540d')
+
+    def test_fields_merge_from_their_actual_provider_and_do_not_join_entities_by_name(self):
+        first=self.candidate(categories=[])
+        second=runner.javdb_metadata('ABC-001',JavDBContract.DETAIL)
+        second['projectData']['entities']=[{'kind':'performer','provider':'javdb','sourceId':'different-provider-id','name':'Example Performer'}]
+        result=runner.english_metadata('ABC-001',[first,second])
+        self.assertEqual(result['provenance']['title']['provider'],'r18dev')
+        self.assertEqual(result['provenance']['tags']['provider'],'javdb')
+        self.assertEqual(result['patch']['tags'],['Fixture tag'])
+        self.assertEqual(sorted(e['provider'] for e in result['projectData']['entities'] if e['name']=='Example Performer'),['javdb','r18dev'])
+
+    def test_physical_bundle_title_is_preserved_without_becoming_the_film_display_title(self):
+        candidate=runner.javdb_metadata('ABC-001',JavDBContract.DETAIL.replace('Fixture release','Limited edition photo set'))
+        result=runner.english_metadata('ABC-001',[candidate])
+        self.assertEqual(result['patch']['title'],'ABC-001')
+        self.assertEqual(result['projectData']['original']['title'],'Limited edition photo set')
+        self.assertTrue(any('physical edition' in note for note in result['projectData']['presentation']['notes']))
+
+    def test_partial_english_lists_are_flagged_when_a_name_has_no_verified_english_alias(self):
+        for field in ['performers','tags']:
+            with self.subTest(field=field):
+                first=self.candidate()
+                first['patch'][field]=['Example One','Example Two']
+                first['projectData']['original'][field]=['Original One','Original Two','\u4f8b\u540d']
+                result=runner.english_metadata('ABC-001',[first])
+                self.assertEqual(result['patch'][field],['Example One','Example Two'])
+                self.assertIn(field,result['projectData']['presentation']['untranslatedFields'])
+
+    def test_a_complete_later_provider_list_replaces_a_partial_list_with_its_own_provenance(self):
+        for field in ['performers','tags']:
+            with self.subTest(field=field):
+                first=self.candidate()
+                first['patch'][field]=['Example One','Example Two']
+                first['projectData']['original'][field]=['Original One','Original Two','\u4f8b\u540d']
+                second=runner.javdb_metadata('ABC-001',JavDBContract.DETAIL)
+                second['patch'][field]=['Verified One','Verified Two','Verified Three']
+                second['projectData']['original'][field]=['Original One','Original Two','Original Three']
+                result=runner.english_metadata('ABC-001',[first,second])
+                self.assertEqual(result['patch'][field],['Verified One','Verified Two','Verified Three'])
+                self.assertEqual(result['provenance'][field]['provider'],'javdb')
+                self.assertNotIn(field,result['projectData']['presentation']['untranslatedFields'])
+
+    def test_english_actor_label_and_provider_tag_facet_keep_stable_links(self):
+        html=JavDBContract.DETAIL.replace('\u6f14\u54e1:','Actor(s):').replace('<a>Fixture performer</a>','<a href="/actors/fixtureActor">Fixture performer</a>').replace('<a>Fixture tag</a>','<a href="/tags?c6=12">Fixture tag</a>')
+        candidate=runner.javdb_metadata('ABC-001',html)
+        self.assertEqual(candidate['patch']['performers'],['Fixture performer'])
+        identities={(e['kind'],e['sourceId']) for e in candidate['projectData']['entities']}
+        self.assertIn(('performer','fixtureActor'),identities)
+        self.assertIn(('tag','/tags?c6=12'),identities)
+
+
+class TransferOutcomes(unittest.TestCase):
+    def test_panel_approval_is_blocked_and_no_download_starts(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            job={'id':'job','asset_id':'00000000-0000-4000-8000-000000000000','upload_id':'upload','generation':1,'claimToken':'token','stage':'queued'}
+            with patch.object(worker,'panel',side_effect=runner.RemoteError(428,'panel_approval_required','PRIVATE_URL_AND_TITLE')),patch.object(worker,'release') as released,patch.object(worker,'download') as download,redirect_stderr(io.StringIO()) as errors:
+                outcome=worker.process(job)
+            self.assertEqual(outcome,'blocked');download.assert_not_called()
+            released.assert_called_once_with(job,'blocked','panel_approval_required')
+            self.assertIn('stage=queued code=panel_approval_required',errors.getvalue())
+            self.assertNotIn('PRIVATE_URL_AND_TITLE',errors.getvalue())
+
+    def test_permanent_failure_reports_failed_and_entrypoint_respects_failure_exit(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            job={'id':'job','asset_id':'00000000-0000-4000-8000-000000000000','upload_id':'upload','generation':1,'claimToken':'token','stage':'queued'}
+            with patch.object(worker,'panel',side_effect=runner.RemoteError(403,'untrusted_private_code')),patch.object(worker,'release') as released,redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(worker.process(job),'failed')
+            self.assertEqual(released.call_args.args[1],'failed')
+            self.assertNotIn('untrusted_private_code',errors.getvalue())
+        with patch.object(runner,'main',return_value=1):self.assertEqual(runner.entrypoint(),1)
 
 
 class UavContract(unittest.TestCase):
@@ -287,6 +398,22 @@ class BrowseContract(unittest.TestCase):
                 with self.subTest(task=task), self.assertRaises(ValueError):
                     runner.browse_listing(task)
             fetch.assert_not_called()
+
+    def test_full_fc2_identifier_is_preserved_in_browser_and_watcher_reports(self):
+        from uav_downloader.apps.watch_categories import SITES
+        variants = ['FC2-PPV-1234567', 'FC2 PPV 1234567', 'FC2-1234567', '\uff26\uff23\uff12\uff0d\uff30\uff30\uff36\uff0d\uff11\uff12\uff13\uff14\uff15\uff16\uff17']
+        for title in variants:
+            with self.subTest(title=title):
+                self.assertEqual(runner.infer_reference_code(title), 'FC2-PPV-1234567')
+        row = {'title': 'Fixture FC2-PPV-1234567', 'url': 'https://jable.tv/videos/ppv-1234567/', 'date': '2026-06-01'}
+        with patch.object(SITES['JableTV']['browser'], 'fetch_page', return_value=[row]):
+            self.assertEqual(runner.browse_listing(self.task())['items'][0]['referenceCode'], 'FC2-PPV-1234567')
+            with TemporaryDirectory() as root:
+                worker = runner.Worker('https://flow.example.test', 'fixture', root)
+                reports = []
+                worker.api = lambda path, data: reports.append(data)
+                worker.scan({'provider': 'JableTV', 'category': 'latest', 'baseline': 0, 'claimToken': 'test', 'id': 'sample'})
+                self.assertEqual(reports[0]['items'][0]['referenceCode'], 'FC2-PPV-1234567')
 
     def test_provider_failure_is_reported_as_failed_and_a_stale_result_is_discarded(self):
         from uav_downloader.apps.watch_categories import SITES

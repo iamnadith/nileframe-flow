@@ -103,8 +103,14 @@ try{
   assert.ok(panel,'Requires an enabled fixture-panel destination.');
   await choose('Destination panel',panel.name);
   await choose('Quality','720p');
+  let approved=false;
+  await page.route('**/api/panels/*/authorize',route=>route.fulfill({status:200,json:approved?{authorized:true,recoveredJobs:0}:{authorized:false,approvalUrl:'https://panel.example.test/integrations/approve?request=fixture'}}));
   await page.route('**/api/browse/transfers',route=>route.fulfill({status:503,json:{error:'Fixture transfer unavailable'}}));
   await page.getByRole('button',{name:/^Transfer selected/}).click();
+  await page.getByText('Approve upload access',{exact:true}).waitFor();
+  await page.getByText('2 selected',{exact:true}).first().waitFor();
+  approved=true;
+  await page.getByRole('button',{name:'Check access',exact:true}).click();
   await page.getByText(/Fixture transfer unavailable/).first().waitFor();
   await page.getByText('2 selected',{exact:true}).first().waitFor();
   await page.unroute('**/api/browse/transfers');

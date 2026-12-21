@@ -2,14 +2,17 @@ import { Hono } from 'hono';
 import { currentSession, operator } from './operator';
 import { HTTPException } from 'hono/http-exception';
 import { z, ZodError } from 'zod';
-import type { ContextEnv, Env } from './types';
-import { boundedJson, digest, externalJson, now, origin, random, seal } from './security';
-import { dashboardTokens, destination, getSettings, saveSettings, settingsInput, syncPanels } from './connections';
+import type { ContextEnv } from './types';
+import { boundedJson, digest, externalJson, now, random, seal } from './security';
+import { destination, getSettings, saveSettings, settingsInput, syncPanels } from './connections';
 import { appendEvent, checkpoint, checkpointInput, claimJob, controlJob, createJob, jobInput, requireClaim } from './jobs';
 import { githubRoutes, exchangeRunner } from './github';
 import { uploadRoutes } from './uploads';
 import {browseRoutes,browseWorkerRoutes} from './browse';
 import { metadataRoutes, workerTasks } from './tasks';
+import {metadataLibraryRoutes} from './metadata-library';
+import {maintain} from './maintenance';
+export {maintain} from './maintenance';
 
 const app=new Hono<ContextEnv>();
 app.use('/api/*',async(c,next)=>{ await next(); c.header('Cache-Control','no-store'); c.header('X-Content-Type-Options','nosniff'); c.header('Referrer-Policy','no-referrer'); });
@@ -33,6 +36,7 @@ app.get('/api/health',c=>c.json({name:'Nileframe Flow',version:1,status:'ok'}));
 app.route('/api/github',githubRoutes);
 app.route('/api',browseRoutes);
 app.route('/api',metadataRoutes);
+app.route('/api',metadataLibraryRoutes);
 app.route('/api',uploadRoutes);
 app.post('/api/worker/exchange',async c=>c.json(await exchangeRunner(c.env,await boundedJson(c.req.raw))));
 app.get('/api/settings',async c=>{ const settings=await getSettings(c.env); return c.json({dashboard:settings?.dashboard??'',configuredByEnvironment:!!c.env.NILEFRAME_DASHBOARD_URL,clientId:settings?.clientId??'',hasSecret:!!settings?.clientSecret,callbackUrl:c.env.PUBLIC_ORIGIN+'/api/connect/callback'}); });
@@ -76,7 +80,7 @@ app.delete('/api/connections/:id',async c=>{
 app.get('/api/overview',async c=>{
   const [counts,recent,workers,watchers]=await c.env.DB.batch([
     c.env.DB.prepare('SELECT status,count(*) AS total,sum(bytes) AS bytes FROM jobs GROUP BY status'),
-    c.env.DB.prepare('SELECT id,title,status,stage,bytes,total_bytes,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id FROM jobs ORDER BY updated_at DESC LIMIT 12'),
+    c.env.DB.prepare('SELECT id,title,status,stage,bytes,total_bytes,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id,error,panel_id FROM jobs ORDER BY updated_at DESC LIMIT 12'),
     c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed'"),
     c.env.DB.prepare('SELECT count(*) AS total,sum(enabled) AS enabled FROM watchers')]);
   return c.json({counts:counts.results,recent:recent.results,workers:workers.results,watchers:watchers.results[0]});
@@ -129,6 +133,8 @@ app.use('/api/worker/*',async(c,next)=>{
 app.route('/api/worker',workerTasks);
 app.route('/api/worker',browseWorkerRoutes);
 app.get('/api/worker/work-state',async c=>{
+  // Scheduled probes must wake due metadata retries even with no browser open.
+  await maintain(c.env);
   const ready=await c.env.DB.prepare(`SELECT
     EXISTS(SELECT 1 FROM jobs WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
     EXISTS(SELECT 1 FROM metadata_tasks WHERE status='queued' OR (status='running' AND lease_until<?)) OR
@@ -153,7 +159,8 @@ app.post('/api/worker/jobs/:id/destination',async c=>{
   if(job.status!=='running') throw new HTTPException(409,{message:'The job has a stop request.'}); return c.json(await destination(c.env,job.panel_id));
 });
 app.post('/api/worker/jobs/:id/release',async c=>{
-  const input=claimInput.extend({outcome:z.enum(['processing','retry','failed','cancelled','paused']),reason:z.string().max(500).default('')}).parse(await boundedJson(c.req.raw));
+  const input=claimInput.extend({outcome:z.enum(['processing','retry','failed','cancelled','paused','blocked']),reason:z.string().max(500).default('')}).parse(await boundedJson(c.req.raw));
+  if(input.outcome==='blocked'&&input.reason!=='panel_approval_required')throw new HTTPException(400,{message:'A blocked transfer requires an actionable approval reason.'});
   const job=await requireClaim(c.env,c.req.param('id'),c.get('account'),input.claimToken,input.generation);
   const waiting=input.outcome==='processing';
   if(waiting && (job.stage!=='processing'||!job.media_id)) throw new HTTPException(409,{message:'Processing requires a registered media receipt.'});
@@ -164,15 +171,5 @@ app.post('/api/worker/jobs/:id/release',async c=>{
   await appendEvent(c.env,job.id,state,{reason:input.reason,generation:job.generation},crypto.randomUUID()); return c.json({ok:true});
 });
 
-export async function maintain(env: Env) {
-  await env.DB.batch([
-    env.DB.prepare("UPDATE source_pages SET status='failed',error='The listing worker stopped. Reload this page to retry.',claim_hash=NULL WHERE status='running' AND lease_until<? AND attempts>=3").bind(now()),
-    env.DB.prepare("UPDATE jobs SET status='failed',error='The retry limit was reached.' WHERE status='queued' AND attempts>=max_attempts"),
-    env.DB.prepare("UPDATE jobs SET status=CASE status WHEN 'cancel_requested' THEN 'cancelled' WHEN 'pause_requested' THEN 'paused' ELSE 'failed' END,error='The worker lease expired.',claim_hash=NULL WHERE lease_until<? AND (status IN ('cancel_requested','pause_requested') OR (status='running' AND attempts>=max_attempts))").bind(now()),
-    env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now()),env.DB.prepare('DELETE FROM oauth_states WHERE expires_at<?').bind(now()),
-    env.DB.prepare('DELETE FROM github_states WHERE expires_at<?').bind(now()),
-    env.DB.prepare('DELETE FROM worker_credentials WHERE expires_at<?').bind(now()),
-  ]);
-}
 app.notFound(c=>c.json({error:'Endpoint not found.'},404));
 export { app };

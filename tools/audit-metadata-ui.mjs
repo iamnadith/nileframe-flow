@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+
+const origin=process.env.FLOW_TEST_URL;
+assert.ok(origin&&/^http:\/\/127\.0\.0\.1:\d+$/.test(origin),'Requires an isolated loopback fixture.');
+const {chromium}=createRequire(new URL('../.runtime/browser-tests/package.json',import.meta.url))('playwright-core');
+const browser=await chromium.launch({channel:'chrome',headless:true});
+const job={id:'11111111-1111-4111-8111-111111111111',asset_id:'22222222-2222-4222-8222-222222222222',upload_id:'33333333-3333-4333-8333-333333333333',title:'Sample transfer',reference_code:'ABC-001',source_url:'https://source.example.test/sample/',quality:'highest',panel_id:'fixture-panel',status:'blocked',stage:'queued',bytes:0,total_bytes:null,media_id:null,metadata_status:'approved',error:'panel_approval_required',updated_at:1};
+const actor={id:'provider-actor-17',kind:'performer',provider:'javdb',sourceId:'17',name:'Midori Aoi',originalName:'アオイミドリ',aliases:['アオイミドリ','Midori Aoi'],movieCount:1};
+const studio={id:'provider-studio-20',kind:'studio',provider:'javdb',sourceId:'20',name:'Sample Studio',aliases:[],movieCount:1};
+const original={title:'サンプル',performers:['アオイミドリ'],studio:'サンプルスタジオ'};
+const presentation={language:'en',formatVersion:2,originalLanguage:'ja',original,translatedFields:['performers','studio'],untranslatedFields:['title'],notes:[]};
+let version=1,approvedBody;
+const requests=[];
+const movie=()=>({referenceCode:'ABC-001',title:'Approved sample title',assetCount:1,performers:[actor],studio,patch:{title:'Approved sample title'},projectData:{presentation,releaseDate:'2024-01-01',duration:120}});
+const asset={jobId:job.id,assetId:job.asset_id,uploadId:job.upload_id,mediaId:null,panelId:job.panel_id,status:'blocked',metadataStatus:'approved',title:job.title,createdAt:1};
+
+try{
+  const page=await browser.newPage({viewport:{width:1366,height:940},reducedMotion:'reduce'});
+  page.setDefaultTimeout(30000);
+  page.setDefaultNavigationTimeout(120000);
+  const errors=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  await page.route('**/*',async route=>{
+    const request=route.request(),url=new URL(request.url());
+    if(url.origin!==origin)return route.abort();
+    if(!url.pathname.startsWith('/api/'))return route.continue();
+    const path=url.pathname.slice(4);requests.push(path+url.search);
+    let json;
+    if(path==='/auth/status')json={initialized:true,authenticated:true};
+    else if(path==='/connections')json={connections:[],panels:[]};
+    else if(path==='/overview')json={counts:[],recent:[],workers:[],watchers:{total:0,enabled:0}};
+    else if(path==='/jobs')json={jobs:[job]};
+    else if(path==='/jobs/'+job.id+'/metadata')json={
+      job:{reference_code:job.reference_code,metadata:JSON.stringify({automatic:true,patch:{title:version===1?'Approved sample title':'Updated provider title',referenceCode:job.reference_code,performers:[actor.name],studio:studio.name,tags:['Drama']},projectData:{presentation}}),metadata_status:'approved',metadata_receipt:null,metadata_version:version,metadata_synced_version:-1},
+      candidates:[{id:'candidate-new',provider:'javdb',reference_code:'ABC-001',status:'review',data:JSON.stringify({patch:{title:'Newer suggested title'},projectData:{presentation}}),provenance:'{}',created_at:2}],
+      task:{status:'review',error:JSON.stringify([{provider:'javbus',error:'Provider temporarily unavailable'}])},
+    };
+    else if(path==='/jobs/'+job.id+'/metadata/enrich'){version++;json={queued:true};}
+    else if(path==='/jobs/'+job.id+'/metadata/approve'){approvedBody=request.postDataJSON();json={ok:true};}
+    else if(path==='/library')json={counts:{movies:1,assets:1,performers:1,entities:2},movies:[movie()],entities:[actor,studio],hasMore:false};
+    else if(path==='/library/entities/'+actor.id)json={entity:actor,movies:[movie()],assets:[asset]};
+    else if(path==='/library/entities/'+studio.id)json={entity:studio,movies:[movie()],assets:[asset]};
+    else if(path==='/library/movies/ABC-001')json={movie:movie(),entities:[actor,studio],assets:[asset]};
+    else if(path==='/jobs/'+job.id)json={job:{...job,sha256:null,object_key:null,metadata_revision:null},events:[]};
+    else return route.fulfill({status:404,json:{error:'No synthetic fixture for '+path}});
+    return route.fulfill({json});
+  });
+
+  await page.goto(origin+'/?view=metadata');
+  await page.getByRole('button',{name:'Review',exact:true}).click();
+  const review=page.getByRole('dialog');
+  await review.getByText('Some providers were unavailable',{exact:true}).waitFor();
+  assert.equal(await review.getByText('Metadata lookup needs attention',{exact:true}).count(),0);
+  await review.getByText('Metadata approved',{exact:true}).waitFor();
+  await review.getByText(/Transfer is waiting for panel upload access/).waitFor();
+  assert.equal(await review.getByLabel('Title',{exact:true}).inputValue(),'Approved sample title');
+  assert.equal(await review.getByRole('combobox',{name:'Source',exact:true}).innerText(),'Current Flow metadata');
+  await review.getByText('Some English fields are unavailable',{exact:true}).waitFor();
+  assert.equal(await review.getByText(original.title,{exact:true}).isVisible(),false);
+  await review.getByText('Original provider metadata / ja',{exact:true}).click();
+  assert.equal(await review.getByText(original.title,{exact:true}).isVisible(),true);
+  console.log('Approved fallback metadata is selected, provider warnings stay nonblocking, and originals are collapsed.');
+
+  await review.getByLabel('Title',{exact:true}).fill('My unsaved title');
+  await review.getByRole('button',{name:'Fetch metadata',exact:true}).click();
+  await review.getByText('New metadata is available',{exact:true}).waitFor();
+  assert.equal(await review.getByLabel('Title',{exact:true}).inputValue(),'My unsaved title');
+  assert.equal(await review.getByRole('button',{name:'Approve for sync',exact:true}).isDisabled(),true);
+  await review.getByRole('button',{name:'Reload metadata',exact:true}).click();
+  assert.equal(await review.getByLabel('Title',{exact:true}).inputValue(),'Updated provider title');
+  await review.getByLabel('Title',{exact:true}).fill('Reviewed English title');
+  await review.getByRole('button',{name:'Approve for sync',exact:true}).click();
+  await review.waitFor({state:'hidden'});
+  assert.equal(approvedBody.expectedVersion,2);
+  assert.equal(approvedBody.patch.title,'Reviewed English title');
+  assert.equal(approvedBody.patch.referenceCode,'ABC-001');
+  assert.deepEqual(approvedBody.projectData.presentation.original,original);
+  assert.equal(approvedBody.candidateId,undefined);
+  console.log('Polling preserves unsaved edits, prevents stale approval, and retains originals after an English edit.');
+
+  await page.getByRole('button',{name:'Library',exact:true}).click();
+  await page.getByText('One connected library',{exact:true}).waitFor();
+  assert.equal(await page.getByText('One connected library',{exact:true}).evaluate(element=>getComputedStyle(element.closest('[data-slot="card"]')).display),'flex','Requires the application stylesheet to be processed.');
+  await page.getByRole('button',{name:actor.name,exact:true}).first().click();
+  const details=page.getByRole('dialog');
+  await details.getByRole('heading',{name:actor.name,exact:true}).waitFor();
+  await details.getByText(actor.provider+' / '+actor.sourceId,{exact:true}).waitFor();
+  assert.equal(await details.getByText(actor.aliases.join(', '),{exact:true}).isVisible(),false);
+  await details.getByText('Original names and aliases',{exact:true}).click();
+  assert.equal(await details.getByText(actor.aliases.join(', '),{exact:true}).isVisible(),true);
+  await details.getByRole('button',{name:'Approved sample title',exact:true}).click();
+  await details.getByText(job.asset_id,{exact:true}).waitFor();
+  await details.getByText('Upload '+job.upload_id,{exact:true}).waitFor();
+  await details.getByRole('button',{name:actor.name,exact:true}).waitFor();
+  await details.getByRole('button',{name:'Trace',exact:true}).click();
+  const trace=page.getByRole('dialog');
+  await trace.getByRole('tab',{name:'Identity & receipts',exact:true}).click();
+  await trace.getByText(job.asset_id,{exact:true}).waitFor();
+  await trace.getByText(job.upload_id,{exact:true}).waitFor();
+  assert.ok(requests.includes('/jobs/'+job.id));
+  await trace.getByRole('button',{name:'Close',exact:true}).click();
+  console.log('Actor to release to exact asset trace follows stable provider and job identities.');
+
+  await page.getByLabel('Search your library',{exact:true}).fill(original.performers[0]);
+  const searchResponse=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/library'&&new URL(response.url()).searchParams.get('q')===original.performers[0]);
+  await page.getByRole('button',{name:'Search',exact:true}).click();
+  await searchResponse;
+  await page.getByText('People and collections',{exact:true}).waitFor();
+  await page.screenshot({path:'.runtime/metadata-library.png',fullPage:true});
+  await page.setViewportSize({width:390,height:844});
+  await page.waitForTimeout(250);
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390);
+  await page.screenshot({path:'.runtime/metadata-library-mobile.png',fullPage:true});
+  assert.deepEqual(errors,[]);
+  console.log('Original aliases search the library, desktop and mobile render without overflow or browser errors.');
+}finally{await browser.close();}

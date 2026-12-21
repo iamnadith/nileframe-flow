@@ -1,7 +1,8 @@
 'use client';
 import { toast } from 'sonner';
-import { useState } from 'react';
-import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, CheckCheck, CloudUpload, Download, Fingerprint, GitBranch, GitFork as Github, Layers3, LayoutDashboard, Link2, Radio, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Workflow } from 'lucide-react';
+import Link from 'next/link';
+import { useState,useSyncExternalStore } from 'react';
+import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, CheckCheck, CloudUpload, Download, Fingerprint, GitBranch, GitFork as Github, Layers3, LayoutDashboard, LibraryBig, Link2, Radio, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Workflow } from 'lucide-react';
 import { api, type Job, type Panel, type Watcher, useResource } from '@/lib/api';
 import { Alert, AlertDescription, AlertTitle } from './ui/alert';
 import { Badge } from './ui/badge';
@@ -14,12 +15,17 @@ import { Skeleton } from './ui/skeleton';
 import { Blank, Status, TransferTable, TraceView, size } from './transfer-table';
 import { ConnectionsView, MetadataView, NewTransfer, SettingsView, WatchersView, WorkersView } from './flow-views';
 import {TransfersView} from './site-browser';
+import {MetadataLibrary} from './metadata-library';
 
-const navigation=[{id:'overview',label:'Overview',icon:LayoutDashboard},{id:'transfers',label:'Transfers',icon:ArrowDownToLine},{id:'watchers',label:'Watchers',icon:Radio},{id:'metadata',label:'Metadata',icon:Fingerprint},{id:'workers',label:'Workers',icon:GitBranch},{id:'connections',label:'Connections',icon:Link2}];
+const navigation=[{id:'overview',label:'Overview',icon:LayoutDashboard},{id:'transfers',label:'Transfers',icon:ArrowDownToLine},{id:'watchers',label:'Watchers',icon:Radio},{id:'metadata',label:'Metadata',icon:Fingerprint},{id:'library',label:'Library',icon:LibraryBig},{id:'workers',label:'Workers',icon:GitBranch},{id:'connections',label:'Connections',icon:Link2}];
+const subscribeLocation=()=>()=>{};
+const initialView=()=>{const value=new URLSearchParams(window.location.search).get('view');return navigation.some(item=>item.id===value)||value==='settings'?value!:'overview';};
 type Overview={counts:{status:string;total:number;bytes:number}[];recent:Job[];workers:{id:string;login:string;repository:string|null;state:string;enabled:number}[];watchers:{total:number;enabled:number}};
 export type Connections={connections:{id:string;dashboard:string;name:string;status:string}[];panels:Panel[]};
 export function FlowDashboard(){
-  const [view,setView]=useState(()=>typeof window==='undefined'?'overview':new URLSearchParams(window.location.search).get('view')==='workers'?'workers':new URLSearchParams(window.location.search).get('view')==='connections'?'connections':'overview'),[trace,setTrace]=useState<string|null>(null);
+  const requestedView=useSyncExternalStore(subscribeLocation,initialView,()=>'overview');
+  const [selectedView,setView]=useState<string|null>(null),[trace,setTrace]=useState<string|null>(null);
+  const view=selectedView??requestedView;
   const overview=useResource<Overview>('/overview',view==='overview');
   const connections=useResource<Connections>('/connections',true,15000);
   const jobs=useResource<{jobs:Job[]}>('/jobs',['overview','transfers','metadata'].includes(view));
@@ -29,9 +35,9 @@ export function FlowDashboard(){
   const panels=connections.data?.panels.filter(p=>p.enabled)??[];
   const total=(states:string[])=>overview.data?.counts.filter(c=>states.includes(c.status)).reduce((sum,c)=>sum+c.total,0)??0;
   const refresh=()=>{overview.refresh();jobs.refresh();connections.refresh();watchers.refresh();};
-  const description:Record<string,string>={overview:'Discover, transfer, and deliver. Every file has a story you can follow.',transfers:'Browse your sites, select videos, and follow every transfer to its final media record.',watchers:'Start on your terms. Discover new releases from today onward.',metadata:'Accurate reference codes. Clear provenance. Your edits stay yours.',workers:'Runner capacity across your connected GitHub accounts.',connections:'One Nileframe identity, connected to your selected panels.',settings:'Your installation and its universal connectivity.'};
+  const description:Record<string,string>={overview:'Discover, transfer, and deliver. Every file has a story you can follow.',transfers:'Browse your sites, select videos, and follow every transfer to its final media record.',watchers:'Start on your terms. Discover new releases from today onward.',library:'English metadata, linked actors, studios, series and tags. Trace every release to its exact media records.',metadata:'Accurate reference codes. Clear provenance. Your edits stay yours.',workers:'Runner capacity across your connected GitHub accounts.',connections:'One Nileframe identity, connected to your selected panels.',settings:'Your installation and its universal connectivity.'};
   return <SidebarProvider>
-    <Sidebar variant="inset" className="flow-sidebar"><SidebarHeader className="p-5"><a href="/" className="flex items-center gap-3"><span className="grid size-9 place-items-center rounded-xl bg-sidebar-primary text-sidebar-primary-foreground"><Workflow className="size-5" /></span><span className="flex flex-col"><strong className="text-base tracking-tight">nileframe<span className="text-sidebar-foreground/50"> / flow</span></strong><span className="text-[10px] tracking-[0.2em] text-sidebar-foreground/50">MEDIA OPERATIONS</span></span></a></SidebarHeader>
+    <Sidebar variant="inset" className="flow-sidebar"><SidebarHeader className="p-5"><Link href="/" onClick={()=>setView('overview')} className="flex items-center gap-3"><span className="grid size-9 place-items-center rounded-xl bg-sidebar-primary text-sidebar-primary-foreground"><Workflow className="size-5" /></span><span className="flex flex-col"><strong className="text-base tracking-tight">nileframe<span className="text-sidebar-foreground/50"> / flow</span></strong><span className="text-[10px] tracking-[0.2em] text-sidebar-foreground/50">MEDIA OPERATIONS</span></span></Link></SidebarHeader>
       <SidebarContent><SidebarGroup><SidebarGroupLabel>Workspace</SidebarGroupLabel><SidebarGroupContent><SidebarMenu>{navigation.map(item=><SidebarMenuItem key={item.id}><SidebarMenuButton isActive={view===item.id} onClick={()=>setView(item.id)} tooltip={item.label}><item.icon /><span>{item.label}</span>{item.id==='transfers'&&total(['running','queued'])>0&&<Badge variant="secondary" className="ml-auto">{total(['running','queued'])}</Badge>}</SidebarMenuButton></SidebarMenuItem>)}</SidebarMenu></SidebarGroupContent></SidebarGroup></SidebarContent>
       <SidebarFooter className="p-4"><div className="flex flex-col gap-3 rounded-xl border border-sidebar-border p-4"><ShieldCheck className="size-5 text-sidebar-foreground/60" /><p className="text-xs leading-relaxed text-sidebar-foreground/70">Your infrastructure.<br/>One connected media workflow.</p><Badge className="border-sidebar-border text-sidebar-foreground" variant="outline">Self hosted</Badge></div><SidebarMenu><SidebarMenuItem><SidebarMenuButton onClick={()=>setView('settings')} isActive={view==='settings'}><Settings2 /><span>Settings</span></SidebarMenuButton></SidebarMenuItem></SidebarMenu><span className="px-2 pb-1 text-[10px] text-sidebar-foreground/40">NILEFRAME FLOW / 0.1</span></SidebarFooter>
     </Sidebar>
@@ -45,12 +51,12 @@ export function FlowDashboard(){
             <TransferTable jobs={overview.data.recent} onTrace={setTrace} onChange={refresh} title="Recent activity" extra={<Button variant="ghost" size="sm" onClick={()=>setView('transfers')}>View all<ArrowRight data-icon="inline-end" /></Button>} />
             <div className="grid gap-5 lg:grid-cols-2"><Card><CardHeader><CardTitle>Runner network</CardTitle><CardDescription>Compute that follows your queue.</CardDescription><CardAction><GitBranch className="size-4 text-muted-foreground" /></CardAction></CardHeader><CardContent>{overview.data.workers.length?overview.data.workers.map(w=><div key={w.id} className="flex items-center justify-between gap-3 py-3"><span className="flex items-center gap-3"><Github className="size-4" /><span className="text-sm">{w.login}</span></span><Status value={w.state} /></div>):<Blank title="Ready for your first runner" description="Connect GitHub to provision a dedicated worker repository." icon={Github} />}</CardContent><CardFooter><Button variant="outline" size="sm" onClick={()=>setView('workers')}>Manage workers<ArrowUpRight data-icon="inline-end" /></Button></CardFooter></Card><Card><CardHeader><CardTitle>Connected destinations</CardTitle><CardDescription>Media stays with the panel you choose.</CardDescription><CardAction><Layers3 className="size-4 text-muted-foreground" /></CardAction></CardHeader><CardContent>{panels.length?panels.map(p=><div key={p.id} className="flex items-center justify-between gap-3 py-3"><div><p className="text-sm font-medium">{p.name}</p><p className="text-xs text-muted-foreground">{new URL(p.origin).host}</p></div><Badge variant="outline">{p.role}</Badge></div>):<Blank title="Connect your Nileframe account" description="Dashboard discovers the panels you can access." icon={Link2} />}</CardContent><CardFooter><Button variant="outline" size="sm" onClick={()=>setView('connections')}>Manage connections<ArrowUpRight data-icon="inline-end" /></Button></CardFooter></Card></div>
           </>}
-          {view==='transfers'&&<TransfersView panels={panels} jobs={jobs.data?.jobs??[]} onTrace={setTrace} onChange={refresh} />}
+          {view==='transfers'&&<TransfersView onWorkers={()=>setView('workers')} panels={panels} jobs={jobs.data?.jobs??[]} onTrace={setTrace} onChange={refresh} />}
           {view==='watchers'&&<WatchersView watchers={watchers.data?.watchers??[]} panels={panels} onChange={refresh} />}
           {view==='connections'&&<ConnectionsView data={connections.data} onChange={refresh} />}
           {view==='workers'&&<WorkersView onChange={refresh} />}
           {view==='metadata'&&<MetadataView jobs={jobs.data?.jobs??[]} onTrace={setTrace} onChange={refresh} />}
-          {view==='settings'&&<SettingsView />}
+          {view==='library'&&<MetadataLibrary onTrace={setTrace}/>}{view==='settings'&&<SettingsView />}
         <footer className="flex flex-wrap items-center justify-between gap-3 border-t pt-5 text-[10px] text-muted-foreground"><span>NILEFRAME FLOW</span><span className="flex items-center gap-1.5"><Fingerprint className="size-3" />Traceable from source to destination.</span></footer>
       </div>
     </SidebarInset>

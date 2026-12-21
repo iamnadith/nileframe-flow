@@ -437,7 +437,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const task=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
     const patch={referenceCode:'AUTO-001',title:'Exact verified fixture',studio:'Example studio',performers:['Example performer'],tags:['Example tag']};
     const provenance=Object.fromEntries(Object.keys(patch).map(field=>[field,{provider:'javdb',referenceCode:'AUTO-001',sourceUrl:'https://javdb.com/v/fixture',fetchedAt:new Date().toISOString()}]));
-    const candidate={provider:'javdb',referenceCode:'AUTO-001',patch,provenance};
+    const candidate={provider:'javdb',referenceCode:'AUTO-001',patch,provenance,projectData:{presentation:{language:'en',formatVersion:2}}};
     const result=await expect(await call('/worker/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[candidate]},workerToken),200);
     assert.equal(result.autoApproved,true);
     const approved=await db.prepare('SELECT * FROM jobs WHERE id=?').bind(job.id).first<any>();
@@ -445,7 +445,26 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal(approved.asset_id,job.asset_id);assert.equal(approved.upload_id,job.upload_id);
     assert.deepEqual(JSON.parse(approved.metadata).patch.performers,['Example performer']);
     assert.equal(await db.prepare("SELECT count(*) AS n FROM events WHERE job_id=? AND kind='metadata_auto_approved'").bind(job.id).first('n'),1);
-    await expect(await call('/jobs/'+job.id+'/metadata/approve',{expectedVersion:1,patch:{studio:'Manual studio'}}),200);
+    await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
+    const refreshTask=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    const newer={...candidate,provider:'multi-source',patch:{...patch,studio:'Verified English studio'},provenance:{...provenance,studio:{...provenance.studio,provider:'r18dev',sourceUrl:'https://r18.dev/videos/vod/movies/detail/-/combined=fixture/json'}}};
+    const refreshed=await expect(await call('/worker/metadata/'+refreshTask.id+'/result',{claimToken:refreshTask.claimToken,candidates:[newer]},workerToken),200);
+    assert.equal(refreshed.autoApproved,true);
+    const current=await db.prepare('SELECT metadata_version,metadata,asset_id,upload_id FROM jobs WHERE id=?').bind(job.id).first<any>();
+    assert.equal(current.metadata_version,2);assert.equal(current.asset_id,job.asset_id);assert.equal(current.upload_id,job.upload_id);
+    assert.equal(JSON.parse(current.metadata).patch.studio,'Verified English studio');
+    await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
+    const partialTask=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    const partial={...candidate,patch:{referenceCode:'AUTO-001',title:'AUTO-001',tags:['Example tag']},projectData:{presentation:{language:'en',formatVersion:2,untranslatedFields:['title','studio','performers'],notes:['English title unavailable']}}};
+    const retained=await expect(await call('/worker/metadata/'+partialTask.id+'/result',{claimToken:partialTask.claimToken,candidates:[partial]},workerToken),200);
+    assert.equal(retained.autoApproved,true);
+    const preserved=JSON.parse((await db.prepare('SELECT metadata FROM jobs WHERE id=?').bind(job.id).first<string>('metadata'))!);
+    assert.equal(preserved.patch.title,'Exact verified fixture');assert.equal(preserved.patch.studio,'Verified English studio');
+    assert.deepEqual(preserved.patch.performers,['Example performer']);
+    assert.deepEqual(preserved.projectData.presentation.untranslatedFields,[]);
+    assert.deepEqual(preserved.projectData.presentation.notes,[]);
+    assert.equal(preserved.provenance.studio.provider,'r18dev');
+    await expect(await call('/jobs/'+job.id+'/metadata/approve',{expectedVersion:3,patch:{studio:'Manual studio'}}),200);
     await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
     const again=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
     const noOverwrite=await expect(await call('/worker/metadata/'+again.id+'/result',{claimToken:again.claimToken,candidates:[candidate]},workerToken),200);
@@ -530,6 +549,71 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(loginResponse,200);
     cookie=loginResponse.headers.get('set-cookie')!.split(';')[0];
     assert.equal((await expect(await call('/auth/status'),200)).authenticated,true);
+  });
+  await t.test('metadata failures retry automatically with backoff and stop at the bounded limit',async()=>{
+    const retryJob=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/automatic-metadata-retry/',panelId:'panel',title:'Retry fixture',referenceCode:'RETRY-001'}),201)).job;
+    await db.prepare("UPDATE metadata_tasks SET status='no_match',next_retry_at=0 WHERE job_id<>?").bind(retryJob.id).run();
+    await db.prepare("UPDATE metadata_tasks SET status='lookup_failed',attempts=1,next_retry_at=? WHERE job_id=?").bind(now()-1,retryJob.id).run();
+    await expect(await call('/worker/work-state',undefined,workerToken),200);
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first('status'),'queued');
+    const task=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    assert.equal(task.jobId,retryJob.id);
+    await expect(await call('/worker/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[],errors:[{provider:'r18dev',error:'Provider unavailable'}]},workerToken),200);
+    const waiting=await db.prepare('SELECT status,attempts,next_retry_at FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first<any>();
+    assert.equal(waiting.status,'lookup_failed');assert.equal(waiting.attempts,2);assert.ok(waiting.next_retry_at>now());
+    await expect(await call('/worker/work-state',undefined,workerToken),200);
+    assert.equal((await expect(await call('/worker/metadata/claim',{},workerToken),200)).task,null);
+    await db.prepare('UPDATE metadata_tasks SET attempts=5,next_retry_at=? WHERE job_id=?').bind(now()-1,retryJob.id).run();
+    await expect(await call('/worker/work-state',undefined,workerToken),200);
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first('status'),'lookup_failed');
+    await expect(await call('/jobs/'+retryJob.id+'/metadata/enrich',{}),200);
+    assert.deepEqual(await db.prepare('SELECT status,attempts,next_retry_at FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first(),{status:'queued',attempts:0,next_retry_at:0});
+    // An old runner may consume the migration's queued lookup during a rolling
+    // deployment. A legacy review must still wake the English pipeline.
+    await db.prepare("UPDATE jobs SET metadata=?,metadata_version=1 WHERE id=?").bind(JSON.stringify({automatic:true,patch:{title:'Legacy fixture'}}),retryJob.id).run();
+    await db.prepare("UPDATE metadata_tasks SET status='review',attempts=0,next_retry_at=0 WHERE job_id=?").bind(retryJob.id).run();
+    await expect(await call('/worker/work-state',undefined,workerToken),200);
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first('status'),'queued');
+    await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify({automatic:true,projectData:{presentation:{language:'en',formatVersion:2,untranslatedFields:{malformed:true}}}}),retryJob.id).run();
+    await db.prepare("UPDATE metadata_tasks SET status='approved',attempts=2,next_retry_at=? WHERE job_id=?").bind(now()-1,retryJob.id).run();
+    await expect(await call('/worker/work-state',undefined,workerToken),200);
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first('status'),'approved');
+
+  });
+  await t.test('panel consent blocks safely and verified access recovers only exact matching transfers',async()=>{
+    const input={sourceUrl:'https://jable.tv/videos/approval-recovery/',panelId:'panel',title:'Approval fixture',referenceCode:'APPROVAL-001'};
+    const target=(await expect(await call('/jobs',input),201)).job;
+    await db.prepare('UPDATE jobs SET priority=100000 WHERE id=?').bind(target.id).run();
+    const claimed=(await expect(await call('/worker/claim',{workerId:'approval-fixture'},workerToken),200)).job;
+    assert.equal(claimed.id,target.id);
+    await expect(await call('/worker/jobs/'+target.id+'/release',{claimToken:claimed.claimToken,generation:claimed.generation,outcome:'blocked',reason:'panel_approval_required'},workerToken),200);
+    const before=await db.prepare('SELECT * FROM jobs WHERE id=?').bind(target.id).first<any>();
+    assert.equal(before.status,'blocked');assert.equal(before.bytes,0);
+    await expect(await call('/jobs/'+target.id+'/control',{operation:'retry'}),409);
+    const legacy=(await expect(await call('/jobs',{...input,sourceUrl:'https://jable.tv/videos/approval-legacy/'}),201)).job;
+    await db.prepare("UPDATE jobs SET status='failed',error='panel_approval_required' WHERE id=?").bind(legacy.id).run();
+    const untouched=(await expect(await call('/jobs',{...input,sourceUrl:'https://jable.tv/videos/ordinary-failure/'}),201)).job;
+    await db.prepare("UPDATE jobs SET status='failed',error='source_unavailable' WHERE id=?").bind(untouched.id).run();
+    const installationId=await db.prepare("SELECT installation_id FROM panels WHERE id='panel'").first<string>('installation_id');
+    const originalFetch=globalThis.fetch;
+    let mode='approval';
+    globalThis.fetch=(async(value)=>{
+      assert.equal(String(value),'https://panel.example.test/api/v1/integrations/session');
+      return mode==='approval'?Response.json({approvalUrl:'https://panel.example.test/integrations/approve?request=fixture'},{status:428}):Response.json({authorized:true,installationId:mode==='wrong'?'other-installation':installationId});
+    }) as typeof fetch;
+    try{
+      const pending=await expect(await call('/panels/panel/authorize',{}),200);
+      assert.equal(pending.authorized,false);assert.match(pending.approvalUrl,/panel\.example\.test/);
+      assert.equal(await db.prepare('SELECT status FROM jobs WHERE id=?').bind(target.id).first('status'),'blocked');
+      mode='wrong';await expect(await call('/panels/panel/authorize',{}),409);
+      mode='authorized';const recovered=await expect(await call('/panels/panel/authorize',{}),200);
+      assert.equal(recovered.authorized,true);assert.equal(recovered.recoveredJobs,2);
+      const after=await db.prepare('SELECT * FROM jobs WHERE id=?').bind(target.id).first<any>();
+      assert.equal(after.status,'queued');assert.equal(after.error,null);assert.equal(after.attempts,0);
+      for(const key of ['asset_id','upload_id','media_id','metadata','reference_code','stage','generation'])assert.deepEqual(after[key],before[key],key);
+      assert.equal(await db.prepare('SELECT error FROM jobs WHERE id=?').bind(untouched.id).first('error'),'source_unavailable');
+      assert.equal((await expect(await call('/panels/panel/authorize',{}),200)).recoveredJobs,0);
+    }finally{globalThis.fetch=originalFetch;}
   });
   await t.test('revoking a runner prevents further claims without affecting browser sessions',async()=>{
     await db.prepare('UPDATE accounts SET enabled=0 WHERE id=?').bind('account').run();

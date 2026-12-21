@@ -73,7 +73,7 @@ if(process.argv.includes('--test-build')){
       assert.equal((await pg.db.query('SELECT * FROM flow_migrations')).rowCount,migrationCount);
     }
   }finally{await cleanup();}
-}else if(process.argv.includes('--test-site-browser')){
+}else if(process.argv.includes('--test-site-browser')||process.argv.includes('--test-metadata-ui')||process.argv.includes('--test-panel-access-ui')){
   try{
     const pg=await database(),flowPort=await port(),flowOrigin='http://127.0.0.1:'+flowPort;
     const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:pg.url}});
@@ -86,13 +86,17 @@ if(process.argv.includes('--test-build')){
     await pg.db.query("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('fixture-panel',$1,'Fixture Media Panel','https://panel.example.test',$2,'admin')",[connectionId,randomUUID()]);
     const server=processRun('flow',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,NODE_ENV:'production',DATABASE_URL:pg.url,PUBLIC_ORIGIN:flowOrigin,SETUP_KEY:key,ENCRYPTION_KEY:randomBytes(32).toString('hex'),ALLOW_LOOPBACK:'true',GITHUB_CLIENT_ID:'',GITHUB_CLIENT_SECRET:'',NILEFRAME_DASHBOARD_URL:''}});
     await waitHttp(flowOrigin+'/api/health',server);
-    const check=processRun('site-browser',process.execPath,['tools/audit-site-browser.mjs'],{cwd:root,env:{...process.env,FLOW_TEST_URL:flowOrigin,FLOW_TEST_SETUP_KEY:key,FLOW_TEST_WORKER_TOKEN:token}});
+    const metadataUi=process.argv.includes('--test-metadata-ui'),panelAccessUi=process.argv.includes('--test-panel-access-ui');
+    const script=metadataUi?'metadata-ui':panelAccessUi?'panel-access-ui':'site-browser';
+    const check=processRun(script,process.execPath,['tools/audit-'+script+'.mjs'],{cwd:root,env:{...process.env,FLOW_TEST_URL:flowOrigin,FLOW_TEST_SETUP_KEY:key,FLOW_TEST_WORKER_TOKEN:token}});
     const code=await check.done;
     console.log(check.auditLog);
     if(code!==0&&server.auditLog)console.log(server.auditLog.slice(-4000));
     assert.equal(code,0,check.auditLog);
-    assert.equal((await pg.db.query('SELECT count(*)::int AS n FROM jobs')).rows[0].n,2);
-    assert.equal((await pg.db.query('SELECT count(DISTINCT asset_id)::int AS n FROM jobs')).rows[0].n,2);
+    if(!metadataUi&&!panelAccessUi){
+      assert.equal((await pg.db.query('SELECT count(*)::int AS n FROM jobs')).rows[0].n,2);
+      assert.equal((await pg.db.query('SELECT count(DISTINCT asset_id)::int AS n FROM jobs')).rows[0].n,2);
+    }
   }finally{await cleanup();}
 }else if(process.argv.includes('--test-worker-removal')){
   try{
@@ -113,10 +117,10 @@ if(process.argv.includes('--test-build')){
     assert.deepEqual(row,{state:'removed',token:'',enabled:'0'});
     assert.equal((await pg.db.query('SELECT * FROM worker_credentials WHERE account_id=$1',[fixtureId])).rowCount,0);
   }finally{await cleanup();}
-}else if(process.argv.includes('--test-api')||process.argv.includes('--test-migrations')){
+}else if(process.argv.includes('--test-api')||process.argv.includes('--test-migrations')||process.argv.includes('--test-library')){
   try{
     const pg=await database();
-    const entry=process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
+    const entry=process.argv.includes('--test-library')?'test/metadata-library.test.ts':process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
     const tests=processRun('tests',process.execPath,['--import','tsx','--test',entry],{cwd:root,env:{...process.env,TEST_DATABASE_URL:pg.url}});
     process.exitCode=await tests.done;
     console.log(tests.auditLog);
@@ -256,11 +260,21 @@ if(process.argv.includes('--test-build')){
   const panelCookie='authjs.session-token='+await encode({secret:panelSecret,salt:'authjs.session-token',maxAge:3600,token:{sub:localId,id:localId,email,role:'superadmin',status:'active',sessionKind:'web',webSessionId}});
   const panelHeaders={authorization:'Bearer '+tokens.access_token,'X-Nileframe-Installation':installationId,'X-Nileframe-Generation':'1'};
   await scenario('Media Panel requires verified local project approval',async()=>{
+    const target=(await expect(await flowCall('/connections'),200)).panels[0];
+    const blocked=(await expect(await flowCall('/jobs',{sourceUrl:storageOrigin+'/sample.mp4',title:'Synthetic sample video',referenceCode:'SAMPLE-001',panelId:target.id}),201)).job;
+    await flow.db.query("UPDATE jobs SET status='failed',error='panel_approval_required' WHERE id=$1",[blocked.id]);
+    const waiting=await expect(await flowCall('/panels/'+encodeURIComponent(target.id)+'/authorize',{}),200);
+    assert.equal(waiting.authorized,false);assert.ok(waiting.approvalUrl);
     const response=await fetch(panelOrigin+'/api/v1/integrations/session',{headers:panelHeaders});const value=await expect(response,428);assert.ok(value.approvalUrl);
     const page=await fetch(value.approvalUrl,{redirect:'manual',headers:{cookie:panelCookie}}),html=await page.text();assert.equal(page.status,200,(page.headers.get("location")??"")+html.slice(-1000));
     const approved=await fetch(value.approvalUrl,{method:'POST',redirect:'manual',headers:{cookie:panelCookie,origin:panelOrigin},body:formAction(html,{request:new URL(value.approvalUrl).searchParams.get('request')})});
     assert.equal(approved.status,303,(await approved.text()).slice(-1000));
     await expect(await fetch(panelOrigin+'/api/v1/integrations/session',{headers:panelHeaders}),200);
+    const access=await expect(await flowCall('/panels/'+encodeURIComponent(target.id)+'/authorize',{}),200);
+    assert.equal(access.authorized,true);assert.equal(access.recoveredJobs,1);
+    const recovered=(await expect(await flowCall('/jobs/'+blocked.id),200)).job;
+    assert.equal(recovered.status,'queued');assert.equal(recovered.bytes,0);
+    assert.equal(recovered.asset_id,blocked.asset_id);assert.equal(recovered.upload_id,blocked.upload_id);
   });
   const accountId=randomUUID(),workerToken=secret();
   await flow.db.query('INSERT INTO accounts(id,login,token,updated_at) VALUES($1,$2,$3,$4)',[accountId,'local-sample-runner','not-a-real-github-token',Math.floor(Date.now()/1000)]);
@@ -288,7 +302,7 @@ if(process.argv.includes('--test-build')){
     assert.equal(task.jobId,job.id);
     const patch={referenceCode:'SAMPLE-001',title:'Verified sample title',studio:'Verified sample studio',performers:['Verified sample performer'],tags:['sample']};
     const provenance=Object.fromEntries(Object.keys(patch).map(field=>[field,{provider:'javdb',referenceCode:'SAMPLE-001',sourceUrl:'https://javdb.com/v/fixture',fetchedAt:new Date().toISOString()}]));
-    const result=await expect(await workerCall('/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[{provider:'javdb',referenceCode:'SAMPLE-001',patch,provenance}]}),200);
+    const result=await expect(await workerCall('/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[{provider:'javdb',referenceCode:'SAMPLE-001',patch,provenance,projectData:{presentation:{language:'en',formatVersion:2,original:{title:'Original fixture title'}},releaseDate:'2026-12-20',entities:[{kind:'performer',provider:'javdb',sourceId:'fixture-actor',name:'Verified sample performer',sourceUrl:'https://javdb.com/actors/fixture-actor'}]}}]}),200);
     assert.equal(result.autoApproved,true);
     const before=puts;
     await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);
@@ -298,6 +312,16 @@ if(process.argv.includes('--test-build')){
     assert.equal(trace.job.metadata_status,'synced');
     const media=(await panel.db.query('SELECT title,studio,reference_code FROM media WHERE id=$1',[job.media_id])).rows[0];
     assert.deepEqual(media,{title:'Verified sample title',studio:'Verified sample studio',reference_code:'SAMPLE-001'});
+    const cast=(await panel.db.query('SELECT performers,tags FROM media WHERE id=$1',[job.media_id])).rows[0];
+    assert.deepEqual(cast.performers,['Verified sample performer']);assert.deepEqual(cast.tags,['sample']);
+    const linked=await expect(await flowCall('/library/movies/SAMPLE-001'),200);
+    assert.equal(linked.assets.length,1);assert.equal(linked.assets[0].assetId,job.asset_id);
+    assert.equal(linked.assets[0].uploadId,job.upload_id);assert.equal(linked.assets[0].mediaId,job.media_id);
+    assert.equal(linked.entities.find(entity=>entity.kind==='performer').sourceId,'fixture-actor');
+    const panelProject=(await panel.db.query('SELECT project_data FROM nileframe_project_assets WHERE asset_id=$1',[job.asset_id])).rows[0];
+    assert.equal(panelProject.project_data.presentation.language,'en');
+    assert.equal(panelProject.project_data.entities[0].sourceId,'fixture-actor');
+
   });
   await scenario('Flow metadata targets its media ID and preserves manual panel edits',async()=>{
     await expect(await flowCall('/jobs/'+job.id+'/metadata/approve',{patch:{title:'Approved sample title',referenceCode:'SAMPLE-001',studio:'Sample studio',performers:['Sample performer'],tags:['sample'],categories:['Documentary']},provenance:{},projectData:{releaseDate:'2026-12-20'}}),200);

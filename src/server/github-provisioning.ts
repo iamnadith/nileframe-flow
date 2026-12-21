@@ -54,7 +54,7 @@ jobs:
           python -m pip install 'uav-downloader @ git+https://github.com/Alos21750/UAV-Downloader.git@8d3fdda8da310d0dc597991a0bb6b93961d2f7c7'
       - name: Run finite worker
         if: steps.probe.outputs.has_work == 'true'
-        run: python flow-worker.py > /dev/null 2>&1
+        run: python flow-worker.py > /dev/null
 `;
 }
 export const provision=(env:Env,a:Account)=>synchronize(env,a,publish);

@@ -1,0 +1,190 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {readFile,readdir} from 'node:fs/promises';
+import {Hono} from 'hono';
+import {HTTPException} from 'hono/http-exception';
+import {ZodError} from 'zod';
+import {connect,database} from '../src/server/database';
+import {indexMetadata,indexPendingMetadata,metadataLibraryRoutes} from '../src/server/metadata-library';
+import type {ContextEnv,Env} from '../src/server/types';
+
+test('metadata library preserves provider identity and exact media tracing',async t=>{
+  assert.ok(process.env.TEST_DATABASE_URL,'Requires disposable TEST_DATABASE_URL.');
+  const schema='library_'+crypto.randomUUID().replaceAll('-','');
+  const admin=connect(process.env.TEST_DATABASE_URL);
+  await admin`SET client_min_messages='warning'`;
+  await admin`CREATE SCHEMA ${admin(schema)}`;
+  const url=new URL(process.env.TEST_DATABASE_URL);
+  url.searchParams.set('search_path',schema);
+  const migration=connect(url.href),db=database(url.href,4);
+  t.after(async()=>{await db.close();await migration.end();await admin`DROP SCHEMA ${admin(schema)} CASCADE`;await admin.end();});
+  await migration`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
+  const dir=new URL('../migrations/',import.meta.url);
+  for(const name of (await readdir(dir)).filter(n=>n.endsWith('.sql')).sort())await migration.unsafe(await readFile(new URL(name,dir),'utf8')).simple();
+  const env={DB:db} as Env;
+  const app=new Hono<ContextEnv>().route('/api',metadataLibraryRoutes);
+  app.onError((error,c)=>error instanceof HTTPException?error.getResponse():c.json({error:error.message},error instanceof ZodError?400:500));
+  const get=async(path:string)=>{
+    const response=await app.request('http://fixture/api'+path,{},env);
+    assert.equal(response.status,200,await response.clone().text());
+    return response.json() as Promise<any>;
+  };
+  await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.example.test','subject','Fixture','{}',0)").run();
+  await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Fixture panel','https://panel.example.test',?,'admin')").bind(crypto.randomUUID()).run();
+  async function job(code:string,metadata:Record<string,unknown>,status='approved'){
+    metadata=JSON.parse(JSON.stringify(metadata));
+    const patch=metadata.patch as Record<string,unknown>|undefined;
+    if(patch?.referenceCode)patch.referenceCode=code;
+    const id=crypto.randomUUID(),asset=crypto.randomUUID(),upload=crypto.randomUUID();
+    await db.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,status,stage,
+      available_at,created_at,updated_at,metadata,metadata_version,metadata_status)
+      VALUES(?,?,?,?,'https://jable.tv/videos/library-fixture/','highest','Original fixture',?,'panel','completed','completed',0,1,1,?,1,?)`)
+      .bind(id,asset,upload,id,code,JSON.stringify(metadata),status).run();
+    return {id,asset,upload,metadata};
+  }
+  const performer={kind:'performer',provider:'javbus',sourceId:'actor-101',name:'English Name',originalName:'\u539f\u540d',aliases:['Sample Alias'],sourceUrl:'https://www.javbus.com/star/actor-101'};
+  const modern={patch:{title:'English release title',referenceCode:'ABC-001',performers:['English Name'],studio:'Example Studio',tags:['Example Tag']},projectData:{releaseDate:'2026-01-01',presentation:{language:'en',formatVersion:2},entities:[performer,
+    {...performer,provider:'javdb',sourceUrl:'https://javdb.com/actors/actor-101'},
+    {kind:'studio',provider:'r18dev',sourceId:'studio-1',name:'Example Studio',sourceUrl:'https://r18.dev/studios/studio-1'},
+    {kind:'series',provider:'javdb',sourceId:'series-1',name:'Example Series',sourceUrl:'https://javdb.com/series/series-1'},
+    {kind:'tag',provider:'javdb',sourceId:'tag-1',name:'Example Tag',sourceUrl:'https://javdb.com/tags/tag-1'},
+  ]}};
+  const first=await job('abc_001',modern);
+  await t.test('same display name on different providers remains two linked performers',async()=>{
+    assert.deepEqual(await indexMetadata(env,first.id),{indexed:true});
+    const detail=await get('/library/movies/ABC-001');
+    assert.equal(detail.movie.title,'English release title');
+    assert.equal(detail.movie.projectData.releaseDate,'2026-01-01');
+    assert.equal(detail.assets.length,1);
+    assert.deepEqual([detail.assets[0].jobId,detail.assets[0].assetId,detail.assets[0].uploadId],[first.id,first.asset,first.upload]);
+    const actors=detail.entities.filter((e:any)=>e.kind==='performer');
+    assert.equal(actors.length,2);assert.notEqual(actors[0].id,actors[1].id);
+    assert.ok(detail.entities.some((e:any)=>e.kind==='studio'&&e.provider==='r18dev'));
+    assert.equal(detail.movie.performers.length,2);
+    assert.equal(detail.movie.studio.name,'Example Studio');
+  });
+  await t.test('backfilling old text cannot overwrite a newer English movie or entity',async()=>{
+    const old=await job('ABC-001',{patch:{title:'\u53e4\u3044\u984c\u540d',performers:['\u53e4\u3044\u540d\u524d','English Name']},projectData:{entities:[{...performer,name:'\u53e4\u3044\u540d\u524d'},
+      {...performer,sourceId:'different-actor',name:'English Name',sourceUrl:'https://javbus.com/star/different-actor'}]}});
+    await indexMetadata(env,old.id);
+    const detail=await get('/library/movies/abc_001');
+    assert.equal(detail.movie.title,'English release title');
+    assert.equal(detail.assets.length,2);assert.equal(detail.movie.assetCount,2);
+    assert.equal(detail.entities.filter((e:any)=>e.kind==='performer').length,3);
+    const stableActor=detail.entities.find((e:any)=>e.provider==='javbus'&&e.sourceId==='actor-101');
+    assert.equal(stableActor.name,'English Name');
+    assert.ok(stableActor.aliases.includes('\u53e4\u3044\u540d\u524d'));
+    const found=await get('/library?q='+encodeURIComponent('\u53e4\u3044\u540d\u524d')+'&kind=performer');
+    assert.ok(found.entities.some((e:any)=>e.id===stableActor.id));
+    const related=await get('/library/entities/'+stableActor.id);
+    assert.equal(related.movies.length,1);assert.equal(related.assets.length,2);
+  });
+  await t.test('legacy names stay as aliases with an English fallback and malformed identities are skipped',async()=>{
+    const entry=await job('LEG-001',{patch:{title:'\u65e5\u672c\u8a9e\u984c\u540d',performers:['\u65e5\u672c\u540d']},projectData:{presentation:{formatVersion:2,language:'ja'},entities:[
+      {...performer,sourceId:'legacy-name',name:'\u65e5\u672c\u540d',originalName:undefined,sourceUrl:'https://javbus.com/star/legacy-name'},
+      {...performer,sourceId:'unsafe-source',sourceUrl:'https://evil.example.test/actor'},
+      {...performer,provider:'unregistered',sourceId:'unknown'},
+    ]}});
+    await indexMetadata(env,entry.id);
+    const detail=await get('/library/movies/LEG-001');
+    assert.equal(detail.movie.title,'LEG-001');
+    assert.equal(detail.movie.projectData.originalTitle,'\u65e5\u672c\u8a9e\u984c\u540d');
+    assert.equal(detail.entities.length,1);assert.equal(detail.entities[0].name,'Performer legacy-name');
+    assert.equal(detail.entities[0].originalName,'\u65e5\u672c\u540d');
+  });
+  await t.test('stale metadata and unapproved candidates never enter the library',async()=>{
+    assert.deepEqual(await indexMetadata(env,first.id,undefined,0),{indexed:false});
+    assert.deepEqual(await indexMetadata(env,first.id,{patch:{title:'Injected'}}),{indexed:false});
+    const pending=await job('PEND-001',modern,'review');
+    assert.deepEqual(await indexMetadata(env,pending.id),{indexed:false});
+    const stale=await job('STALE-001',modern);
+    const intercepted={...env,DB:{...db,batch:async(...args:Parameters<typeof db.batch>)=>{
+      await db.prepare('UPDATE jobs SET metadata_version=2 WHERE id=?').bind(stale.id).run();
+      return db.batch(...args);
+    }}};
+    assert.deepEqual(await indexMetadata(intercepted,stale.id),{indexed:false});
+    assert.equal(await db.prepare('SELECT job_id FROM library_assets WHERE job_id=?').bind(stale.id).first(),null);
+  });
+  await t.test('media IDs are live and a changed approval hides old relationships until reindexed',async()=>{
+    await db.prepare('UPDATE jobs SET media_id=? WHERE id=?').bind('registered-media-id',first.id).run();
+    let detail=await get('/library/movies/ABC-001');
+    assert.equal(detail.assets.find((a:any)=>a.jobId===first.id).mediaId,'registered-media-id');
+    const next={...modern,patch:{...modern.patch,referenceCode:'NEW-001'}};
+    await db.prepare('UPDATE jobs SET reference_code=?,metadata=?,metadata_version=2 WHERE id=?').bind('NEW-001',JSON.stringify(next),first.id).run();
+    detail=await get('/library/movies/ABC-001');
+    assert.ok(!detail.assets.some((a:any)=>a.jobId===first.id));
+    await indexMetadata(env,first.id);
+    detail=await get('/library/movies/NEW-001');
+    assert.deepEqual([detail.assets[0].assetId,detail.assets[0].uploadId,detail.assets[0].mediaId],[first.asset,first.upload,'registered-media-id']);
+    const twice=await indexMetadata(env,first.id);assert.equal(twice.indexed,true);
+    assert.equal((await get('/library/movies/NEW-001')).assets.length,1);
+  });
+  await t.test('background backfill isolates a failing record and continues with other records',async()=>{
+    await job('BATCH-001',modern);await job('BATCH-002',modern);
+    let fail=true;
+    const interrupted={...env,DB:{...db,batch:async(...args:Parameters<typeof db.batch>)=>{
+      if(fail){fail=false;throw new Error('Fixture row failure');}
+      return db.batch(...args);
+    }}};
+    const summary=await indexPendingMetadata(interrupted);
+    assert.equal(summary.failed,1);assert.ok(summary.indexed>=1);
+    const recovery=await indexPendingMetadata(env);assert.equal(recovery.failed,0);assert.ok(recovery.indexed>=1);
+    const filtered=await get('/library?kind=studio&q=Example');
+    assert.ok(filtered.entities.every((e:any)=>e.kind==='studio'));
+    assert.ok(filtered.counts.assets>=5);
+    assert.equal((await app.request('http://fixture/api/library?kind=unknown',{},env)).status,400);
+  });
+  await t.test('manual cast edits remove stale entity links without merging by the replacement name',async()=>{
+    const next={...modern,patch:{...modern.patch,referenceCode:'NEW-001',performers:['Manually changed name']}};
+    await db.prepare('UPDATE jobs SET metadata=?,metadata_version=3 WHERE id=?').bind(JSON.stringify(next),first.id).run();
+    await indexMetadata(env,first.id);
+    const detail=await get('/library/movies/NEW-001');
+    assert.equal(detail.entities.filter((entity:any)=>entity.kind==='performer').length,0);
+    assert.deepEqual(detail.movie.performers,[]);
+    assert.ok(detail.entities.some((entity:any)=>entity.kind==='studio'));
+    const mismatch=await job('MISMATCH-001',{patch:{title:'Fixture',referenceCode:'MISMATCH-001'}});
+    await db.prepare('UPDATE jobs SET reference_code=? WHERE id=?').bind('DIFFERENT-001',mismatch.id).run();
+    assert.deepEqual(await indexMetadata(env,mismatch.id),{indexed:false});
+    assert.equal(await db.prepare('SELECT job_id FROM library_assets WHERE job_id=?').bind(mismatch.id).first(),null);
+  });
+  await t.test('verified automatic original cast remains linked while manual cast removal is respected',async()=>{
+    const originalName='\u539f\u6587\u6f14\u54e1';
+    const metadata={automatic:true,patch:{title:'English fixture',referenceCode:'AUTO-001'},projectData:{presentation:{formatVersion:2,language:'en',original:{performers:[originalName]}},entities:[
+      {...performer,sourceId:'untranslated-actor',name:originalName,originalName,aliases:[],sourceUrl:'https://javbus.com/star/untranslated-actor'},
+    ]}};
+    const entry=await job('AUTO-001',metadata);
+    await indexMetadata(env,entry.id);
+    let detail=await get('/library/movies/AUTO-001');
+    assert.equal(detail.entities.length,1);
+    assert.equal(detail.entities[0].name,'Performer untranslated-actor');
+    assert.ok(detail.entities[0].aliases.includes(originalName));
+    const manual={...metadata,automatic:false,patch:{...metadata.patch,performers:['Replacement actor']}};
+    await db.prepare('UPDATE jobs SET metadata=?,metadata_version=2 WHERE id=?').bind(JSON.stringify(manual),entry.id).run();
+    await indexMetadata(env,entry.id);
+    detail=await get('/library/movies/AUTO-001');
+    assert.equal(detail.entities.length,0);
+  });
+  await t.test('parallel movies lock shared entities in a consistent order and preserve English display priority',async()=>{
+    const cast=['a','b','c'].map(id=>({kind:'performer',provider:'javdb',sourceId:'concurrent-'+id,name:'Concurrent '+id,
+      aliases:['Alias '+id,'Other '+id],sourceUrl:'https://javdb.com/actors/concurrent-'+id}));
+    const make=(reverse=false,title='Concurrent English movie',english=true)=>({patch:{title,performers:cast.map(actor=>actor.name)},
+      projectData:{presentation:{language:english?'en':'ja',formatVersion:english?2:1},entities:reverse?[...cast].reverse().map(actor=>({...actor,aliases:[...actor.aliases].reverse()})):cast}});
+    await migration.unsafe(`CREATE FUNCTION library_test_pause() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM pg_sleep(0.02); RETURN NEW; END$$;
+      CREATE TRIGGER library_test_pause BEFORE INSERT ON library_entities FOR EACH ROW EXECUTE FUNCTION library_test_pause();`).simple();
+    try{
+      const [a,b]=await Promise.all([job('RACE-001',make()),job('RACE-002',make(true))]);
+      const results=await Promise.all([indexMetadata(env,a.id),indexMetadata(env,b.id)]);
+      assert.ok(results.every(result=>result.indexed));
+      for(const code of ['RACE-001','RACE-002'])assert.equal((await get('/library/movies/'+code)).entities.length,3);
+      const [legacy,english]=await Promise.all([job('RACE-003',make(true,'\u65e7\u984c\u540d',false)),job('RACE-003',make(false,'English title retained'))]);
+      const sameCode=await Promise.all([indexMetadata(env,legacy.id),indexMetadata(env,english.id)]);
+      assert.ok(sameCode.every(result=>result.indexed));
+      const detail=await get('/library/movies/RACE-003');
+      assert.equal(detail.movie.title,'English title retained');
+      assert.equal(detail.assets.length,2);
+      assert.equal(detail.entities.length,3);
+    }finally{
+      await migration.unsafe('DROP TRIGGER library_test_pause ON library_entities; DROP FUNCTION library_test_pause();').simple();
+    }
+  });
+});

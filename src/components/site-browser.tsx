@@ -3,10 +3,10 @@
 import {useEffect,useRef,useState,type FormEvent} from 'react';
 import {ArrowDownToLine,ArrowLeft,ArrowRight,ArrowUpRight,CheckCheck,Clock3,Film,Globe2,Layers3,LoaderCircle,RefreshCw,Search,Workflow,X} from 'lucide-react';
 import {toast} from 'sonner';
-import Link from 'next/link';
 import {api,useResource,type Job,type Panel} from '@/lib/api';
 import {cn} from '@/lib/utils';
 import {TransferTable} from './transfer-table';
+import {usePanelAccess} from './panel-access';
 import {Alert,AlertDescription,AlertTitle} from './ui/alert';
 import {Badge} from './ui/badge';
 import {Button} from './ui/button';
@@ -42,7 +42,7 @@ function Poster({video,selected,onToggle,disabled}:{video:SourceVideo;selected:b
   </button>;
 }
 
-export function TransfersView({panels,jobs,onTrace,onChange}:{panels:Panel[];jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void}){
+export function TransfersView({panels,jobs,onTrace,onChange,onWorkers}:{onWorkers:()=>void;panels:Panel[];jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void}){
   const [tab,setTab]=useState('browse');
   const [filter,setFilter]=useState('');
   return <Tabs value={tab} onValueChange={setTab} className="min-w-0 gap-5">
@@ -50,7 +50,7 @@ export function TransfersView({panels,jobs,onTrace,onChange}:{panels:Panel[];job
       <TabsTrigger value="browse"><Globe2 data-icon="inline-start"/>Browse sites</TabsTrigger>
       <TabsTrigger value="queue"><Layers3 data-icon="inline-start"/>Transfer queue<Badge variant="secondary">{jobs.length}</Badge></TabsTrigger>
     </TabsList>
-    <TabsContent value="browse" forceMount className="data-[state=inactive]:hidden"><SiteBrowser panels={panels} onQueued={()=>{onChange();setTab('queue');}}/></TabsContent>
+    <TabsContent value="browse" forceMount className="data-[state=inactive]:hidden"><SiteBrowser onWorkers={onWorkers} panels={panels} onQueued={()=>{onChange();setTab('queue');}}/></TabsContent>
     <TabsContent value="queue" className="flex flex-col gap-4">
       <Field className="max-w-md"><FieldLabel htmlFor="transfer-search" className="sr-only">Search transfers</FieldLabel><Input id="transfer-search" placeholder="Search title, reference code, or media ID" value={filter} onChange={event=>setFilter(event.target.value)}/></Field>
       <TransferTable jobs={jobs.filter(job=>[job.title,job.reference_code,job.media_id,job.id].some(value=>value?.toLowerCase().includes(filter.toLowerCase())))} onTrace={onTrace} onChange={onChange} title="All transfers"/>
@@ -58,7 +58,8 @@ export function TransfersView({panels,jobs,onTrace,onChange}:{panels:Panel[];job
   </Tabs>;
 }
 
-function SiteBrowser({panels,onQueued}:{panels:Panel[];onQueued:()=>void}){
+function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Panel[];onQueued:()=>void}){
+  const access=usePanelAccess();
   const catalog=useResource<{sites:SourceSite[];workerReady:boolean}>('/browse/catalog',true,30000);
   const [criteria,setCriteria]=useState<Criteria>({provider:'JableTV',category:'latest',page:1,offset:0,query:''});
   const [draft,setDraft]=useState('');
@@ -172,6 +173,7 @@ function SiteBrowser({panels,onQueued}:{panels:Panel[];onQueued:()=>void}){
     if(!selections.length||!validPanel||transferring)return;
     setTransferring(true);setTransferError('');
     try{
+      if(!await access.ensure(panelId))return;
       const result=await api<{jobs:Job[]}>('/browse/transfers',{items:selections.map(({pageId,videoId})=>({pageId,videoId})),panelId,quality});
       if(!result.jobs.length)throw new Error('No videos were queued. Your selection has been kept.');
       setSelected({});toast.success(result.jobs.length+' transfer'+(result.jobs.length===1?'':'s')+' queued');onQueued();
@@ -179,7 +181,7 @@ function SiteBrowser({panels,onQueued}:{panels:Panel[];onQueued:()=>void}){
     finally{setTransferring(false);}
   }
 
-  return <div className="flex min-w-0 flex-col gap-5">
+  return <div className="flex min-w-0 flex-col gap-5">{access.notice}
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2"><Globe2 className="size-4"/>Explore your sources</CardTitle>
@@ -218,7 +220,7 @@ function SiteBrowser({panels,onQueued}:{panels:Panel[];onQueued:()=>void}){
     </Card>
 
     {catalog.error&&<Alert variant="destructive"><AlertTitle>Sources could not be refreshed</AlertTitle><AlertDescription>{catalog.error.message}<Button size="sm" variant="outline" onClick={catalog.refresh}>Retry sources</Button></AlertDescription></Alert>}
-    {catalog.data&&!catalog.data.workerReady&&<Alert><Workflow/><AlertTitle>Connect a worker to load new pages</AlertTitle><AlertDescription>Open Workers to connect and sync a GitHub account. Cached pages and your current selection stay available.<Button asChild size="sm" variant="outline"><Link href="/?view=workers">Open Workers<ArrowUpRight data-icon="inline-end"/></Link></Button></AlertDescription></Alert>}
+    {catalog.data&&!catalog.data.workerReady&&<Alert><Workflow/><AlertTitle>Connect a worker to load new pages</AlertTitle><AlertDescription>Open Workers to connect and sync a GitHub account. Cached pages and your current selection stay available.<Button size="sm" variant="outline" onClick={onWorkers}>Open Workers<ArrowUpRight data-icon="inline-end"/></Button></AlertDescription></Alert>}
     {loadError&&<Alert variant="destructive"><AlertTitle>Site refresh interrupted</AlertTitle><AlertDescription>{loadError} Your current selection has been kept.<Button size="sm" variant="outline" disabled={pending} onClick={()=>void load(criteria,true)}>Retry page</Button></AlertDescription></Alert>}
     {pending&&<Alert aria-live="polite"><LoaderCircle className="animate-spin"/><AlertTitle>{request?.status==='running'?'Loading site videos':'Waiting for a worker'}</AlertTitle><AlertDescription>{current?'Refreshing this page. Your current videos and selection stay available.':'Your GitHub worker will fetch this page. The list will appear here automatically.'}</AlertDescription></Alert>}
 

@@ -8,4 +8,8 @@ Connect each GitHub account via OAuth. Flow finds renamed forks, manages worker 
 
 Nileframe Dashboard authorizes access. Media Panel registers and processes uploads. Flow tracks each asset, metadata revision and synchronization receipt independently of the reference code.
 
+Reference codes automatically queue English metadata lookups on GitHub runners. Verified exact-code fields synchronize to the same registered media without an extra approval step. Manual edits are preserved. The linked Library connects actors, studios, series, directors and tags to releases and individual assets. Original names remain searchable. Missing verified English fields are marked explicitly. See [provider research and live checks](docs/metadata-providers.md).
+
+Media Panel requires its own upload consent once per connection. Flow checks this before manual transfers, preserves selections during approval, and resumes blocked transfers with their existing identities after access is confirmed.
+
 [Architecture](docs/architecture.md) | [Trace model](docs/trace-model.md) | [Local integration tests](docs/audit.md)

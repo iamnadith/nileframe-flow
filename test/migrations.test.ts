@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {readdir} from 'node:fs/promises';
+import {readFile,readdir} from 'node:fs/promises';
 import {spawn} from 'node:child_process';
 import test from 'node:test';
 import {connect} from '../src/server/database';
@@ -27,6 +27,26 @@ test('build migrations tolerate inherited timeouts and contention without changi
     });
     return {sql,other,url};
   }
+  await t.test('English pipeline migration queues legacy automatic metadata without changing manual approvals or identity',async()=>{
+    const {sql}=await fixture();
+    const names=(await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort();
+    const files=await Promise.all(names.map(async name=>({name,sql:await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')})));
+    const refreshIndex=files.findIndex(file=>file.name==='0006_english_metadata_refresh.sql');
+    assert.ok(refreshIndex>0);await migrate(sql,files.slice(0,refreshIndex));
+    await sql`INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('c','https://hub.example.test','u','Sample','',0)`;
+    await sql`INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('p','c','Sample','https://panel.example.test','installation','admin')`;
+    for(const [id,metadata,status] of [['automatic',{automatic:true,patch:{title:'Original sample'}},'failed'],['manual',{patch:{title:'Manual sample'}},'completed'],['english',{automatic:true,projectData:{presentation:{language:'en',formatVersion:2}}},'completed'],['cancelled',{automatic:true},'cancelled']] as const){
+      await sql`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,metadata,metadata_version,status,available_at,created_at,updated_at)
+        VALUES(${id},${'asset-'+id},${'upload-'+id},${id},'https://jable.tv/videos/fixture','highest','Sample','SAMPLE-001','p',${JSON.stringify(metadata)},1,${status},0,0,0)`;
+      await sql`INSERT INTO metadata_tasks(id,job_id,status,claim_hash,created_at) VALUES(${'task-'+id},${id},'review','stale',0)`;
+    }
+    await migrate(sql,files.slice(refreshIndex));
+    const rows=await sql`SELECT j.id,j.asset_id,j.upload_id,j.metadata,t.status,t.claim_hash FROM jobs j JOIN metadata_tasks t ON t.job_id=j.id ORDER BY j.id`;
+    assert.equal(rows.find(row=>row.id==='automatic')!.status,'queued');assert.equal(rows.find(row=>row.id==='automatic')!.claim_hash,null);
+    for(const id of ['manual','english','cancelled'])assert.equal(rows.find(row=>row.id===id)!.status,'review');
+    for(const row of rows){assert.equal(row.asset_id,'asset-'+row.id);assert.equal(row.upload_id,'upload-'+row.id);}
+    assert.equal(JSON.parse(rows.find(row=>row.id==='manual')!.metadata).patch.title,'Manual sample');
+  });
   await t.test('migration succeeds under a role-like 20ms timeout and restores it on commit',async()=>{
     const {sql}=await fixture();
     await sql`SET statement_timeout='20ms'`;

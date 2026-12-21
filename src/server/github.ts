@@ -9,6 +9,7 @@ import {provision} from './github-provisioning';
 const jwks=createRemoteJWKSet(new URL('https://token.actions.githubusercontent.com/.well-known/jwks'));
 import {callback,configured,connectGitHub,github,type Account} from './github-oauth';
 import {pool} from './github-pool';
+import {maintain} from './maintenance';
 import {removeAccount,removedRuns} from './github-removal';
 const workflowPath='.github/workflows/flow-worker.yml';
 async function accountFor(env:Env,id:string){const row=await env.DB.prepare("SELECT * FROM accounts WHERE id=? AND state<>'removed'").bind(id).first<Account>();if(!row)throw new HTTPException(404,{message:'GitHub account not found.'});return row;}
@@ -56,6 +57,7 @@ export async function exchangeRunner(env:Env,raw:unknown){
     payload.workflow_ref!==expectedWorkflow||(payload.job_workflow_ref!==undefined&&payload.job_workflow_ref!==expectedWorkflow)||!['schedule','workflow_dispatch'].includes(String(payload.event_name)))
     throw new HTTPException(403,{message:'This workflow or repository is not authorized for the account.'});
   if(payload.event_name==='schedule'){
+    await maintain(env);
     await pool(env,'auto');
     return {scheduled:true};
   }
