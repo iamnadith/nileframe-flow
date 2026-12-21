@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ArrowDownToLine, ArrowRight, ArrowUpRight, Database, Fingerprint, GitFork as Github, Link2, LoaderCircle, Play, Plus, Radio, RefreshCw, Sparkles, Square } from 'lucide-react';
 import { api, type Job, type Panel, type Watcher, useResource } from '@/lib/api';
 import { toast } from 'sonner';
@@ -18,11 +18,6 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './ui/table';
 
 const providers=['JableTV','MissAV','SupJav','Hanime1','Huangguo'];
-export function Unlock({onSuccess}:{onSuccess:()=>void}){
-  const [busy,setBusy]=useState(false);
-  async function submit(event:FormEvent<HTMLFormElement>){event.preventDefault();setBusy(true);const data=new FormData(event.currentTarget);if(await action('/setup',{key:data.get('key')}))onSuccess();setBusy(false);}
-  return <Card className="mx-auto w-full max-w-md"><CardHeader><CardTitle>Welcome to Flow</CardTitle><CardDescription>Unlock your self hosted installation with its setup key.</CardDescription></CardHeader><CardContent><form id="unlock-flow" onSubmit={submit}><FieldGroup><Field><FieldLabel htmlFor="setup-key">Installation key</FieldLabel><Input id="setup-key" name="key" type="password" autoComplete="current-password" minLength={24} required /><FieldDescription>Set with SETUP_KEY on the Flow server.</FieldDescription></Field></FieldGroup></form></CardContent><CardFooter><Button form="unlock-flow" disabled={busy}>{busy&&<LoaderCircle className="animate-spin" data-icon="inline-start" />}Unlock workspace<ArrowRight data-icon="inline-end" /></Button></CardFooter></Card>;
-}
 function PanelSelect({panels,name='panelId'}:{panels:Panel[];name?:string}){return <Select name={name} required defaultValue={panels[0]?.id}><SelectTrigger className="w-full"><SelectValue placeholder="Choose a destination" /></SelectTrigger><SelectContent><SelectGroup>{panels.map(p=><SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectGroup></SelectContent></Select>;}
 export function NewTransfer({panels,onCreated}:{panels:Panel[];onCreated:()=>void}){
   const [open,setOpen]=useState(false),[busy,setBusy]=useState(false),[local,setLocal]=useState(false),[message,setMessage]=useState('');
@@ -53,8 +48,47 @@ export function ConnectionsView({data,onChange}:{data?:Connections;onChange:()=>
 type WorkerAccount={id:string;login:string;repository:string|null;state:string;enabled:number;max_workers:number;visibility:string;
   runs:{id:string;status:string;url:string}[];last_error:string|null;checked_at:number|null};
 export function WorkersView({onChange}:{onChange:()=>void}){
-  const {data,refresh}=useResource<{configured:boolean;accounts:WorkerAccount[]}>('/github/accounts');
-  const [busy,setBusy]=useState(false);
+  const {data,error,refresh}=useResource<{configured:boolean;accounts:WorkerAccount[]}>('/github/accounts');
+  const [pending,setPending]=useState('');
+  const [notice,setNotice]=useState('');
+  const busy=!!pending;
+  const popup=useRef<Window|null>(null);
+  useEffect(()=>{
+    const messages:Record<string,string>={
+      'wrong-app':'These credentials belong to a GitHub App. Use the client ID and secret from GitHub Developer settings > OAuth Apps, redeploy and reconnect.',
+      scope:'GitHub did not grant both repo and workflow. Check Authorized OAuth Apps in GitHub settings and reconnect.',
+      cancelled:'GitHub authorization was cancelled.',
+      exchange:'GitHub rejected the code exchange. Check the OAuth client ID, secret and callback URL.',
+      failed:'GitHub could not confirm the authorized account. Check your OAuth App settings and reconnect.',
+      retry:'GitHub connected, but repository setup did not finish. Review the worker message and retry Sync.',
+      connected:'GitHub connected and the worker repository was verified.',
+    };
+    function show(status:string){
+      if(!Object.hasOwn(messages,status))return;
+      setNotice(messages[status]);refresh();
+    }
+    const url=new URL(window.location.href);
+    const status=url.searchParams.get('github');
+    if(status&&Object.hasOwn(messages,status)){
+      url.searchParams.delete('github');
+      history.replaceState(history.state,'',url);
+      if(window.opener&&!window.opener.closed){
+        window.opener.postMessage({type:'flow-github',status},window.location.origin);
+        window.close();
+      }
+      show(status);
+    }
+    const receive=(e:MessageEvent)=>{
+      if(e.origin===location.origin&&popup.current&&e.source===popup.current&&e.data?.type==='flow-github')show(e.data.status);
+    };
+    window.addEventListener('message',receive);
+    return ()=>window.removeEventListener('message',receive);
+  },[refresh]);
+  function connect(){
+    setNotice('');
+    popup.current=window.open('/api/github/connect','flow-github-connect','popup=yes,width=720,height=760,resizable=yes,scrollbars=yes');
+    if(!popup.current)location.assign('/api/github/connect');
+  }
   const active=data?.accounts.reduce((n,a)=>n+a.runs.length,0)??0;
   useEffect(()=>{
     if(!data?.accounts.length)return;
@@ -64,16 +98,18 @@ export function WorkersView({onChange}:{onChange:()=>void}){
     return ()=>clearInterval(timer);
   },[data?.accounts.length]);
   async function run(path:string,body:unknown={}){
-    setBusy(true);
+    setPending(path);setNotice('');
     try{
       const result=await api<{state?:string;submitted?:string[]}>('/github/'+path,body);
       if(result.state==='capacity')toast.info('No available slots or no work due.');
       else if(result.state==='pending')toast.info('A pool check is already running.');
       else toast.success(result.submitted?.length?'Worker dispatch requested':'Workers updated');
-    }catch(error){toast.error(error instanceof Error?error.message:'Worker update failed');}
-    finally{setBusy(false);refresh();onChange();}
+    }catch(error){setNotice(error instanceof Error?error.message:'Worker update failed');}
+    finally{setPending('');refresh();onChange();}
   }
   return <div className="flex flex-col gap-5">
+    {error&&<Alert variant="destructive"><AlertTitle>Worker refresh interrupted</AlertTitle><AlertDescription>{error.message} Retrying automatically.<Button onClick={refresh} variant="outline" size="sm">Retry</Button></AlertDescription></Alert>}
+    {notice&&<Alert><AlertTitle>GitHub</AlertTitle><AlertDescription>{notice}</AlertDescription></Alert>}
     <Card>
       <CardHeader><CardTitle>GitHub Actions</CardTitle>
         <CardDescription>{active} of 5 transfer slots active or queued across {data?.accounts.length??0} accounts. Run status refreshes every 30 seconds.</CardDescription>
@@ -81,10 +117,10 @@ export function WorkersView({onChange}:{onChange:()=>void}){
       </CardHeader>
       <CardContent>
         <div className="mb-4 flex gap-1">{[0,1,2,3,4].map(i=><span key={i} className={'h-1.5 flex-1 rounded-full transition-colors '+(i<active?'bg-primary':'bg-muted')}/>)}</div>
-        <p className="text-sm text-muted-foreground">{data?.configured?'Connect an account to find its Flow fork or create one automatically. Forks and their Actions logs are public.':'Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET on the server to enable GitHub OAuth.'}</p>
+        <p className="text-sm text-muted-foreground">{!data?'Loading GitHub accounts...':data.configured?'Connect an account to find its Flow fork or create one automatically. Forks and their Actions logs are public.':'Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET on the server to enable GitHub OAuth.'}</p>
       </CardContent>
       <CardFooter className="flex-wrap gap-2">
-        <Button disabled={!data?.configured||busy} onClick={()=>location.assign('/api/github/connect')}><Github/>Connect GitHub</Button>
+        <Button disabled={!data?.configured||busy} onClick={connect}><Github/>Connect GitHub</Button>
         <Button variant="outline" disabled={busy||!data?.accounts.length} onClick={()=>run('auto')}><Play/>Run due work</Button>
         <Button variant="ghost" disabled={busy} onClick={()=>run('refresh')}><RefreshCw className={busy?'animate-spin':''}/>Refresh</Button>
       </CardFooter>
@@ -109,7 +145,7 @@ export function WorkersView({onChange}:{onChange:()=>void}){
         </CardContent>
         <CardFooter className="flex-wrap gap-2">
           <Button size="sm" disabled={busy||!account.enabled||account.state!=='ready'} onClick={()=>run(path+'dispatch')}><Play/>Start worker</Button>
-          <Button size="sm" variant="outline" disabled={busy} onClick={()=>run(path+'provision')}>Sync</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={()=>run(path+'provision')}>{pending===path+'provision'?<><LoaderCircle className="animate-spin"/>Syncing</>:'Sync'}</Button>
           <Button size="sm" variant="ghost" disabled={busy} onClick={()=>run(path+'control',{enabled:!account.enabled})}>{account.enabled?'Disable':'Enable'}</Button>
         </CardFooter>
       </Card>;
@@ -146,4 +182,4 @@ export function MetadataView({jobs,onTrace,onChange}:{jobs:Job[];onTrace:(id:str
   </Card>;
 }
 
-export function SettingsView(){const {data}=useResource<{dashboard:string;callbackUrl:string}>('/settings');return <Card><CardHeader><CardTitle>Universal connectivity</CardTitle><CardDescription>One Dashboard URL, configured on the server.</CardDescription></CardHeader><CardContent className="flex flex-col gap-5"><FieldGroup><Field><FieldLabel>Dashboard URL</FieldLabel><Input readOnly value={data?.dashboard??''} /><FieldDescription>Set NILEFRAME_DASHBOARD_URL in the environment. To change domains, update it and reconnect.</FieldDescription></Field><Field><FieldLabel>Flow callback</FieldLabel><Input readOnly value={data?.callbackUrl??''} /><FieldDescription>Registered automatically during approval.</FieldDescription></Field></FieldGroup><Alert><Database /><AlertTitle>Persistent records</AlertTitle><AlertDescription>Back up your PostgreSQL database and ENCRYPTION_KEY together.</AlertDescription></Alert></CardContent><CardFooter><Button variant="outline" onClick={async()=>{if(await action('/logout',{}))location.reload();}}>Lock workspace</Button></CardFooter></Card>;}
+export function SettingsView(){const {data,error,refresh}=useResource<{dashboard:string;callbackUrl:string}>('/settings');return <Card>{error&&<CardContent><Alert variant="destructive"><AlertTitle>Settings refresh interrupted</AlertTitle><AlertDescription>{error.message}<Button variant="outline" onClick={refresh}>Retry</Button></AlertDescription></Alert></CardContent>}<CardHeader><CardTitle>Universal connectivity</CardTitle><CardDescription>One Dashboard URL, configured on the server.</CardDescription></CardHeader><CardContent className="flex flex-col gap-5"><FieldGroup><Field><FieldLabel>Dashboard URL</FieldLabel><Input readOnly value={data?.dashboard??''} /><FieldDescription>Set NILEFRAME_DASHBOARD_URL in the environment. To change domains, update it and reconnect.</FieldDescription></Field><Field><FieldLabel>Flow callback</FieldLabel><Input readOnly value={data?.callbackUrl??''} /><FieldDescription>Registered automatically during approval.</FieldDescription></Field></FieldGroup><Alert><Database /><AlertTitle>Persistent records</AlertTitle><AlertDescription>Back up your PostgreSQL database and ENCRYPTION_KEY together.</AlertDescription></Alert></CardContent><CardFooter><Button variant="outline" onClick={async()=>{if(await action('/logout',{}))location.reload();}}>Lock workspace</Button></CardFooter></Card>;}

@@ -96,10 +96,22 @@ async function publish(env:Env,account:Account,key:string){
 }
 export const githubRoutes=new Hono<ContextEnv>();
 githubRoutes.get('/connect',connectGitHub);
-githubRoutes.get('/callback',c=>callback(c,provision));
+githubRoutes.get('/callback',async c=>{
+  try{return await callback(c,provision);}
+  catch(error){
+    if(error instanceof HTTPException&&error.message.includes('connection request expired'))throw error;
+    return c.redirect('/?view=workers&github=failed');
+  }
+});
 githubRoutes.get('/accounts',async c=>{
   const accounts=await c.env.DB.prepare('SELECT id,login,repository,enabled,max_workers,state,visibility,checked_at,runs,last_error FROM accounts ORDER BY login').all<Account>();
-  return c.json({configured:configured(c.env),accounts:accounts.results.map(a=>({...a,runs:JSON.parse(a.runs)}))});
+  return c.json({configured:configured(c.env),accounts:accounts.results.map(a=>{
+    try{
+      const runs=JSON.parse(a.runs);
+      if(Array.isArray(runs))return {...a,runs:runs.filter(r=>r&&typeof r.status==='string'&&typeof r.url==='string'&&r.url.startsWith('https://github.com/'))};
+    }catch{}
+    return {...a,runs:[],last_error:a.last_error||'Run history unavailable. Refresh this account.'};
+  })});
 });
 githubRoutes.post('/refresh',async c=>c.json(await pool(c.env,'inspect')));
 githubRoutes.post('/auto',async c=>c.json(await pool(c.env,'auto')));

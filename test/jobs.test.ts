@@ -24,7 +24,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
   });
   assert.equal(await db.prepare('SELECT current_schema() AS name').first('name'),schema);
   await migrationClient`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
-  for(const name of ['0001_initial.sql','0002_github_oauth.sql'])
+  for(const name of ['0001_initial.sql','0002_github_oauth.sql','0003_operator.sql'])
     await migrationClient.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
   await t.test('a failed batch rolls back all writes',async()=>{
     await assert.rejects(db.batch([db.prepare("INSERT INTO sessions VALUES('rollback',1)"),db.prepare("INSERT INTO sessions VALUES('rollback',2)")]));
@@ -36,8 +36,22 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
   const expect=async(response:Response,status:number)=>{const body=await response.text();assert.equal(response.status,status,body);return body?JSON.parse(body):null;};
   await t.test('setup, protected routes, secure cookies and environment-only dashboard configuration',async()=>{
     await expect(await call('/jobs'),401);
-    await expect(await call('/setup',{key:'an-incorrect-key-with-enough-characters'}),401);
-    const response=await call('/setup',{key:env.SETUP_KEY});await expect(response,200);
+    const login={username:'admin',password:'local-test-password-123'};
+    assert.deepEqual(await expect(await call('/auth/status'),200),{initialized:false,authenticated:false});
+    await expect(await call('/setup',{...login,key:'an-incorrect-key-with-enough-characters'}),401);
+    const attempts=await Promise.all([call('/setup',{...login,key:env.SETUP_KEY}),call('/setup',{...login,key:env.SETUP_KEY})]);
+    assert.deepEqual(attempts.map(r=>r.status).sort(),[200,409]);
+    const created=attempts.find(r=>r.status===200)!;
+    const saved=await db.prepare('SELECT * FROM flow_operator').first<any>();
+    assert.notEqual(saved.password_hash,login.password);
+    assert.ok(!JSON.stringify(saved).includes(login.password));
+    await expect(created,200);
+    cookie=created.headers.get('set-cookie')!.split(';')[0];
+    await expect(await call('/setup',{...login,key:env.SETUP_KEY}),409);
+    await expect(await call('/logout',{}),200);
+    for(const path of ['/overview','/jobs','/settings','/connections','/watchers','/github/accounts','/github/connect'])await expect(await call(path),401);
+    await expect(await call('/login',{...login,password:'wrong-password-123'}),401);
+    const response=await call('/login',login);await expect(response,200);
     const header=response.headers.get('set-cookie')!;assert.match(header,/HttpOnly/i);assert.match(header,/Secure/i);cookie=header.split(';')[0];
     const settings=await expect(await call('/settings'),200);assert.equal(settings.dashboard,env.NILEFRAME_DASHBOARD_URL);assert.equal(settings.configuredByEnvironment,true);assert.equal(settings.clientId,'');
     await expect(await app.request(env.PUBLIC_ORIGIN+'/api/jobs',{method:'POST',headers:{cookie,'Content-Type':'application/json'},body:'{}'},env),403);
@@ -186,7 +200,8 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       if(path==='/login/oauth/access_token'){
         assert.equal(body.client_secret,env.GITHUB_CLIENT_SECRET);
         assert.equal(body.code_verifier.length,43);
-        return Response.json({access_token:'fixture-token-'+user.id});
+        if(body.code==='app')return Response.json({access_token:'ghu_fixture',scope:''});
+        return Response.json({access_token:'fixture-token-'+user.id,scope:body.code==='partial'?'repo':'repo,workflow'});
       }
       assert.match(new Headers(init?.headers).get('authorization')!,/^Bearer fixture-token-/);
       if(path==='/user')return Response.json(user);
@@ -245,6 +260,14 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     }
     try{
       await expect(await call('/github/callback?code=fake&state=wrong'),409);
+      for(const code of ['app','partial']){
+        const start=await call('/github/connect');
+        const state=new URL(start.headers.get('location')!).searchParams.get('state');
+        const failure=await call('/github/callback?code='+code+'&state='+state);
+        assert.equal(failure.status,302);
+        assert.match(failure.headers.get('location')!,code==='app'?/wrong-app/:/scope/);
+        assert.equal(await db.prepare('SELECT id FROM accounts WHERE github_id=?').bind('2').first(),null);
+      }
       const a=await connect();
       assert.equal(forks,1);
       user={id:3,login:'sample-b'};
@@ -304,6 +327,21 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       user=source.owner;
       await connect();assert.ok(files[43]);assert.equal(forks,1);
     }finally{globalThis.fetch=original;}
+  });
+  await t.test('login throttling, expiry and server-side session revocation',async()=>{
+    const login={username:'admin',password:'local-test-password-123'};
+    await db.prepare('INSERT INTO flow_login_limit(id,attempts,expires_at) VALUES(1,10,?)').bind(now()+10).run();
+    await expect(await call('/login',login),429);
+    await db.prepare('UPDATE flow_login_limit SET expires_at=0').run();
+    await db.prepare('UPDATE sessions SET expires_at=0').run();
+    assert.equal((await expect(await call('/auth/status'),200)).authenticated,false);
+    const expired=await call('/github/accounts');
+    assert.equal(expired.headers.get('X-Flow-Session'),'expired');
+    await expect(expired,401);
+    const loginResponse=await call('/login',login);
+    await expect(loginResponse,200);
+    cookie=loginResponse.headers.get('set-cookie')!.split(';')[0];
+    assert.equal((await expect(await call('/auth/status'),200)).authenticated,true);
   });
   await t.test('revoking a runner prevents further claims without affecting browser sessions',async()=>{
     await db.prepare('UPDATE accounts SET enabled=0 WHERE id=?').bind('account').run();

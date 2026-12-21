@@ -67,7 +67,7 @@ export async function resolveWorker(env:Env,a:Account){
 
 export async function synchronize(env:Env,a:Account,publish:(env:Env,a:Account,key:string)=>Promise<unknown>){
   const key=random();
-  const locked=await env.DB.prepare("UPDATE accounts SET sync_key=?,sync_until=?,state='provisioning',last_error=NULL WHERE id=? AND (sync_until IS NULL OR sync_until<?) RETURNING *")
+  const locked=await env.DB.prepare("UPDATE accounts SET sync_key=?,sync_until=?,state='provisioning' WHERE id=? AND (sync_until IS NULL OR sync_until<?) RETURNING *")
     .bind(key,now()+300,a.id,now()).first<Account>();
   if(!locked)conflict('Synchronization is already running.');
   try{

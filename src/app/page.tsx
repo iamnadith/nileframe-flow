@@ -1,2 +1,3 @@
 import { FlowDashboard } from '@/components/flow-dashboard';
-export default function Page(){return <FlowDashboard />;}
+import { AccessGate } from '@/components/sign-in';
+export default function Page(){return <AccessGate><FlowDashboard /></AccessGate>;}

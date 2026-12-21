@@ -2,22 +2,34 @@
 import { useCallback, useEffect, useState } from 'react';
 export class ApiError extends Error { constructor(message:string,readonly status:number){super(message);} }
 export async function api<T=Record<string,unknown>>(path:string,data?:unknown,method=data?'POST':'GET',signal?:AbortSignal):Promise<T> {
-  const response=await fetch('/api'+path,{method,headers:data?{'Content-Type':'application/json'}:undefined,body:data?JSON.stringify(data):undefined,signal,cache:'no-store'});
-  const output=await response.json();if(!response.ok) throw new ApiError(output.error||'The request failed.',response.status);return output;
+  let response:Response;
+  try{
+    response=await fetch('/api'+path,{method,headers:data?{'Content-Type':'application/json'}:undefined,body:data?JSON.stringify(data):undefined,signal:signal?AbortSignal.any([signal,AbortSignal.timeout(25000)]):AbortSignal.timeout(120000),cache:'no-store'});
+  }catch(error){
+    if(signal?.aborted)throw error;
+    throw new ApiError((error as Error).name==='TimeoutError'?'Flow timed out on '+path.split('?')[0]+'.':'Network connection interrupted while requesting '+path.split('?')[0]+'.',0);
+  }
+  if(response.status===401&&response.headers.get('X-Flow-Session')==='expired')window.dispatchEvent(new Event('flow-session-expired'));
+  const output=await response.json().catch(()=>null);
+  if(!output||!response.ok)throw new ApiError(typeof output?.error==='string'?output.error:'Unexpected response from '+path.split('?')[0]+' (HTTP '+response.status+').',response.status);
+  return output;
 }
-export function useResource<T>(path:string,enabled=true) {
+export function useResource<T>(path:string,enabled=true,interval=7000) {
   const [data,setData]=useState<T>(),[error,setError]=useState<ApiError>(),[revision,setRevision]=useState(0);
   const refresh=useCallback(()=>setRevision(value=>value+1),[]);
   useEffect(()=>{
     if(!enabled) return;
     const controller=new AbortController();let timer:ReturnType<typeof setTimeout>;
     async function read(){
-      try { const next=await api<T>(path,undefined,'GET',controller.signal);setData(next);setError(undefined); }
+      try { const next=await api<T>(path,undefined,'GET',controller.signal);if(controller.signal.aborted)return;setData(next);setError(undefined); }
       catch(error){if(!controller.signal.aborted)setError(error instanceof ApiError?error:new ApiError('Cannot reach the Flow API.',0));}
-      if(!controller.signal.aborted) timer=setTimeout(()=>{if(document.visibilityState==='visible')void read();else timer=setTimeout(read,5000);},4000);
+      if(!controller.signal.aborted) timer=setTimeout(tick,interval);
+    }
+    function tick(){
+      if(document.visibilityState==='visible')void read();else timer=setTimeout(tick,interval);
     }
     void read();return()=>{controller.abort();clearTimeout(timer);};
-  },[path,enabled,revision]);
+  },[path,enabled,revision,interval]);
   return {data,error,refresh};
 }
 export type Panel={id:string;connection_id:string;name:string;origin:string;role:string;enabled:number};

@@ -7,7 +7,7 @@ export const digest = async (value: string) => Array.from(new Uint8Array(await c
 const b64 = (value: Uint8Array) => btoa(String.fromCharCode(...value));
 const bytes = (value: string) => Uint8Array.from(atob(value),c=>c.charCodeAt(0));
 async function key(env: Env) {
-  if(!/^[a-f0-9]{64}$/i.test(env.ENCRYPTION_KEY ?? '')) throw new HTTPException(503,{message:'Configure the encryption key.'});
+  if(!/^[a-f0-9]{64}$/i.test(env.ENCRYPTION_KEY ?? '')) throw new HTTPException(503,{message:'ENCRYPTION_KEY must contain exactly 64 hexadecimal characters on the server.'});
   return crypto.subtle.importKey('raw',Uint8Array.from(env.ENCRYPTION_KEY.match(/../g)!,v=>parseInt(v,16)),{name:'AES-GCM'},false,['encrypt','decrypt']);
 }
 export async function seal(env: Env, value: unknown, purpose: string) {

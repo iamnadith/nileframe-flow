@@ -69,7 +69,7 @@ if(process.argv.includes('--test-build')){
       const code=await build.done;
       console.log(build.auditLog);
       assert.equal(code,0);
-      assert.equal((await pg.db.query('SELECT * FROM flow_migrations')).rowCount,2);
+      assert.equal((await pg.db.query('SELECT * FROM flow_migrations')).rowCount,3);
     }
   }finally{await cleanup();}
 }else if(process.argv.includes('--test-api')){
@@ -146,7 +146,7 @@ if(process.argv.includes('--test-build')){
       const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:flow.url}});
       assert.equal(await migrate.done,0,migrate.auditLog);
     }
-    assert.equal((await flow.db.query('SELECT * FROM flow_migrations')).rowCount,2);
+    assert.equal((await flow.db.query('SELECT * FROM flow_migrations')).rowCount,3);
   });
   const hubPort=await port(),panelPort=await port(),flowPort=keep?8795:await port();
   const hubOrigin=`http://127.0.0.1:${hubPort}`,panelOrigin=`http://127.0.0.1:${panelPort}`,flowOrigin=`http://127.0.0.1:${flowPort}`;
@@ -164,7 +164,7 @@ if(process.argv.includes('--test-build')){
   await waitHttp(flowOrigin+'/api/health',flowProcess);
   let flowCookie='';
   const flowCall=(path,data,method=data?'POST':'GET')=>fetch(flowOrigin+'/api'+path,{method,redirect:'manual',headers:{origin:flowOrigin,...(flowCookie?{cookie:flowCookie}:{}),...(data?{'Content-Type':'application/json'}:{})},body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(60000)});
-  await scenario('Flow unlock and environment-only Dashboard discovery',async()=>{const response=await flowCall('/setup',{key:env.SETUP_KEY});await expect(response,200);flowCookie=response.headers.get('set-cookie').split(';')[0];assert.equal((await expect(await flowCall('/settings'),200)).dashboard,hubOrigin);});
+  await scenario('Flow unlock and environment-only Dashboard discovery',async()=>{const response=await flowCall('/setup',{key:env.SETUP_KEY,username:'operator',password:'local-sample-password-only'});await expect(response,200);flowCookie=response.headers.get('set-cookie').split(';')[0];assert.equal((await expect(await flowCall('/settings'),200)).dashboard,hubOrigin);});
   await scenario('Automatic project registration, real consent, and selected account connection',async()=>{
     const start=await flowCall('/connect/start');assert.equal(start.status,302);const target=new URL(start.headers.get('location'));assert.equal(target.pathname,'/applications/connect');
     const page=await fetch(target,{headers:{cookie:hubCookie}}),html=await page.text();assert.equal(page.status,200);

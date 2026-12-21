@@ -27,7 +27,7 @@ node tools/audit-local.mjs --keep
 
 The harness creates separate PostgreSQL databases for Dashboard, Media Panel and Flow. It runs the Flow migration twice before serving the API. The --test-api option runs the API suite alone on an isolated local PostgreSQL cluster.
 
-The sample preview uses http://127.0.0.1:8795 and the fixture-only key sample-local-installation-key-2026. Never use this key in another environment. The console prints the other two loopback URLs. The local test seeds verified sample sessions, performs consent through the real forms, and uses short-lived credentials. The test invokes finite workers during the scenarios. It does not run ongoing workers after the audit. Stop with Ctrl+C. Omitting --keep shuts down after testing. The report appears in .runtime/audit-results.json.
+The sample preview uses http://127.0.0.1:8795 and the fixture-only administrator operator with password local-sample-password-only. Never use these credentials in another environment. The console prints the other two loopback URLs. The local test seeds verified sample sessions, performs consent through the real forms, and uses short-lived credentials. The test invokes finite workers during the scenarios. It does not run ongoing workers after the audit. Stop with Ctrl+C. Omitting --keep shuts down after testing. The report appears in .runtime/audit-results.json.
 
 ## Scope
 
@@ -44,4 +44,4 @@ npm install --prefix .runtime/browser-tests --ignore-scripts --no-audit --no-fun
 node tools/audit-browser.mjs
 ~~~
 
-The browser check uploads a fresh one-second generated file, confirms the stored title conflict is visible, and captures desktop and mobile screenshots under .runtime. This extra sample remains queued because the preview has no continuous runner.
+The browser check verifies login and sign-out, injects a 502 HTML overview response, checks navigation and simulates a failed worker sync and account refresh. It also uploads a fresh one-second generated file, confirms the stored title conflict is visible, and captures desktop and mobile screenshots under .runtime. This extra sample remains queued because the preview has no continuous runner.

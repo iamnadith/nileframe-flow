@@ -6,21 +6,56 @@ import { digest,now,random,seal,unseal } from './security';
 export type Account={
   id:string; state:string; login:string; repository:string|null; repository_id:string|null; branch:string;
   enabled:number; max_workers:number; github_id:string; token:string; workflow_sha:string;
-  visibility:string; runs:string; access?:string;
+  visibility:string; runs:string; last_error:string|null; access?:string;
 };
 export const source='iamnadith/nileframe-flow';
 export const sourceId='1504166396';
 export const configured=(env:Env)=>!!(env.GITHUB_CLIENT_ID&&env.GITHUB_CLIENT_SECRET);
 export function conflict(message:string):never{throw new HTTPException(409,{message});}
 
-async function api(token:string,path:string,method='GET',body?:unknown,allow404=false):Promise<any>{
-  const response=await fetch('https://api.github.com'+path,{method,headers:{
+class GrantError extends HTTPException {
+  constructor(readonly reason:'scope'|'wrong-app',message:string){super(409,{message});}
+}
+function checkGrant(token:string,scope:string|null){
+  if(token.startsWith('ghu_')||token.startsWith('ghs_'))
+    throw new GrantError('wrong-app','These credentials belong to a GitHub App. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET from an OAuth App, redeploy, then reconnect.');
+  if(scope===null)return;
+  const granted=new Set(scope.split(/[,\s]+/));
+  const missing=['repo','workflow'].filter(name=>!granted.has(name));
+  if(missing.length)throw new GrantError('scope','GitHub OAuth permission missing: '+missing.join(', ')+'. Reconnect and approve both repo and workflow.');
+}
+
+function operation(path:string,method:string){
+  if(path==='/user')return 'read the authorized account';
+  if(path==='/user/repos')return 'create the private worker repository';
+  if(path.includes('/forks'))return method==='POST'?'create a worker fork':'list worker forks';
+  if(path.includes('/actions/permissions'))return method==='PUT'?'enable Actions':'read Actions settings';
+  if(path.includes('/dispatches'))return 'dispatch the worker';
+  if(path.includes('/runs'))return 'check Actions runs';
+  if(path.includes('/actions/'))return 'verify or enable the workflow';
+  if(path.includes('/git/')&&method!=='GET')return 'publish the worker files';
+  if(path.includes('/contents/'))return 'verify worker files';
+  return 'read repository details';
+}
+
+async function api(token:string,path:string,method='GET',body?:unknown,allow404=false,scope?:string):Promise<any>{
+  checkGrant(token,null);
+  const response=await fetch('https://api.github.com'+path,{method,cache:'no-store',headers:{
     authorization:'Bearer '+token,accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',
     'User-Agent':'Nileframe-Flow','Content-Type':'application/json'
   },body:body?JSON.stringify(body):undefined,redirect:'manual',signal:AbortSignal.timeout(15000)});
+  const step=operation(path,method);
+  if(response.status===401)conflict('GitHub rejected the token while trying to '+step+' (401). Reconnect this account.');
+  if(response.status===429||response.status===403&&(response.headers.get('x-ratelimit-remaining')==='0'||response.headers.has('retry-after')))
+    conflict('GitHub rate-limited the request to '+step+'. Wait before retrying.');
+  if(response.status===403&&response.headers.has('x-github-sso'))
+    conflict('GitHub requires organization SSO authorization to '+step+'. Authorize the OAuth App for your organization.');
+  const granted=response.headers.get('x-oauth-scopes')??scope;
+  if(path==='/user'&&response.ok&&granted===undefined)conflict('GitHub did not confirm the OAuth scopes. Use an OAuth App with repo and workflow access.');
+  if(response.ok||response.status===403)checkGrant(token,granted??null);
   if(response.status===404&&allow404)return null;
   if(!response.ok){
-    if(response.status===401||response.status===403)conflict('Check the GitHub OAuth authorization, repository permissions and rate limits.');
+    if(response.status===403)conflict('GitHub denied permission to '+step+' (403). Check account access and repository Actions policies.');
     if(response.status===422)conflict('GitHub rejected this operation. Check the fork network and Actions settings, then sync again.');
     throw new HTTPException(502,{message:'GitHub returned '+response.status+'. Retry synchronization.'});
   }
@@ -55,9 +90,15 @@ export async function callback(c:Ctx,provision:(env:Env,account:Account)=>Promis
     headers:{accept:'application/json','Content-Type':'application/json'},redirect:'error',signal:AbortSignal.timeout(15000),
     body:JSON.stringify({client_id:c.env.GITHUB_CLIENT_ID,client_secret:c.env.GITHUB_CLIENT_SECRET,code,code_verifier:state.verifier,
       redirect_uri:c.env.PUBLIC_ORIGIN+'/api/github/callback'})});
-  const token=response.ok?(await response.json() as {access_token?:string}).access_token:null;
-  if(!token)conflict('GitHub authorization failed. Reconnect the account.');
-  const user=await api(token,'/user');
+  const grant=response.ok?await response.json() as {access_token?:string;scope?:string}:null;
+  const token=grant?.access_token;
+  if(!token)return c.redirect('/?view=workers&github=exchange');
+  let user;
+  try{user=await api(token,'/user','GET',undefined,false,grant?.scope);}
+  catch(error){
+    if(error instanceof GrantError)return c.redirect('/?view=workers&github='+error.reason);
+    throw error;
+  }
   if(!Number.isSafeInteger(user.id)||!/^[a-z0-9-]+$/i.test(user.login))conflict('Invalid GitHub account.');
   const previous=await c.env.DB.prepare('SELECT * FROM accounts WHERE github_id=? OR lower(login)=lower(?) ORDER BY github_id NULLS LAST LIMIT 1')
     .bind(String(user.id),user.login).first<Account>();

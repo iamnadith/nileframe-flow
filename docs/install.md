@@ -1,6 +1,6 @@
 # Deploy Nileframe Flow
 
-Flow is a single-operator Next.js application. It serves the UI and API together. The setup key unlocks every connected account. Use separate installations and databases for separate operators.
+Flow is a single-operator Next.js application. It serves the UI and API together. The installation key authorizes one-time administrator creation. Use separate installations and databases for separate operators.
 
 ## Runtime
 
@@ -11,7 +11,7 @@ Use Node 22.9 or later and pnpm 10.20.0. Set the following seven server-side var
 | DATABASE_URL | A dedicated PostgreSQL database or Supabase transaction-pooler URI |
 | PUBLIC_ORIGIN | The canonical HTTPS Flow origin without a trailing slash |
 | NILEFRAME_DASHBOARD_URL | The HTTPS origin of the central Dashboard |
-| SETUP_KEY | A random operator password, 24 to 256 characters |
+| SETUP_KEY | A random one-time installation key, 24 to 256 characters |
 | ENCRYPTION_KEY | 64 random hexadecimal characters. Back it up separately |
 | GITHUB_CLIENT_ID | The GitHub OAuth App client ID |
 | GITHUB_CLIENT_SECRET | The GitHub OAuth App client secret |
@@ -44,12 +44,16 @@ pnpm start
 
 The build applies pending SQL migrations under a PostgreSQL advisory lock and records versions in flow_migrations before compiling Next.js. No separate migration command, API service or Cloudflare configuration is required. A migration failure stops the build. Back up before upgrades. The first OAuth upgrade disables legacy token accounts and revokes old runner credentials. Reconnect each account in Workers. Existing job and repository IDs are retained.
 
-For development use pnpm dev with PUBLIC_ORIGIN=http://localhost:3000. Only local sample testing needs ALLOW_LOOPBACK=true. Keep it unset on public hosts. Verify /api/health and unlock the panel.
+For development use pnpm dev with PUBLIC_ORIGIN=http://localhost:3000. Only local sample testing needs ALLOW_LOOPBACK=true. Keep it unset on public hosts. Verify /api/health. On first deployment or upgrade from setup-key access, open Flow and use SETUP_KEY to create one administrator. Choose a username (3 to 64 letters, digits, dots, hyphens or underscores) and a separate password of at least 12 characters. Save the password in your password manager. Future logins use only the username and password. Existing job records, connected panels and GitHub accounts are preserved. Previous browser sessions are invalidated.
+
+Sign out from the header to revoke the current session. Browser sessions expire after eight hours. Ten authentication attempts in one minute trigger temporary throttling. Keep SETUP_KEY configured on the server. It cannot log in after setup.
 
 ## GitHub OAuth and Actions
 
 1. [Register an OAuth App](https://github.com/settings/applications/new) with the homepage set to PUBLIC_ORIGIN. Set its one callback URL to PUBLIC_ORIGIN/api/github/callback. No GitHub App installation, private key, personal token or webhook is needed.
 2. Open Workers and choose Connect GitHub. Sign in and authorize the repo and workflow scopes. These grant broad repository access. Use dedicated accounts. Flow stores each authorization encrypted in PostgreSQL. Reconnect to rotate authorization. To revoke GitHub access, revoke the OAuth App in GitHub settings.
+   Flow opens GitHub in a popup and falls back to the current tab when popups are blocked. If you see a GitHub App credential warning, replace both server variables using the same OAuth App. GitHub Apps ignore OAuth App scopes. If the scopes are missing, review the grant in GitHub Settings under Applications, Authorized OAuth Apps, then reconnect the affected account. Only revoke the specific Flow grant if fresh consent is needed. Sync uses the saved token and cannot request additional permissions.
+
 3. Flow searches the public source fork network by owner ID. It reuses a matching fork under any name, otherwise creates one. The source owner gets a separate private repository. Other forks and Actions logs are public. The origin, internal account ID and worker files are visible. Credentials stay on the server. Do not use a fork for unrelated projects.
 4. Set a worker limit of 1 to 5 per account. The pool allows at most five transfer slots in total. Start worker requests one slot. Run due work fills available capacity. The scheduled probe checks for work every 15 minutes and can be delayed by GitHub. A probe is a separate short Actions run. Disable stops new authorization and invalidates current Flow credentials. Disable the workflow in GitHub to stop scheduled probes entirely.
 5. The generated workflow targets ubuntu-latest. Check [Actions terms](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features#actions) before enabling it. GitHub-hosted runners restrict activity unrelated to producing, testing, deploying or publishing the associated software. Routine third-party media transfers fall outside that scope. Use only authorized workloads and infrastructure. Multiple accounts must never be used to bypass limits.

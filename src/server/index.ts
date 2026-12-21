@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
+import { currentSession, operator } from './operator';
 import { HTTPException } from 'hono/http-exception';
 import { z, ZodError } from 'zod';
 import type { ContextEnv, Env } from './types';
@@ -17,34 +17,22 @@ app.onError((error,c)=>{
   if(error instanceof ZodError) return c.json({error:'Invalid request.',fields:error.issues.map(i=>({path:i.path.join('.'),message:i.message}))},400);
   console.warn('Flow request failed',error.name); return c.json({error:'The operation could not be completed. Retry after checking the connection.'},503);
 });
-const sessionCookie=(env: Env)=>env.PUBLIC_ORIGIN.startsWith('https:')?'__Host-nileframe-flow':'nileframe-flow';
 app.use('/api/*',async(c,next)=>{
   const path=c.req.path;
   if(path==='/api/health') return next();
   if(!['GET','HEAD'].includes(c.req.method) && !path.startsWith('/api/worker/') && c.req.header('origin')!==new URL(c.env.PUBLIC_ORIGIN).origin)
     throw new HTTPException(403,{message:'Use this Flow dashboard to make changes.'});
-  if(path==='/api/setup' || path.startsWith('/api/worker/')) return next();
-  const session=getCookie(c,sessionCookie(c.env));
-  const hash=session ? await digest(session) : '';
-  const row=hash ? await c.env.DB.prepare('SELECT hash FROM sessions WHERE hash=? AND expires_at>?').bind(hash,now()).first() : null;
-  if(!row) throw new HTTPException(401,{message:'Unlock this Flow installation first.'});
+  if(['/api/setup','/api/login','/api/auth/status'].includes(path)||path.startsWith('/api/worker/'))return next();
+  const hash=await currentSession(c);
+  if(!hash){c.header('X-Flow-Session','expired');return c.json({error:'Sign in to Flow.'},401);}
   c.set('session',hash); await next();
 });
+app.route('/api',operator);
 app.get('/api/health',c=>c.json({name:'Nileframe Flow',version:1,status:'ok'}));
 app.route('/api/github',githubRoutes);
 app.route('/api',metadataRoutes);
 app.route('/api',uploadRoutes);
 app.post('/api/worker/exchange',async c=>c.json(await exchangeRunner(c.env,await boundedJson(c.req.raw))));
-app.post('/api/setup',async c=>{
-  const input=z.object({key:z.string().min(24).max(256)}).parse(await boundedJson(c.req.raw));
-  if(!c.env.SETUP_KEY || c.env.SETUP_KEY.length<24 || await digest(input.key)!==await digest(c.env.SETUP_KEY)) throw new HTTPException(401,{message:'The setup key is incorrect.'});
-  // Validate encryption configuration before accepting a session.
-  await seal(c.env,{},'setup-check');
-  const value=random(); await c.env.DB.prepare('INSERT INTO sessions(hash,expires_at) VALUES(?,?)').bind(await digest(value),now()+8*3600).run();
-  setCookie(c,sessionCookie(c.env),value,{httpOnly:true,secure:c.env.PUBLIC_ORIGIN.startsWith('https:'),sameSite:'Lax',path:'/',maxAge:8*3600});
-  return c.json({ok:true});
-});
-app.post('/api/logout',async c=>{ await c.env.DB.prepare('DELETE FROM sessions WHERE hash=?').bind(c.get('session')).run(); deleteCookie(c,sessionCookie(c.env),{path:'/'}); return c.json({ok:true}); });
 app.get('/api/settings',async c=>{ const settings=await getSettings(c.env); return c.json({dashboard:settings?.dashboard??'',configuredByEnvironment:!!c.env.NILEFRAME_DASHBOARD_URL,clientId:settings?.clientId??'',hasSecret:!!settings?.clientSecret,callbackUrl:c.env.PUBLIC_ORIGIN+'/api/connect/callback'}); });
 app.put('/api/settings',async c=>{ await saveSettings(c.env,settingsInput.parse(await boundedJson(c.req.raw))); return c.json({ok:true}); });
 app.get('/api/connect/start',async c=>{
