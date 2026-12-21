@@ -5,6 +5,7 @@ No source-site credentials, signed URLs or access tokens are logged.
 """
 from __future__ import annotations
 import base64
+from contextvars import ContextVar
 import hashlib
 import http.client
 import json
@@ -25,6 +26,11 @@ import uuid
 
 STAGES = ['queued', 'downloading', 'downloaded', 'uploading', 'uploaded', 'registering', 'registered', 'processing', 'completed']
 
+def bounded_text(value, limit):
+    # Flow validates JavaScript string lengths in UTF-16 code units.
+    return str(value).encode('utf-16-le', errors='ignore')[:limit * 2].decode('utf-16-le', errors='ignore')
+
+
 def parse_date(value):
     if not value:
         return None
@@ -34,10 +40,24 @@ def parse_date(value):
     except ValueError:
         return None
 
-def public_html(url):
+def public_html(url, *, allowed_hosts=None):
     checked_url(url)
+    def validate(address):
+        parts = checked_url(address)
+        if allowed_hosts and (parts.hostname not in allowed_hosts or parts.port not in (None, 443)):
+            raise ValueError('The metadata provider redirected outside trusted hosts')
+    validate(url)
     request = urllib.request.Request(url, headers={'User-Agent': 'NileframeFlow/0.1 (metadata and publication-date reader)', 'Accept': 'text/html'})
-    with urllib.request.urlopen(request, timeout=15) as response:
+    if allowed_hosts:
+        class TrustedRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                validate(newurl)
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+        response = urllib.request.build_opener(TrustedRedirect()).open(request, timeout=15)
+    else:
+        response = urllib.request.urlopen(request, timeout=15)
+    with response:
+        validate(response.geturl())
         data = response.read(2_000_001)
         if len(data) > 2_000_000:
             raise ValueError('Provider response too large')
@@ -68,7 +88,7 @@ def javbus_metadata(code, html=None, source_url=None):
         raise ValueError('This code format needs a configured metadata provider')
     source_url = source_url or 'https://www.javbus.com/' + urllib.parse.quote(code)
     if html is None:
-        soup = public_html(source_url)
+        soup = public_html(source_url, allowed_hosts={'javbus.com', 'www.javbus.com'})
     else:
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(html, 'html.parser')
@@ -88,31 +108,121 @@ def javbus_metadata(code, html=None, source_url=None):
     title = soup.select_one('h3')
     if not title:
         raise ValueError('The provider returned no title')
-    performers = list(dict.fromkeys(e.get_text(' ', strip=True) for e in soup.select('.star-name a, a.avatar-box span') if e.get_text(' ', strip=True)))[:24]
-    tags = list(dict.fromkeys(e.get_text(' ', strip=True) for e in info.select('.genre a') if e.get_text(' ', strip=True)))[:24]
+    performers = list(dict.fromkeys(bounded_text(e.get_text(' ', strip=True), 80) for e in soup.select('.star-name a, a.avatar-box span') if e.get_text(' ', strip=True)))[:24]
+    tags = list(dict.fromkeys(bounded_text(e.get_text(' ', strip=True), 80) for e in info.select('.genre a') if e.get_text(' ', strip=True)))[:24]
     studio = next((fields[k] for k in ['製作商', '制作商', 'studio'] if fields.get(k)), '')
-    patch = {'referenceCode': returned, 'title': title.get_text(' ', strip=True)[:255]}
+    patch = {'referenceCode': returned, 'title': bounded_text(title.get_text(' ', strip=True), 255)}
     if performers:
         patch['performers'] = performers
     if tags:
         patch['tags'] = tags
     if studio:
-        patch['studio'] = studio[:255]
+        patch['studio'] = bounded_text(studio, 255)
     provenance = {key: {'provider': 'javbus', 'referenceCode': returned, 'sourceUrl': source_url,
                          'fetchedAt': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')} for key in patch}
     return {'provider': 'javbus', 'referenceCode': returned, 'patch': patch, 'provenance': provenance,
-            'projectData': {'releaseDate': next((fields[k] for k in ['發行日期', '发行日期', 'release date'] if fields.get(k)), ''), 'referenceCode': returned}}
+            'projectData': {'releaseDate': bounded_text(next((fields[k] for k in ['發行日期', '发行日期', 'release date'] if fields.get(k)), ''), 64), 'referenceCode': returned}}
+
+def javdb_metadata(code, html=None, source_url=None):
+    """Read a public JavDB detail reached through an exact-code search result."""
+    from bs4 import BeautifulSoup
+    if not re.fullmatch(r'[A-Za-z0-9_-]{2,80}', code):
+        raise ValueError('This code format needs a configured metadata provider')
+    hosts = {'javdb.com', 'www.javdb.com'}
+    if html is None:
+        search = 'https://javdb.com/search?q=' + urllib.parse.quote(code, safe='') + '&f=all'
+        listing = public_html(search, allowed_hosts=hosts)
+        links = set()
+        for anchor in listing.select('a[href^="/v/"]'):
+            label = anchor.select_one('.video-title strong')
+            if label and label.get_text('', strip=True).upper() == code.upper():
+                address = urllib.parse.urljoin(search, anchor.get('href', ''))
+                parts = checked_url(address)
+                if parts.hostname in hosts and re.fullmatch(r'/v/[A-Za-z0-9]+', parts.path) and not parts.query:
+                    links.add(address)
+        if len(links) != 1:
+            raise ValueError('The provider did not return one exact reference-code match')
+        source_url = links.pop()
+        soup = public_html(source_url, allowed_hosts=hosts)
+    else:
+        soup = BeautifulSoup(html, 'html.parser')
+        source_url = source_url or 'https://javdb.com/v/fixture'
+    panel = soup.select_one('.movie-panel-info')
+    if not panel:
+        raise ValueError('The provider did not return a recognized metadata page')
+    fields = {}
+    for block in panel.select('.panel-block'):
+        label, value = block.select_one('strong'), block.select_one('.value')
+        if label and value:
+            fields[label.get_text(' ', strip=True).rstrip(':：').lower()] = value
+    def field(*labels):
+        return next((fields[label] for label in labels if label in fields), None)
+    identity = field('番號', '番号', 'id')
+    returned = identity.get_text('', strip=True) if identity else ''
+    if returned.upper() != code.upper():
+        raise ValueError('The provider returned a different reference code')
+    heading = soup.select_one('.current-title') or soup.select_one('h2.title')
+    if not heading or not heading.get_text(' ', strip=True):
+        raise ValueError('The provider returned no title')
+    patch = {'referenceCode': returned, 'title': bounded_text(heading.get_text(' ', strip=True), 255)}
+    studio = field('片商', 'studio', 'maker')
+    if studio:
+        patch['studio'] = bounded_text(studio.get_text(' ', strip=True), 255)
+    for name, labels in [('performers', ('演員', '演员', 'actors')), ('tags', ('類別', '类别', 'tags'))]:
+        value = field(*labels)
+        if value:
+            names = list(dict.fromkeys(bounded_text(a.get_text(' ', strip=True), 80) for a in value.select('a') if a.get_text(' ', strip=True)))[:24]
+            if names:
+                patch[name] = names
+    project = {'referenceCode': returned}
+    for name, labels in [('releaseDate', ('日期', 'released date')), ('duration', ('時長', '时长', 'duration')),
+                         ('director', ('導演', '导演', 'director')), ('series', ('系列', 'series'))]:
+        value = field(*labels)
+        if value:
+            project[name] = bounded_text(value.get_text(' ', strip=True), 255)
+    provenance = {key: {'provider': 'javdb', 'referenceCode': returned, 'sourceUrl': source_url,
+                         'fetchedAt': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')} for key in patch}
+    return {'provider': 'javdb', 'referenceCode': returned, 'patch': patch, 'provenance': provenance, 'projectData': project}
+
 
 class RemoteError(Exception):
-    def __init__(self, status, code='request_failed', message='Remote request failed'):
+    def __init__(self, status, code='request_failed', message='Remote request failed', *, flow=False, html_denial=False):
         super().__init__(message)
         self.status, self.code = status, code
+        self.flow = flow
+        self.html_denial = html_denial
 
 class StopWork(Exception):
     pass
 
-def json_request(url, token=None, data=None, method=None, headers=None):
-    request_headers = {'Accept': 'application/json', **(headers or {})}
+_phase = ContextVar('flow_worker_phase', default='starting worker')
+_FLOW_DIAGNOSTICS = {
+    'The worker credential expired or was revoked.': 'The worker credential expired or was revoked. Reconnect or sync the worker in Flow.',
+    'This worker is disabled or not provisioned.': 'This worker is disabled or not provisioned. Enable and sync it in Flow.',
+    'GitHub could not verify this runner identity.': 'Flow could not verify the GitHub runner identity. Check that the workflow has id-token write permission.',
+    'This workflow or repository is not authorized for the account.': 'The workflow identity does not match the connected account. Sync its worker repository in Flow.',
+    'Only a current Flow dispatch can claim work.': 'This run is not a current Flow dispatch. Start the worker from Flow.',
+    'Worker capacity changed.': 'Worker capacity changed. Check the pool in Flow and retry.',
+    'Missing Flow server configuration.': 'Flow is missing server configuration. Check its server environment variables.',
+    'The operation could not be completed. Retry after checking the connection.': 'Flow could not complete the request. Check its server logs and database connection.',
+}
+
+
+def report_failure(error, *, phase=None):
+    """Only static phases and trusted canned details are safe in public Actions logs."""
+    detail = type(error).__name__
+    if isinstance(error, (RemoteError, urllib.error.HTTPError)):
+        status = error.status if isinstance(error, RemoteError) else error.code
+        detail = 'HTTP ' + str(status) if isinstance(status, int) else 'HTTP request failed'
+    if isinstance(error, RemoteError) and error.flow and str(error) in _FLOW_DIAGNOSTICS:
+        detail += '. ' + _FLOW_DIAGNOSTICS[str(error)]
+    if isinstance(error, RemoteError) and error.flow and error.html_denial:
+        detail += '. Flow returned an HTML access denial. Check hosting access controls for worker API requests.'
+    print('Flow worker failed during ' + (phase or _phase.get()) + ': ' + detail, file=sys.stderr, flush=True)
+
+
+def json_request(url, token=None, data=None, method=None, headers=None, *, expected_origin=None):
+    request_headers = {'Accept': 'application/json', 'User-Agent': 'NileframeFlow/0.1', **(headers or {})}
     if token:
         request_headers['Authorization'] = 'Bearer ' + token
     if data is not None:
@@ -130,11 +240,18 @@ def json_request(url, token=None, data=None, method=None, headers=None):
                 raise RemoteError(502, 'large_response')
             return json.loads(payload) if payload else {}
     except urllib.error.HTTPError as error:
+        raw = b''
         try:
-            body = json.loads(error.read(16000))
+            raw = error.read(16000)
+            body = json.loads(raw)
         except (ValueError, OSError):
             body = {}
-        raise RemoteError(error.code, body.get('code', 'request_failed'), body.get('error', 'Remote request failed')) from None
+        if not isinstance(body, dict):
+            body = {}
+        parsed = urllib.parse.urlsplit(url)
+        trusted = expected_origin is not None and parsed.scheme + '://' + parsed.netloc == expected_origin
+        html_denial = error.code == 403 and ('text/html' in (error.headers.get('Content-Type') or '').lower() or raw.lstrip().startswith(b'<'))
+        raise RemoteError(error.code, body.get('code', 'request_failed'), body.get('error', 'Remote request failed'), flow=trusted, html_denial=html_denial) from None
 
 def checked_url(value, allow_loopback=False):
     parsed = urllib.parse.urlsplit(value)
@@ -143,6 +260,86 @@ def checked_url(value, allow_loopback=False):
     if parsed.scheme != 'https' and not (allow_loopback and parsed.hostname in {'localhost', '127.0.0.1', '::1'}):
         raise ValueError('Transfers require HTTPS')
     return parsed
+
+
+def browse_listing(task, *, cancel_check=None, deadline=None):
+    """Read one source page without creating a download or contacting a destination."""
+    from uav_downloader.apps.watch_categories import SITES, find_target, iter_targets
+    provider = task['provider']
+    if provider not in SITES:
+        raise ValueError('Unknown source provider')
+    browser = SITES[provider]['browser']
+    category = task.get('category', 'latest')
+    if category == 'latest':
+        preferred = 'feed:latest' if provider in {'JableTV', 'MissAV', 'SupJav'} else 'sort:latest-upload' if provider == 'Hanime1' else None
+        target = find_target(provider, preferred) if preferred else None
+        target = target or next(iter(iter_targets(provider)))
+    else:
+        target = find_target(provider, category)
+    if not target:
+        raise ValueError('Unknown source category')
+    page, offset, query = task.get('page', 1), task.get('offset', 0), str(task.get('query') or '').strip()
+    if type(page) is not int or not 1 <= page <= 10000 or type(offset) is not int or not 0 <= offset <= 100000 or len(query) > 120:
+        raise ValueError('Invalid browse request')
+
+    def cancelled():
+        return bool(cancel_check and cancel_check()) or deadline is not None and time.monotonic() >= deadline
+
+    if cancelled():
+        raise StopWork()
+    if query:
+        if provider == 'JableTV':
+            base = 'https://jable.tv/search/?q=' + urllib.parse.quote(query, safe='')
+        elif provider == 'MissAV':
+            base = 'https://missav.ai/search/' + urllib.parse.quote(query, safe='')
+        else:
+            base = browser.search_url(query)
+    else:
+        base = target['url']
+    if provider == 'JableTV':
+        parts = urllib.parse.urlsplit(base)
+        pairs = [(key, value) for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if key != 'from']
+        pairs.append(('from', str(page)))
+        url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(pairs), ''))
+    else:
+        url = browser.page_url(base, page)
+    checked_url(url)
+    rows = browser.fetch_page(url, cancel_check=cancelled, deadline=deadline) if provider == 'Huangguo' else browser.fetch_page(url)
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError('Unexpected source listing')
+    has_source_next = getattr(rows, 'has_next', None)
+    if has_source_next is None:
+        has_source_next = len(rows) >= 12
+    items, next_offset = [], None
+    for index in range(offset, len(rows)):
+        if cancelled():
+            raise StopWork()
+        row = rows[index]
+        if not isinstance(row, dict) or not row.get('url'):
+            continue
+        address = urllib.parse.urljoin(url, str(row['url']))
+        checked_url(address)
+        if len(address) > 2048:
+            raise ValueError('Source URL exceeds supported length')
+        title = bounded_text(row.get('title') or address, 200)
+        found = re.search(r'(?i)\b([a-z]{2,12}-\d{2,8})\b', title)
+        thumbnail = str(row.get('thumbnail') or '')
+        if thumbnail:
+            thumbnail = urllib.parse.urljoin(url, thumbnail)
+            parsed = urllib.parse.urlsplit(thumbnail)
+            if parsed.scheme != 'https' or parsed.username or parsed.password or len(thumbnail) > 2048:
+                thumbnail = ''
+        item = {'url': address, 'title': title, 'thumbnail': thumbnail,
+                'duration': bounded_text(row.get('duration') or '', 64), 'referenceCode': found.group(1).upper() if found else ''}
+        candidate = {'claimToken': task.get('claimToken', ''), 'items': [*items, item],
+                     'hasNext': True, 'nextOffset': index + 1}
+        # json_request uses this serialization. Do not advance past an unreturned row.
+        if len(items) >= 100 or len(json.dumps(candidate).encode('utf-8')) > 250000:
+            next_offset = index
+            break
+        items.append(item)
+    return {'items': items, 'hasNext': bool(has_source_next or next_offset is not None), 'nextOffset': next_offset}
+
 
 class Worker:
     def __init__(self, origin, token, root, *, allow_loopback=False, max_seconds=2700):
@@ -156,7 +353,23 @@ class Worker:
         self.worker_id = os.environ.get('GITHUB_RUN_ID', str(uuid.uuid4()))
 
     def api(self, path, data=None):
-        return json_request(self.origin + '/api/worker' + path, self.token, data)
+        if path == '/work-state':
+            _phase.set('checking queued work in Flow')
+        elif path == '/browse/claim':
+            _phase.set('claiming a source page in Flow')
+        elif path.startswith('/browse/'):
+            _phase.set('returning a source page to Flow')
+        elif path == '/metadata/claim':
+            _phase.set('claiming metadata work in Flow')
+        elif path.startswith('/metadata/'):
+            _phase.set('returning metadata to Flow')
+        elif path == '/scans/claim':
+            _phase.set('claiming a watcher scan in Flow')
+        elif path == '/claim':
+            _phase.set('claiming a transfer in Flow')
+        else:
+            _phase.set('updating work in Flow')
+        return json_request(self.origin + '/api/worker' + path, self.token, data, expected_origin=self.origin)
 
     def binding(self, job):
         return {'claimToken': job['claimToken'], 'generation': job['generation']}
@@ -358,15 +571,15 @@ class Worker:
 
     def run(self, once=False):
         while not self.stop.is_set() and time.monotonic() < self.deadline - 45:
+            browse = self.api('/browse/claim', {}).get('task')
+            if browse:
+                self.browse(browse)
+                if once:
+                    return
+                continue
             metadata = self.api('/metadata/claim', {})
             if metadata.get('task'):
-                task = metadata['task']
-                candidates, errors = [], []
-                try:
-                    candidates.append(javbus_metadata(task['referenceCode']))
-                except Exception as error:
-                    errors.append({'provider': 'javbus', 'error': type(error).__name__})
-                self.api('/metadata/' + task['id'] + '/result', {'claimToken': task['claimToken'], 'candidates': candidates, 'errors': errors})
+                self.lookup_metadata(metadata['task'])
             scan = self.api('/scans/claim', {}).get('scan')
             if scan:
                 self.scan(scan)
@@ -380,6 +593,61 @@ class Worker:
             self.process(result['job'])
             if once:
                 return
+
+    def lookup_metadata(self, task):
+        candidates, errors = [], []
+        for provider, lookup in [('javbus', javbus_metadata), ('javdb', javdb_metadata)]:
+            try:
+                _phase.set('looking up reference-code metadata')
+                candidates.append(lookup(task['referenceCode']))
+                break
+            except Exception as error:
+                report_failure(error, phase='looking up reference-code metadata')
+                reason = type(error).__name__
+                if isinstance(error, urllib.error.HTTPError):
+                    reason = 'Provider request failed (HTTP ' + str(error.code) + ').'
+                elif isinstance(error, ValueError) and str(error) in {
+                    'This code format needs a configured metadata provider',
+                    'The provider did not return a recognized metadata page',
+                    'The provider did not return one exact reference-code match',
+                    'The provider returned a different reference code',
+                    'The provider returned no title',
+                    'The metadata provider redirected outside trusted hosts',
+                }:
+                    reason = str(error)
+                errors.append({'provider': provider, 'error': reason})
+        result = {'claimToken': task['claimToken'], 'candidates': candidates, 'errors': errors}
+        try:
+            self.api('/metadata/' + task['id'] + '/result', result)
+        except Exception as error:
+            if isinstance(error, RemoteError) and error.status == 409:
+                return
+            report_failure(error, phase='returning metadata to Flow')
+            if isinstance(error, RemoteError) and error.status in {400, 413, 415, 422}:
+                # Surface a provider/contract failure once, then keep unrelated
+                # transfers moving. No candidate fields enter this fallback.
+                failure = {'claimToken': task['claimToken'], 'candidates': [], 'errors': [{
+                    'provider': 'javbus', 'error': 'Provider metadata was rejected by Flow (HTTP ' + str(error.status) + ').'
+                }]}
+                try:
+                    self.api('/metadata/' + task['id'] + '/result', failure)
+                except Exception as failure_error:
+                    if not isinstance(failure_error, RemoteError) or failure_error.status != 409:
+                        report_failure(failure_error, phase='reporting a metadata lookup failure to Flow')
+            # A lost response or network outage leaves the lease to expire.
+
+    def browse(self, task):
+        try:
+            _phase.set('fetching a source listing')
+            result = browse_listing(task, cancel_check=self.stop.is_set, deadline=self.deadline - 30)
+        except Exception as error:
+            report_failure(error, phase='fetching a source listing')
+            result = {'items': [], 'hasNext': False, 'nextOffset': None, 'error': type(error).__name__}
+        try:
+            self.api('/browse/' + task['id'] + '/result', {'claimToken': task['claimToken'], **result})
+        except RemoteError as error:
+            if error.status != 409:
+                raise
 
     def scan(self, scan):
         try:
@@ -440,14 +708,17 @@ def runtime_token(origin, account_id):
     if os.environ.get('FLOW_WORKER_TOKEN'):
         return os.environ['FLOW_WORKER_TOKEN']
     audience = urllib.parse.quote(origin, safe='')
+    _phase.set('requesting the GitHub runner identity')
     oidc = json_request(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + audience,
                         os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN'])['value']
-    result = json_request(origin + '/api/worker/exchange', data={'accountId': account_id, 'assertion': oidc})
+    _phase.set('exchanging the GitHub identity with Flow')
+    result = json_request(origin + '/api/worker/exchange', data={'accountId': account_id, 'assertion': oidc}, expected_origin=origin)
     if result.get('scheduled'):
         raise SystemExit(0)
     return result['token']
 
 def main():
+    _phase.set('reading worker configuration')
     origin = os.environ['FLOW_URL'].rstrip('/')
     worker = Worker(origin, runtime_token(origin, os.environ.get('FLOW_ACCOUNT_ID', '')), os.environ.get('FLOW_DOWNLOAD_DIR', './flow-cache'),
                     allow_loopback=os.environ.get('FLOW_SAMPLE_MODE') == '1', max_seconds=int(os.environ.get('FLOW_MAX_SECONDS', '2700')))
@@ -462,5 +733,14 @@ def main():
         signal.signal(getattr(signal, name), lambda *_: worker.stop.set())
     worker.run(once='--once' in sys.argv)
 
+def entrypoint():
+    try:
+        main()
+        return 0
+    except Exception as error:
+        report_failure(error)
+        return 1
+
+
 if __name__ == '__main__':
-    main()
+    raise SystemExit(entrypoint())

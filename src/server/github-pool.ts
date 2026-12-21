@@ -2,6 +2,7 @@ import { github,conflict,type Account } from './github-oauth';
 import { now,random } from './security';
 import type { Env } from './types';
 import { HTTPException } from 'hono/http-exception';
+import {provision,workerVersion} from './github-provisioning';
 import {reconcileRemoved} from './github-removal';
 
 const workflow='/actions/workflows/flow-worker.yml';
@@ -78,9 +79,13 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual',target?:string
     if(target&&!accounts.some(a=>a.id===target&&a.enabled&&a.state==='ready'))conflict('Enable and sync this account first.');
     let total=await reconcileRemoved(env,accounts.find(account=>account.enabled&&!!account.token)),blocked=false;
     const members=[];
-    for(const account of accounts){
+    for(let account of accounts){
       if(account.state!=='ready'&&!account.workflow_sha)continue;
       try{
+        if(account.enabled&&account.state==='ready'&&account.worker_version!==workerVersion){
+          await provision(env,account);
+          account=(await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(account.id).first<Account>())!;
+        }
         const member=await inspect(env,account);
         members.push(member);
         total+=member.used;
@@ -95,9 +100,10 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual',target?:string
     if(blocked)conflict('Could not verify every worker. Dispatch paused until GitHub responds.');
     const due=mode==='manual'?1:await env.DB.prepare(`SELECT
       (SELECT count(*) FROM jobs WHERE status='queued' AND available_at<=? AND attempts<max_attempts OR status='running' AND lease_until<?)
+      +(SELECT count(*) FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?))
       +(SELECT count(*) FROM metadata_tasks WHERE status='queued' OR status='running' AND lease_until<?)
       +(SELECT count(*) FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS due`)
-      .bind(now(),now(),now(),now(),now()).first<number>('due')??0;
+      .bind(now(),now(),now(),now(),now(),now()).first<number>('due')??0;
     const desired=mode==='manual'?1:Math.max(0,due-members.reduce((sum,m)=>sum+m.starting,0));
     const submitted=[];
     while(total<5&&submitted.length<desired){

@@ -5,7 +5,7 @@ import { digest,now,random,seal,unseal } from './security';
 
 export type Account={
   id:string; state:string; login:string; repository:string|null; repository_id:string|null; branch:string;
-  enabled:number; max_workers:number; github_id:string; token:string; workflow_sha:string;
+  enabled:number; max_workers:number; github_id:string; token:string; workflow_sha:string; worker_version:string;
   visibility:string; runs:string; last_error:string|null; access?:string;
 };
 export const source='iamnadith/nileframe-flow';

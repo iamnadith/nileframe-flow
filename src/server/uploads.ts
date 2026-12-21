@@ -1,8 +1,9 @@
-﻿import { Hono } from 'hono';
+import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import { destination } from './connections';
-import { appendEvent,checkpointInput,jobInput } from './jobs';
+import { appendEvent,checkpointInput,jobInput,updateReferenceCode } from './jobs';
+import {referenceCode} from '../lib/reference-code';
 import { boundedJson,externalJson,now } from './security';
 import type { ContextEnv,Env,Job } from './types';
 
@@ -44,9 +45,12 @@ uploadRoutes.post('/panels/:id/authorize',async c=>{
 });
 uploadRoutes.post('/uploads',async c=>{
   const input=fileInput.parse(await boundedJson(c.req.raw));
+  input.referenceCode=referenceCode(input.referenceCode,input.name,input.title);
   const id=crypto.randomUUID(),uploadId=crypto.randomUUID();
   const spec=checkpointInput.shape.uploadInput.unwrap().parse({id:uploadId,title:input.title,originalName:input.name,type:'video',hidden:false,tags:[],albums:[],source:{size:input.size,mime:input.mime}});
   await destination(c.env,input.panelId);
+  const previous=await c.env.DB.prepare("SELECT * FROM jobs WHERE source_key=? AND quality='original' AND panel_id=?").bind(input.sha256,input.panelId).first<FileJob>();
+  if(previous&&!previous.reference_code&&input.referenceCode&&previous.title===input.title)await updateReferenceCode(c.env,previous.id,input.referenceCode,previous.metadata_version,'');
   const job=await c.env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,kind,status,stage,generation,total_bytes,sha256,upload_input,available_at,created_at,updated_at)
     VALUES(?,?,?,?,'','original',?,?,?,'file','manual_upload','uploading',1,?,?,?,?,?,?)
     ON CONFLICT(source_key,quality,panel_id) DO UPDATE SET generation=jobs.generation+1,updated_at=excluded.updated_at

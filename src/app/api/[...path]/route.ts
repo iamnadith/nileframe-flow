@@ -18,7 +18,7 @@ async function handle(request:Request) {
     GITHUB_CLIENT_ID,GITHUB_CLIENT_SECRET,ALLOW_LOOPBACK};
   const response=await app.fetch(request,env);
   const path=new URL(request.url).pathname;
-  const workChanged=request.method==='POST'&&/^\/api\/(jobs(?:\/[^/]+\/(control|metadata))?|watchers\/[^/]+\/control|uploads\/[^/]+\/completion|github\/accounts\/[^/]+\/(control|provision))$/.test(path);
+  const workChanged=request.method==='POST'&&/^\/api\/(browse\/(pages|transfers)|jobs(?:\/[^/]+\/(?:control|reference-code|metadata(?:\/(?:approve|enrich))?))?|watchers\/[^/]+\/control|uploads\/[^/]+\/completion|github\/accounts\/[^/]+\/(control|provision))$/.test(path);
   const accountRemoved=request.method==='DELETE'&&/^\/api\/github\/accounts\/[^/]+$/.test(path);
   if(response.ok&&(workChanged||accountRemoved)){
     after(async()=>{

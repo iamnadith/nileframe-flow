@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { Env, Job } from './types';
 import { destination } from './connections';
 import { digest, now, random, externalJson } from './security';
+import {referenceCode,normalizeReferenceCode} from '../lib/reference-code';
 
 const hosts=['jable.tv','fs1.app','jablet.com','jablet.tv','supjav.com','missav.ws','missav.ai','missav.live','missav123.com','www.missav.ws','www.missav.ai','www.missav.live','www.missav123.com','hanime1.me','www.hanime1.me','huangguoai.com','www.huangguoai.com'];
 export const jobInput=z.object({sourceUrl:z.string().url().max(2048),panelId:z.string().min(1).max(200),title:z.string().trim().min(1).max(200),
@@ -16,6 +17,7 @@ export function sourceUrl(value: string, env: Env) {
   return url.href;
 }
 export async function createJob(env: Env, input: z.infer<typeof jobInput>, watcherId: string|null=null,scanHash:string|null=null) {
+  input={...input,referenceCode:referenceCode(input.referenceCode,input.sourceUrl,input.title)};
   const panel=await env.DB.prepare('SELECT id FROM panels WHERE id=? AND enabled=1').bind(input.panelId).first();
   if(!panel) throw new HTTPException(409,{message:'Choose a connected, accessible panel.'});
   const url=sourceUrl(input.sourceUrl,env), sourceKey=await digest(url), id=crypto.randomUUID();
@@ -24,11 +26,38 @@ export async function createJob(env: Env, input: z.infer<typeof jobInput>, watch
       SELECT 1 FROM watchers WHERE id=? AND enabled=1 AND scan_token=? AND scan_until>?)
     ON CONFLICT(source_key,quality,panel_id) DO NOTHING`)
     .bind(id,crypto.randomUUID(),crypto.randomUUID(),sourceKey,url,input.quality,input.title,input.referenceCode,input.panelId,watcherId,now(),now(),now(),watcherId,watcherId,scanHash,now()).run();
-  const job=(await env.DB.prepare('SELECT * FROM jobs WHERE source_key=? AND quality=? AND panel_id=?').bind(sourceKey,input.quality,input.panelId).first<Job>())!;
+  let job=(await env.DB.prepare('SELECT * FROM jobs WHERE source_key=? AND quality=? AND panel_id=?').bind(sourceKey,input.quality,input.panelId).first<Job>())!;
   if(!job) throw new HTTPException(409,{message:'This watcher stopped or the scan expired.'});
   if(job.id===id) await appendEvent(env,id,'queued',{assetId:job.asset_id,uploadId:job.upload_id},'created:'+id);
   if(job.id===id&&input.referenceCode)await env.DB.prepare('INSERT INTO metadata_tasks(id,job_id,created_at) VALUES(?,?,?) ON CONFLICT(job_id) DO NOTHING').bind(crypto.randomUUID(),id,now()).run();
+  if(job.id!==id&&!job.reference_code&&input.referenceCode){
+    try{job=await updateReferenceCode(env,job.id,input.referenceCode,job.metadata_version,'');}
+    catch(error){
+      const current=await env.DB.prepare('SELECT * FROM jobs WHERE id=?').bind(job.id).first<Job>();
+      if(!(error instanceof HTTPException)||error.status!==409||!current||normalizeReferenceCode(current.reference_code)!==normalizeReferenceCode(input.referenceCode))throw error;
+      job=current;
+    }
+  }
   return publicJob(job);
+}
+export async function updateReferenceCode(env:Env,id:string,code:string,version:number,previousCode?:string){
+  const metadata=JSON.stringify({requestId:crypto.randomUUID(),referenceOnly:true});
+  const [,changed]=await env.DB.batch([
+    env.DB.prepare('SELECT id FROM metadata_tasks WHERE job_id=? FOR UPDATE').bind(id),
+    env.DB.prepare(`UPDATE jobs SET reference_code=?,metadata=?,metadata_receipt=NULL,metadata_version=metadata_version+1,metadata_status='pending',
+      status=CASE WHEN status IN ('completed','failed') THEN 'queued' ELSE status END,
+      attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,available_at=?,updated_at=?
+      WHERE id=? AND metadata_version=? AND (?::text IS NULL OR reference_code=?) RETURNING *`)
+      .bind(code,metadata,now(),now(),id,version,previousCode??null,previousCode??null),
+    env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at) SELECT ?,id,? FROM jobs WHERE id=? AND metadata=?
+      ON CONFLICT(job_id) DO UPDATE SET status='queued',error=NULL,claim_hash=NULL,account_id=NULL,lease_until=NULL,created_at=excluded.created_at`)
+      .bind(crypto.randomUUID(),now(),id,metadata),
+    env.DB.prepare("UPDATE metadata_candidates SET status='rejected' WHERE job_id=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)")
+      .bind(id,id,metadata),
+  ]);
+  if(!changed.meta.changes)throw new HTTPException(409,{message:'This asset changed. Refresh its metadata and retry.'});
+  await appendEvent(env,id,'reference_code_updated',{referenceCode:code},crypto.randomUUID());
+  return changed.results[0] as unknown as Job;
 }
 export function publicJob(job: Job) { const {claim_hash:_claim,...safe}=job; return safe; }
 export async function appendEvent(env: Env, jobId: string, kind: string, data: unknown, dedupe: string) {

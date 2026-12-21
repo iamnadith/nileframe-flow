@@ -5,7 +5,7 @@ import {createRequire} from 'node:module';
 import {createServer as httpServer} from 'node:http';
 import {createServer as tcpServer} from 'node:net';
 import {once} from 'node:events';
-import {mkdir,readFile,writeFile,copyFile,cp,access,unlink} from 'node:fs/promises';
+import {mkdir,readdir,readFile,writeFile,copyFile,cp,access,unlink} from 'node:fs/promises';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 
@@ -16,6 +16,7 @@ const {encode}=await import(pathToFileURL(dashboardRequire.resolve('next-auth/jw
 const secret=()=>randomBytes(32).toString('base64url'),hash=value=>createHash('sha256').update(value).digest('hex');
 const results=[],children=[],databases=[],sockets=[];let storage;
 const keep=process.argv.includes('--keep');
+const migrationCount=(await readdir(join(root,'migrations'))).filter(name=>name.endsWith('.sql')).length;
 await mkdir(folder,{recursive:true});
 async function port(){const probe=tcpServer().listen(0,'127.0.0.1');await once(probe,'listening');const value=probe.address().port;await new Promise(resolve=>probe.close(resolve));return value;}
 // The storage gateway reads runtime settings during upload transactions.
@@ -69,8 +70,29 @@ if(process.argv.includes('--test-build')){
       const code=await build.done;
       console.log(build.auditLog);
       assert.equal(code,0);
-      assert.equal((await pg.db.query('SELECT * FROM flow_migrations')).rowCount,3);
+      assert.equal((await pg.db.query('SELECT * FROM flow_migrations')).rowCount,migrationCount);
     }
+  }finally{await cleanup();}
+}else if(process.argv.includes('--test-site-browser')){
+  try{
+    const pg=await database(),flowPort=await port(),flowOrigin='http://127.0.0.1:'+flowPort;
+    const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:pg.url}});
+    assert.equal(await migrate.done,0,migrate.auditLog);
+    const accountId=randomUUID(),connectionId=randomUUID(),token=secret(),key=secret();
+    const time=Math.floor(Date.now()/1000);
+    await pg.db.query("INSERT INTO accounts(id,login,token,repository_id,state,updated_at) VALUES($1,'browse-fixture','fixture-token','fixture-repo','ready',$2)",[accountId,time]);
+    await pg.db.query('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES($1,$2,$3)',[hash(token),accountId,time+3600]);
+    await pg.db.query("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES($1,'https://hub.example.test','fixture-operator','Fixture connection','fixture-token',$2)",[connectionId,time+3600]);
+    await pg.db.query("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('fixture-panel',$1,'Fixture Media Panel','https://panel.example.test',$2,'admin')",[connectionId,randomUUID()]);
+    const server=processRun('flow',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,NODE_ENV:'production',DATABASE_URL:pg.url,PUBLIC_ORIGIN:flowOrigin,SETUP_KEY:key,ENCRYPTION_KEY:randomBytes(32).toString('hex'),ALLOW_LOOPBACK:'true',GITHUB_CLIENT_ID:'',GITHUB_CLIENT_SECRET:'',NILEFRAME_DASHBOARD_URL:''}});
+    await waitHttp(flowOrigin+'/api/health',server);
+    const check=processRun('site-browser',process.execPath,['tools/audit-site-browser.mjs'],{cwd:root,env:{...process.env,FLOW_TEST_URL:flowOrigin,FLOW_TEST_SETUP_KEY:key,FLOW_TEST_WORKER_TOKEN:token}});
+    const code=await check.done;
+    console.log(check.auditLog);
+    if(code!==0&&server.auditLog)console.log(server.auditLog.slice(-4000));
+    assert.equal(code,0,check.auditLog);
+    assert.equal((await pg.db.query('SELECT count(*)::int AS n FROM jobs')).rows[0].n,2);
+    assert.equal((await pg.db.query('SELECT count(DISTINCT asset_id)::int AS n FROM jobs')).rows[0].n,2);
   }finally{await cleanup();}
 }else if(process.argv.includes('--test-worker-removal')){
   try{
@@ -166,7 +188,7 @@ if(process.argv.includes('--test-build')){
       const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:flow.url}});
       assert.equal(await migrate.done,0,migrate.auditLog);
     }
-    assert.equal((await flow.db.query('SELECT * FROM flow_migrations')).rowCount,3);
+    assert.equal((await flow.db.query('SELECT * FROM flow_migrations')).rowCount,migrationCount);
   });
   const hubPort=await port(),panelPort=await port(),flowPort=keep?8795:await port();
   const hubOrigin=`http://127.0.0.1:${hubPort}`,panelOrigin=`http://127.0.0.1:${panelPort}`,flowOrigin=`http://127.0.0.1:${flowPort}`;
@@ -258,6 +280,24 @@ if(process.argv.includes('--test-build')){
     const before=puts;await flow.db.query("UPDATE jobs SET available_at=0 WHERE id=$1",[job.id]);await runWorker();assert.equal(puts,before);
     assert.equal((await panel.db.query('SELECT count(*)::int AS total FROM media')).rows[0].total,1);
     const receipt=await expect(await fetch(panelOrigin+'/api/v1/integrations/uploads/'+job.upload_id,{headers:panelHeaders}),200);assert.equal(receipt.mediaId,job.media_id);
+  });
+  await scenario('A verified exact-code match automatically syncs metadata to its registered media',async()=>{
+    await expect(await flowCall('/jobs/'+job.id+'/metadata/enrich',{}),200);
+    const workerCall=(path,data)=>fetch(flowOrigin+'/api/worker'+path,{method:'POST',headers:{authorization:'Bearer '+workerToken,'Content-Type':'application/json'},body:JSON.stringify(data)});
+    const {task}=await expect(await workerCall('/metadata/claim',{}),200);
+    assert.equal(task.jobId,job.id);
+    const patch={referenceCode:'SAMPLE-001',title:'Verified sample title',studio:'Verified sample studio',performers:['Verified sample performer'],tags:['sample']};
+    const provenance=Object.fromEntries(Object.keys(patch).map(field=>[field,{provider:'javdb',referenceCode:'SAMPLE-001',sourceUrl:'https://javdb.com/v/fixture',fetchedAt:new Date().toISOString()}]));
+    const result=await expect(await workerCall('/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[{provider:'javdb',referenceCode:'SAMPLE-001',patch,provenance}]}),200);
+    assert.equal(result.autoApproved,true);
+    const before=puts;
+    await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);
+    await runWorker();
+    const trace=await expect(await flowCall('/jobs/'+job.id),200);
+    assert.equal(trace.job.media_id,job.media_id);assert.equal(trace.job.asset_id,job.asset_id);assert.equal(puts,before);
+    assert.equal(trace.job.metadata_status,'synced');
+    const media=(await panel.db.query('SELECT title,studio,reference_code FROM media WHERE id=$1',[job.media_id])).rows[0];
+    assert.deepEqual(media,{title:'Verified sample title',studio:'Verified sample studio',reference_code:'SAMPLE-001'});
   });
   await scenario('Flow metadata targets its media ID and preserves manual panel edits',async()=>{
     await expect(await flowCall('/jobs/'+job.id+'/metadata/approve',{patch:{title:'Approved sample title',referenceCode:'SAMPLE-001',studio:'Sample studio',performers:['Sample performer'],tags:['sample'],categories:['Documentary']},provenance:{},projectData:{releaseDate:'2026-12-20'}}),200);

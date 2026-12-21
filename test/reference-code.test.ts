@@ -1,0 +1,18 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {inferReferenceCode,normalizeReferenceCode,referenceCode} from '../src/lib/reference-code';
+
+test('reference inference recognizes release URLs and filenames without joining separate assets',()=>{
+  assert.equal(inferReferenceCode('https://missav.ws/en/ssis-123/'),'SSIS-123');
+  assert.equal(inferReferenceCode('SSIS_123 - example.mp4'),'SSIS-123');
+  assert.equal(inferReferenceCode('https://jable.tv/videos/ABC001/'),'ABC-001');
+  assert.equal(inferReferenceCode('FC2-PPV-1234567 sample.mkv'),'FC2-PPV-1234567');
+  assert.equal(inferReferenceCode('fc2_ppv_1234567.mp4'),'FC2-PPV-1234567');
+  assert.equal(inferReferenceCode('Example title without a release code'),'');
+  assert.equal(inferReferenceCode('2026-12-21 video 1080p h264.mp4'),'');
+});
+test('explicit reference codes remain authoritative over inferred file and URL hints',()=>{
+  assert.equal(referenceCode('custom-009','ABC-001.mp4'),'custom-009');
+  assert.equal(referenceCode('','https://missav.ws/en/ABC-001/','DEF-002'),'ABC-001');
+  assert.equal(normalizeReferenceCode('  abc_001 '),'ABC-001');
+});

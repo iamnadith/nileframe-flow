@@ -1,7 +1,7 @@
 import test from 'node:test';
 import {exportJWK,generateKeyPair,SignJWT} from 'jose';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile,readdir } from 'node:fs/promises';
 import { connect, database } from '../src/server/database';
 import { app } from '../src/server/index';
 import { digest, now, seal } from '../src/server/security';
@@ -24,7 +24,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
   });
   assert.equal(await db.prepare('SELECT current_schema() AS name').first('name'),schema);
   await migrationClient`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
-  for(const name of ['0001_initial.sql','0002_github_oauth.sql','0003_operator.sql'])
+  for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort())
     await migrationClient.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
   await t.test('a failed batch rolls back all writes',async()=>{
     await assert.rejects(db.batch([db.prepare("INSERT INTO sessions VALUES('rollback',1)"),db.prepare("INSERT INTO sessions VALUES('rollback',2)")]));
@@ -283,6 +283,9 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       user={id:3,login:'sample-b'};
       const b=await connect();assert.equal(forks,1);
       assert.equal(await connect(),b);assert.equal(forks,1);
+      await db.prepare("UPDATE accounts SET worker_version='outdated-fixture' WHERE id=?").bind(a.split('/').at(-1)!).run();
+      await expect(await call('/github/refresh',{}),200);
+      assert.match(String(await db.prepare('SELECT worker_version FROM accounts WHERE id=?').bind(a.split('/').at(-1)!).first('worker_version')),/^[a-f0-9]{64}$/);
       assert.match(files[41]['.github/workflows/flow-worker.yml'],/id-token: write/);
       assert.match(files[41]['.github/workflows/flow-worker.yml'],/runs-on: ubuntu-latest/);
       assert.ok(!JSON.stringify(files).includes('fixture-token'));
@@ -316,7 +319,10 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
         await expect(await exchange({repository_id:'41'}),403);
         await expect(await exchange({event_name:'pull_request'}),403);
         await expect(await exchange({run_id:'2',repository_owner_id:'8'}),403);
+        await db.prepare("UPDATE dispatches SET run_id=NULL,updated_at=? WHERE id=?").bind(now()-1200,runs[0].display_title.slice(5)).run();
+        runs[0].status='queued'; // GitHub's listing can lag the signed running job.
         const auth=await expect(await exchange({}),200);
+        runs[0].status='in_progress';
         assert.equal(auth.expiresIn,3600);
         await expect(await call('/worker/work-state',undefined,auth.token),200);
         runs[0].run_attempt=2;
@@ -392,6 +398,123 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal(await db.prepare('SELECT token FROM accounts WHERE id=?').bind(id).first('token'),'');
     assert.equal((await expect(await call('/github/accounts'),200)).retiring,reservedBefore);
     await expect(await call('/github/accounts/missing-account',undefined,undefined,'DELETE'),404);
+  });
+  await t.test('manual transfers infer and repair codes, fence old lookup results and expose provider errors',async()=>{
+    const inferred=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/fix-100/',panelId:'panel',title:'Manual inferred release'}),201)).job;
+    assert.equal(inferred.reference_code,'FIX-100');
+    const input={sourceUrl:'https://jable.tv/videos/manual-no-code/',panelId:'panel',title:'Manual reference fixture'};
+    const original=(await expect(await call('/jobs',input),201)).job;
+    assert.equal(original.reference_code,'');
+    const rescued=(await expect(await call('/jobs',{...input,referenceCode:'FIX-101'}),201)).job;
+    assert.equal(rescued.id,original.id);assert.equal(rescued.asset_id,original.asset_id);assert.equal(rescued.upload_id,original.upload_id);
+    await db.prepare("UPDATE metadata_tasks SET status='no_match' WHERE job_id<>?").bind(original.id).run();
+    const old=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    assert.equal(old.jobId,original.id);assert.equal(old.referenceCode,'FIX-101');
+    const repaired=await expect(await call('/jobs/'+original.id+'/reference-code',{referenceCode:'FIX-102',expectedVersion:rescued.metadata_version}),200);
+    await expect(await call('/worker/metadata/'+old.id+'/result',{claimToken:old.claimToken,candidates:[],errors:[]},workerToken),409);
+    const task=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    assert.equal(task.referenceCode,'FIX-102');
+    await expect(await call('/worker/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[],errors:[{provider:'javbus',error:'Provider page unavailable'}]},workerToken),200);
+    const failed=await expect(await call('/jobs/'+original.id+'/metadata'),200);
+    assert.equal(failed.job.metadata_status,'lookup_failed');assert.match(failed.task.error,/Provider page unavailable/);
+    await expect(await call('/jobs/'+original.id+'/metadata/enrich',{}),200);
+    assert.equal((await expect(await call('/jobs/'+original.id+'/metadata'),200)).job.metadata_status,'pending');
+    const retry=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    const proof={claimToken:retry.claimToken,candidates:[{provider:'fixture',referenceCode:'FIX-102',patch:{referenceCode:'FIX-102',title:'Verified fixture',studio:'Example studio',performers:['Example performer'],tags:['Example tag']},provenance:{}}]};
+    await expect(await call('/worker/metadata/'+retry.id+'/result',proof,workerToken),200);
+    const review=await expect(await call('/jobs/'+original.id+'/metadata'),200);
+    assert.equal(review.job.metadata_status,'review');
+    assert.equal(review.candidates.filter((item:any)=>item.status==='review').length,1);
+    await expect(await call('/jobs/'+original.id+'/metadata/approve',{candidateId:review.candidates[0].id,expectedVersion:repaired.metadataVersion,patch:{referenceCode:'FIX-102',title:'Verified fixture',studio:'Example studio',performers:['Example performer'],tags:['Example tag']} }),200);
+    const approved=await db.prepare('SELECT id,asset_id,upload_id,metadata_status,metadata FROM jobs WHERE id=?').bind(original.id).first<any>();
+    assert.equal(approved.metadata_status,'approved');assert.equal(approved.asset_id,original.asset_id);assert.equal(approved.upload_id,original.upload_id);
+    assert.deepEqual(JSON.parse(approved.metadata).patch.performers,['Example performer']);
+    await expect(await call('/jobs/'+original.id+'/reference-code',{referenceCode:'FIX-103',expectedVersion:rescued.metadata_version}),409);
+  });
+  await t.test('verified metadata auto-approves only its exact asset and preserves later manual edits',async()=>{
+    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/verified-auto-release/',panelId:'panel',title:'Verified automated fixture',referenceCode:'AUTO-001'}),201)).job;
+    await db.prepare("UPDATE metadata_tasks SET status='no_match' WHERE job_id<>?").bind(job.id).run();
+    const task=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    const patch={referenceCode:'AUTO-001',title:'Exact verified fixture',studio:'Example studio',performers:['Example performer'],tags:['Example tag']};
+    const provenance=Object.fromEntries(Object.keys(patch).map(field=>[field,{provider:'javdb',referenceCode:'AUTO-001',sourceUrl:'https://javdb.com/v/fixture',fetchedAt:new Date().toISOString()}]));
+    const candidate={provider:'javdb',referenceCode:'AUTO-001',patch,provenance};
+    const result=await expect(await call('/worker/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[candidate]},workerToken),200);
+    assert.equal(result.autoApproved,true);
+    const approved=await db.prepare('SELECT * FROM jobs WHERE id=?').bind(job.id).first<any>();
+    assert.equal(approved.metadata_status,'approved');assert.equal(approved.metadata_version,1);
+    assert.equal(approved.asset_id,job.asset_id);assert.equal(approved.upload_id,job.upload_id);
+    assert.deepEqual(JSON.parse(approved.metadata).patch.performers,['Example performer']);
+    assert.equal(await db.prepare("SELECT count(*) AS n FROM events WHERE job_id=? AND kind='metadata_auto_approved'").bind(job.id).first('n'),1);
+    await expect(await call('/jobs/'+job.id+'/metadata/approve',{expectedVersion:1,patch:{studio:'Manual studio'}}),200);
+    await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
+    const again=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    const noOverwrite=await expect(await call('/worker/metadata/'+again.id+'/result',{claimToken:again.claimToken,candidates:[candidate]},workerToken),200);
+    assert.equal(noOverwrite.autoApproved,undefined);
+    assert.equal(JSON.parse((await db.prepare('SELECT metadata FROM jobs WHERE id=?').bind(job.id).first<string>('metadata'))!).patch.studio,'Manual studio');
+    const ambiguous=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/ambiguous-auto-release/',panelId:'panel',title:'Ambiguous fixture',referenceCode:'AUTO-002'}),201)).job;
+    const multiple=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    assert.equal(multiple.jobId,ambiguous.id);
+    const candidates=[{...candidate,referenceCode:'AUTO-002',patch:{title:'Fixture result'},provenance:{title:{...provenance.title,referenceCode:'AUTO-002'}}},{provider:'fixture',referenceCode:'AUTO-002',patch:{title:'Different fixture'},provenance:{}}];
+    const review=await expect(await call('/worker/metadata/'+multiple.id+'/result',{claimToken:multiple.claimToken,candidates},workerToken),200);
+    assert.equal(review.autoApproved,undefined);
+    assert.equal(await db.prepare('SELECT metadata_status FROM jobs WHERE id=?').bind(ambiguous.id).first('metadata_status'),'review');
+  });
+  await t.test('source pages are worker-fenced, cached and manually transferred without mixing releases',async()=>{
+    await db.prepare("UPDATE accounts SET enabled=0 WHERE id<>'account'").run();
+    const value={provider:'JableTV',category:'latest',page:1,query:''};
+    const catalog=await expect(await call('/browse/catalog'),200);
+    assert.equal(catalog.sites.length,5);
+    assert.equal(catalog.workerReady,false);
+    await expect(await call('/browse/pages',value),409);
+    await db.prepare("UPDATE accounts SET enabled=1,state='ready',repository_id='listing-fixture' WHERE id='account'").run();
+    await expect(await call('/browse/pages',{...value,category:'not-real'}),400);
+    const requests=await Promise.all(Array.from({length:8},()=>call('/browse/pages',value)));
+    let page:any;
+    for(const response of requests){const next=(await expect(response,200)).page;page??=next;assert.equal(next.id,page.id);}
+    assert.equal(await db.prepare('SELECT count(*) AS n FROM source_pages').first('n'),1);
+    const claims=await Promise.all(Array.from({length:8},()=>call('/worker/browse/claim',{},workerToken)));
+    const tasks=[];
+    for(const response of claims){const item=await expect(response,200);if(item.task)tasks.push(item.task);}
+    assert.equal(tasks.length,1);const task=tasks[0];assert.equal(task.id,page.id);
+    assert.equal(await db.prepare('SELECT count(*) AS n FROM jobs WHERE title LIKE ?').bind('Browse fixture%').first('n'),0);
+    const items=[{url:'https://jable.tv/videos/browse-alpha/',title:'Browse fixture Alpha',referenceCode:'BROWSE-001',thumbnail:'https://images.example.test/alpha.jpg'},
+      {url:'https://jable.tv/videos/browse-beta/',title:'Browse fixture Beta',referenceCode:'BROWSE-001',thumbnail:'http://127.0.0.1/internal'}];
+    const result=(claimToken=task.claimToken)=>call('/worker/browse/'+task.id+'/result',{claimToken,items,hasNext:true,nextOffset:2},workerToken);
+    await expect(await call('/worker/browse/'+task.id+'/result',{claimToken:task.claimToken,items:[{url:'https://missav.ai/foreign/',title:'Wrong site'}],hasNext:false},workerToken),400);
+    await expect(await result('z'.repeat(43)),409);
+    await expect(await result(),200);
+    const ready=(await expect(await call('/browse/pages/'+page.id),200)).page;
+    assert.equal(ready.items.length,2);assert.equal(ready.items[1].thumbnail,'');assert.equal(ready.nextOffset,2);
+    assert.equal(ready.items[0].id,await digest(items[0].url));
+    assert.equal((await expect(await call('/browse/pages',value),200)).page.status,'ready');
+    assert.equal((await expect(await call('/worker/browse/claim',{},workerToken),200)).task,null);
+    const selection={panelId:'panel',quality:'720',items:ready.items.map((item:any)=>({pageId:page.id,videoId:item.id}))};
+    await expect(await call('/browse/transfers',{...selection,panelId:'unselected'}),409);
+    await expect(await call('/browse/transfers',{...selection,items:[selection.items[0],{pageId:page.id,videoId:'0'.repeat(64)}]}),409);
+    assert.equal(await db.prepare('SELECT count(*) AS n FROM jobs WHERE title LIKE ?').bind('Browse fixture%').first('n'),0);
+    const [one,two]=await Promise.all([call('/browse/transfers',selection),call('/browse/transfers',selection)]);
+    const first=await expect(one,201),second=await expect(two,201);
+    assert.equal(first.jobs.length,2);
+    assert.notEqual(first.jobs[0].asset_id,first.jobs[1].asset_id);
+    assert.notEqual(first.jobs[0].upload_id,first.jobs[1].upload_id);
+    assert.deepEqual(first.jobs.map((job:any)=>job.id).sort(),second.jobs.map((job:any)=>job.id).sort());
+    assert.equal(await db.prepare('SELECT count(*) AS n FROM jobs WHERE title LIKE ?').bind('Browse fixture%').first('n'),2);
+    assert.equal(await db.prepare("SELECT count(*) AS n FROM events WHERE kind='queued' AND job_id IN (SELECT id FROM jobs WHERE title LIKE ?)").bind('Browse fixture%').first('n'),2);
+    await expect(await call('/browse/pages',{...value,refresh:true}),200);
+    const refresh=(await expect(await call('/worker/browse/claim',{},workerToken),200)).task;
+    await expect(await result(),409);
+    await expect(await call('/worker/browse/'+refresh.id+'/result',{claimToken:refresh.claimToken,items:[],hasNext:false,error:'SourceUnavailable'},workerToken),200);
+    const failed=(await expect(await call('/browse/pages/'+page.id),200)).page;
+    assert.equal(failed.status,'failed');assert.equal(failed.items.length,2);
+    await expect(await call('/browse/transfers',selection),201);
+    await expect(await call('/browse/pages',{...value,refresh:true}),200);
+    const old=(await expect(await call('/worker/browse/claim',{},workerToken),200)).task;
+    await db.prepare('UPDATE source_pages SET lease_until=? WHERE id=?').bind(now()-1,page.id).run();
+    const replacement=(await expect(await call('/worker/browse/claim',{},workerToken),200)).task;
+    await expect(await call('/worker/browse/'+old.id+'/result',{claimToken:old.claimToken,items:[],hasNext:false},workerToken),409);
+    await expect(await call('/worker/browse/'+replacement.id+'/result',{claimToken:replacement.claimToken,items:[],hasNext:false},workerToken),200);
+    const continuation=(await expect(await call('/browse/pages',{...value,offset:2}),200)).page;
+    assert.notEqual(continuation.id,page.id);
   });
   await t.test('login throttling, expiry and server-side session revocation',async()=>{
     const login={username:'admin',password:'local-test-password-123'};

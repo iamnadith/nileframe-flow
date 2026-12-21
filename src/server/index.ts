@@ -8,6 +8,7 @@ import { dashboardTokens, destination, getSettings, saveSettings, settingsInput,
 import { appendEvent, checkpoint, checkpointInput, claimJob, controlJob, createJob, jobInput, requireClaim } from './jobs';
 import { githubRoutes, exchangeRunner } from './github';
 import { uploadRoutes } from './uploads';
+import {browseRoutes,browseWorkerRoutes} from './browse';
 import { metadataRoutes, workerTasks } from './tasks';
 
 const app=new Hono<ContextEnv>();
@@ -30,6 +31,7 @@ app.use('/api/*',async(c,next)=>{
 app.route('/api',operator);
 app.get('/api/health',c=>c.json({name:'Nileframe Flow',version:1,status:'ok'}));
 app.route('/api/github',githubRoutes);
+app.route('/api',browseRoutes);
 app.route('/api',metadataRoutes);
 app.route('/api',uploadRoutes);
 app.post('/api/worker/exchange',async c=>c.json(await exchangeRunner(c.env,await boundedJson(c.req.raw))));
@@ -74,14 +76,14 @@ app.delete('/api/connections/:id',async c=>{
 app.get('/api/overview',async c=>{
   const [counts,recent,workers,watchers]=await c.env.DB.batch([
     c.env.DB.prepare('SELECT status,count(*) AS total,sum(bytes) AS bytes FROM jobs GROUP BY status'),
-    c.env.DB.prepare('SELECT id,title,status,stage,bytes,total_bytes,updated_at,reference_code,asset_id,upload_id,media_id FROM jobs ORDER BY updated_at DESC LIMIT 12'),
+    c.env.DB.prepare('SELECT id,title,status,stage,bytes,total_bytes,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id FROM jobs ORDER BY updated_at DESC LIMIT 12'),
     c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed'"),
     c.env.DB.prepare('SELECT count(*) AS total,sum(enabled) AS enabled FROM watchers')]);
   return c.json({counts:counts.results,recent:recent.results,workers:workers.results,watchers:watchers.results[0]});
 });
 app.get('/api/jobs',async c=>{
   const cursor=Number(c.req.query('before')??Number.MAX_SAFE_INTEGER); if(!Number.isSafeInteger(cursor)) throw new HTTPException(400,{message:'Invalid cursor.'});
-  return c.json({jobs:(await c.env.DB.prepare(`SELECT id,asset_id,upload_id,title,source_url,quality,reference_code,panel_id,status,stage,bytes,total_bytes,media_id,error,updated_at,created_at FROM jobs WHERE created_at<=? ORDER BY created_at DESC,id LIMIT 100`).bind(cursor).all()).results});
+  return c.json({jobs:(await c.env.DB.prepare(`SELECT id,asset_id,upload_id,title,source_url,quality,reference_code,panel_id,status,stage,bytes,total_bytes,media_id,metadata_status,error,updated_at,created_at FROM jobs WHERE created_at<=? ORDER BY created_at DESC,id LIMIT 100`).bind(cursor).all()).results});
 });
 app.post('/api/jobs',async c=>{ const job=await createJob(c.env,jobInput.parse(await boundedJson(c.req.raw))); return c.json({job},201); });
 app.get('/api/jobs/:id',async c=>{
@@ -125,12 +127,14 @@ app.use('/api/worker/*',async(c,next)=>{
   c.set('account',account.id); await next();
 });
 app.route('/api/worker',workerTasks);
+app.route('/api/worker',browseWorkerRoutes);
 app.get('/api/worker/work-state',async c=>{
   const ready=await c.env.DB.prepare(`SELECT
     EXISTS(SELECT 1 FROM jobs WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
     EXISTS(SELECT 1 FROM metadata_tasks WHERE status='queued' OR (status='running' AND lease_until<?)) OR
+    EXISTS(SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR (status='running' AND lease_until<?))) OR
     EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready`)
-    .bind(now(),now(),now(),now(),now()).first<{ready:boolean}>();return c.json({hasWork:!!ready?.ready});
+    .bind(now(),now(),now(),now(),now(),now()).first<{ready:boolean}>();return c.json({hasWork:!!ready?.ready});
 });
 const claimInput=z.object({claimToken:z.string().length(43),generation:z.number().int().positive()});
 app.post('/api/worker/claim',async c=>{
@@ -162,6 +166,7 @@ app.post('/api/worker/jobs/:id/release',async c=>{
 
 export async function maintain(env: Env) {
   await env.DB.batch([
+    env.DB.prepare("UPDATE source_pages SET status='failed',error='The listing worker stopped. Reload this page to retry.',claim_hash=NULL WHERE status='running' AND lease_until<? AND attempts>=3").bind(now()),
     env.DB.prepare("UPDATE jobs SET status='failed',error='The retry limit was reached.' WHERE status='queued' AND attempts>=max_attempts"),
     env.DB.prepare("UPDATE jobs SET status=CASE status WHEN 'cancel_requested' THEN 'cancelled' WHEN 'pause_requested' THEN 'paused' ELSE 'failed' END,error='The worker lease expired.',claim_hash=NULL WHERE lease_until<? AND (status IN ('cancel_requested','pause_requested') OR (status='running' AND attempts>=max_attempts))").bind(now()),
     env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now()),env.DB.prepare('DELETE FROM oauth_states WHERE expires_at<?').bind(now()),
