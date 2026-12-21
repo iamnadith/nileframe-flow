@@ -1,11 +1,11 @@
 import postgres from 'postgres';
+import { databaseTLS } from './database-tls';
 
 export function connect(url:string, max=1) {
   const host=new URL(url).hostname;
-  const local=['localhost','127.0.0.1','[::1]'].includes(host);
   return postgres(url,{
     max, idle_timeout:20, max_lifetime:300, prepare:false, fetch_types:false, connect_timeout:10,
-    ssl:local ? false : {rejectUnauthorized:true},
+    ssl:databaseTLS(host),
     types:{integer64:{to:20,from:[20,1700],serialize:String,parse:(value:string)=>{
       const number=Number(value);
       if(!Number.isSafeInteger(number))throw new RangeError('Integer outside safe range');

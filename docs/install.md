@@ -28,6 +28,8 @@ For [Supabase transaction mode](https://supabase.com/docs/guides/database/connec
 postgresql://postgres.PROJECT_REF:ENCODED_PASSWORD@POOLER_HOST:6543/postgres
 ~~~
 
+For standard Supabase pooler and direct database hostnames, Flow includes the [Supabase Root 2021 CA](https://supabase.com/docs/guides/platform/ssl-enforcement) and verifies the certificate chain and hostname during migrations and at runtime. No additional certificate variable is required. In Coolify, provide DATABASE_URL at both build time and runtime. Keep TLS verification enabled.
+
 Use the same table-owning role at build time and runtime. Flow uses TLS for remote hosts, disables prepared statements, and keeps migration locks within the transaction. Migrations enable row-level security for the Flow tables and revoke access for the default anonymous and authenticated API roles. Use a dedicated database with no conflicting public table names. Give preview builds separate databases. Only run trusted builds with credentials.
 
 ## Build and run
