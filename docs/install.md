@@ -78,6 +78,10 @@ Open Connections. Select Connect Nileframe and sign in at the configured Dashboa
 
 ## Recovery
 
+Settings → Reset Flow offers two local reset modes. **Clear workspace data** removes transfers/history, watchers, discoveries, browsing cache and metadata/library records while keeping administrator access, connected accounts, destinations and group mappings. **Factory reset** also removes those saved connections and login/configuration records, returning to initial setup. Environment variables and migration history remain; factory reset requires a valid server setup key so the administrator can be created again.
+
+Both modes require the current administrator password and an exact typed phrase. Stop runners and cancel/finish browser uploads first; reset is refused while live claims, dispatches, provisioning or other mutations are pending. Locks and deletion execute in one transaction. Uploaded media/storage objects, GitHub repositories and external grants are not deleted. Back up the Flow database if its tracking history needs to be retained.
+
 Media Panel application consent is separate from a browser sign-in challenge. With the companion persistent-consent update, approved scopes remain authorized until revoked, including after a later sign-in, token refresh or reconnect for the same application/account/installation. Additional scopes require approval. Manage these permissions in Media Panel under Profile → Connections → Connected applications (`/integrations`). Older unbound approvals that cannot be safely associated with the current installation require one explicit confirmation during upgrade; subsequent sign-ins do not repeat it.
 
 Flow rechecks effective access before transfers; it does not cache an approval to bypass revocation. A connected status in Media Panel is derived from stored effective consent, not an `approved=1` URL parameter. Deploy both applications to apply this behavior.

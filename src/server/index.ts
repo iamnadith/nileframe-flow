@@ -30,10 +30,18 @@ app.use('/api/*',async(c,next)=>{
   if(path==='/api/health') return next();
   if(!['GET','HEAD'].includes(c.req.method) && !path.startsWith('/api/worker/') && c.req.header('origin')!==new URL(c.env.PUBLIC_ORIGIN).origin)
     throw new HTTPException(403,{message:'Use this Flow dashboard to make changes.'});
-  if(['/api/setup','/api/login','/api/auth/status'].includes(path)||path.startsWith('/api/worker/'))return next();
-  const hash=await currentSession(c);
-  if(!hash){c.header('X-Flow-Session','expired');return c.json({error:'Sign in to Flow.'},401);}
-  c.set('session',hash); await next();
+  if(path.startsWith('/api/worker/'))return next();
+  // Keep a reset from racing an already authenticated mutation or an OAuth
+  // callback waiting on a remote server. Ordinary reads do not write leases.
+  const changing=(!['GET','HEAD'].includes(c.req.method)&&path!=='/api/settings/reset')||path.endsWith('/callback');
+  const operation=changing?crypto.randomUUID():null;
+  if(operation)await c.env.DB.prepare('INSERT INTO flow_operations(id,expires_at) VALUES(?,?)').bind(operation,now()+300).run();
+  try{
+    if(['/api/setup','/api/login','/api/auth/status'].includes(path))return await next();
+    const hash=await currentSession(c);
+    if(!hash){c.header('X-Flow-Session','expired');return c.json({error:'Sign in to Flow.'},401);}
+    c.set('session',hash); await next();
+  }finally{if(operation)await c.env.DB.prepare('DELETE FROM flow_operations WHERE id=?').bind(operation).run();}
 });
 app.route('/api',operator);
 app.get('/api/health',async c=>{

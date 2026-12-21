@@ -77,3 +77,25 @@ operator.post('/logout',async c=>{
   deleteCookie(c,cookie(c),{path:'/',secure:c.env.PUBLIC_ORIGIN.startsWith('https:')});
   return c.json({ok:true});
 });
+operator.post('/settings/reset',async c=>{
+  const input=z.object({mode:z.enum(['workspace','factory']),password:z.string().min(12).max(256),confirmation:z.string()}).strict().parse(await boundedJson(c.req.raw));
+  if(input.confirmation!==(input.mode==='factory'?'FACTORY RESET FLOW':'CLEAR FLOW DATA'))
+    throw new HTTPException(400,{message:'Type the exact confirmation phrase.'});
+  if(input.mode==='factory'){
+    if(!c.env.SETUP_KEY||c.env.SETUP_KEY.length<24)throw new HTTPException(409,{message:'Configure a valid server setup key before a factory reset so you can set up Flow again.'});
+    await seal(c.env,{},'factory-reset-check');
+  }
+  await limit(c);
+  const row=await c.env.DB.prepare('SELECT password_hash,salt FROM flow_operator WHERE id=1').first<{password_hash:string;salt:string}>();
+  if(!row||!timingSafeEqual(await hash(input.password,row.salt),Buffer.from(row.password_hash,'hex')))
+    throw new HTTPException(401,{message:'The administrator password is incorrect.'});
+  try{await c.env.DB.prepare('SELECT flow_reset_workspace(?,?,?)').bind(input.mode,c.get('session'),row.password_hash).run();}
+  catch(error){
+    const message=(error as Error).message;
+    if(message==='reset_busy')throw new HTTPException(409,{message:'Stop or cancel active work and wait for all runners to finish before clearing Flow.'});
+    if(message==='reset_session_changed')throw new HTTPException(409,{message:'Your administrator session changed. Sign in again before resetting.'});
+    throw error;
+  }
+  if(input.mode==='factory')deleteCookie(c,cookie(c),{path:'/',secure:c.env.PUBLIC_ORIGIN.startsWith('https:')});
+  return c.json({cleared:true,setupRequired:input.mode==='factory'});
+});

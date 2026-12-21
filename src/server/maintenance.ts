@@ -5,6 +5,7 @@ export async function maintain(env: Env) {
   const scheduled=await env.DB.prepare('UPDATE pool_lock SET maintained_at=? WHERE id=1 AND maintained_at<=? RETURNING id').bind(now(),now()-30).first();
   if(!scheduled)return;
   await env.DB.batch([
+    env.DB.prepare('DELETE FROM flow_operations WHERE expires_at<?').bind(now()),
     env.DB.prepare("UPDATE jobs SET status='blocked' WHERE status='failed' AND error='panel_approval_required'"),
     env.DB.prepare(`UPDATE metadata_tasks SET status='lookup_failed',claim_hash=NULL,account_id=NULL,lease_until=NULL,next_retry_at=0,
       error='[{"provider":"flow","error":"The metadata worker stopped repeatedly. Request a fresh lookup."}]'
