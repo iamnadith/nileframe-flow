@@ -36,7 +36,11 @@ try{
   }
   const sample=(title,suffix)=>({title,url:'https://jable.tv/videos/browser-'+suffix+'/',thumbnail:'',duration:'02:00',referenceCode:'ABC-001'});
   async function listing(action,expected,items,{hasNext=true,nextOffset=null}={}){
-    const responsePromise=page.waitForResponse(response=>response.url()===origin+'/api/browse/pages'&&response.request().method()==='POST');
+    const responsePromise=page.waitForResponse(response=>{
+      if(response.url()!==origin+'/api/browse/pages'||response.request().method()!=='POST')return false;
+      const body=response.request().postDataJSON();
+      return Object.entries(expected).every(([key,value])=>body[key]===value);
+    });
     await action();
     const response=await responsePromise;
     assert.ok(response.ok(),await response.text());

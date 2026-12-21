@@ -6,6 +6,7 @@ import {boundedJson,digest,now,random} from './security';
 import {referenceCode} from '../lib/reference-code';
 import {jobInput,publicJob,sourceUrl} from './jobs';
 import type {ContextEnv,Env,Job} from './types';
+import {browseActivity} from './browse-runtime';
 
 export type BrowseVideo={id:string;url:string;title:string;thumbnail:string;duration:string;referenceCode:string};
 type Page={id:string;provider:string;category:string;search_query:string;page_number:number;page_offset:number;
@@ -43,6 +44,7 @@ browseRoutes.post('/browse/pages',async c=>{
   const site=sourceCatalog.find(site=>site.id===value.provider);
   if(!site?.groups.some(group=>group.targets.some(target=>target.id===value.category)))
     throw new HTTPException(400,{message:'Choose a category from this site.'});
+  await browseActivity(c.env);
   const cacheKey=await digest(JSON.stringify([value.provider,value.category,value.query,value.page,value.offset]));
   const existing=await c.env.DB.prepare('SELECT * FROM source_pages WHERE cache_key=?').bind(cacheKey).first<Page>();
   if(existing&&!value.refresh&&existing.status==='ready'&&existing.fetched_at!>now()-600)return c.json({page:pageResponse(existing)});
@@ -102,11 +104,24 @@ export const browseWorkerRoutes=new Hono<ContextEnv>();
 browseWorkerRoutes.post('/browse/claim',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
   const token=random();
-  const row=await c.env.DB.prepare(`UPDATE source_pages SET status='running',claim_hash=?,account_id=?,lease_until=?,attempts=attempts+1,updated_at=?
-    WHERE id=(SELECT id FROM source_pages WHERE attempts<3 AND (status='queued' OR (status='running' AND lease_until<?))
-    ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`)
-    .bind(await digest(token),c.get('account'),now()+180,now(),now()).first<Page>();
-  return c.json({task:row?{id:row.id,provider:row.provider,category:row.category,query:row.search_query,page:row.page_number,offset:row.page_offset,claimToken:token}:null});
+  const result=await c.env.DB.prepare(`WITH priority AS (SELECT
+      (SELECT coalesce(sum(max_workers),0) FROM accounts WHERE enabled=1 AND state='ready'
+        AND repository_id IS NOT NULL AND github_id IS NOT NULL)=1
+      AND EXISTS(SELECT 1 FROM jobs WHERE
+        (status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?) AND attempts<max_attempts) OR
+        (status='running' AND (lease_until>=? OR attempts<max_attempts))) AS files),
+    claimed AS (UPDATE source_pages SET status='running',claim_hash=?,account_id=?,lease_until=?,attempts=attempts+1,updated_at=?,run_id=?
+    WHERE NOT (SELECT files FROM priority) AND id=(SELECT id FROM source_pages WHERE attempts<3 AND (status='queued' OR (status='running' AND lease_until<?))
+    ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,provider,category,search_query,page_number,page_offset),
+    presence AS (UPDATE worker_credentials SET last_seen=?,last_activity=CASE WHEN EXISTS(SELECT 1 FROM claimed) THEN ? ELSE last_activity END
+      WHERE hash=? AND (last_seen<? OR EXISTS(SELECT 1 FROM claimed)) RETURNING hash)
+    SELECT (SELECT jsonb_build_object('id',id,'provider',provider,'category',category,'query',search_query,'page',page_number,'offset',page_offset,'claimToken',?::text) FROM claimed) AS task,
+      CASE WHEN (SELECT files FROM priority) AND NOT EXISTS(SELECT 1 FROM source_pages
+        WHERE status='running' AND account_id=? AND run_id IS NOT DISTINCT FROM ? AND lease_until>?)
+        THEN ? ELSE (SELECT active_until FROM browse_runtime WHERE id=1) END AS "idleUntil"`)
+    .bind(now(),now()+90,now(),await digest(token),c.get('account'),now()+180,now(),c.get('workerRun'),now(),now(),now(),c.get('credential'),now()-10,token,
+      c.get('account'),c.get('workerRun'),now(),now()).first<{task:unknown;idleUntil:number}>();
+  return c.json(result);
 });
 browseWorkerRoutes.post('/browse/:id/result',async c=>{
   const result=z.object({claimToken:z.string().length(43),items:z.array(video).max(100),hasNext:z.boolean(),

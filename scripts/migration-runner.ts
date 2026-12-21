@@ -1,6 +1,7 @@
 import type { connect } from '../src/server/database';
 
 type Client=ReturnType<typeof connect>;
+type ReservedClient=Awaited<ReturnType<Client['reserve']>>;
 export type Migration={name:string;sql:string};
 type Options={
   statementTimeoutMs?:number;
@@ -23,6 +24,28 @@ export class MigrationError extends Error {
   }
 }
 
+async function transaction<T>(sql:Client,run:(tx:ReservedClient)=>Promise<T>){
+  // A server-canceled query rejects before its ReadyForQuery frame arrives.
+  // Reserving waits for an idle socket, avoiding postgres.js beginning a
+  // transaction while that socket is still recovering from the earlier error.
+  // With fetch_types disabled, this driver also needs a completed first query
+  // before reserving a newly opened socket. Simple protocol includes the idle
+  // boundary in the await, covering both a cold connection and error recovery.
+  await sql.unsafe('SELECT 1').simple();
+  const tx=await sql.reserve();
+  try{
+    await tx.unsafe('BEGIN').simple();
+    const result=await run(tx);
+    // Simple-protocol transaction boundaries resolve after ReadyForQuery, so a
+    // released connection has finished committing or rolling back completely.
+    await tx.unsafe('COMMIT').simple();
+    return result;
+  }catch(error){
+    try{await tx.unsafe('ROLLBACK').simple();}catch{}
+    throw error;
+  }finally{tx.release();}
+}
+
 export async function migrate(sql:Client,migrations:Migration[],options:Options={}){
   const statementTimeoutMs=options.statementTimeoutMs??60000;
   const lockTimeoutMs=options.lockTimeoutMs??5000;
@@ -38,7 +61,7 @@ export async function migrate(sql:Client,migrations:Migration[],options:Options=
   for(;;){
     let phase='starting the migration transaction';
     try{
-      const applied=await sql.begin(async tx=>{
+      const applied=await transaction(sql,async tx=>{
         phase='configuring transaction timeouts';
         // Transaction-local settings stay with this transaction on Supavisor.
         // They cannot change the role defaults or leak to pooled app requests.
@@ -75,7 +98,7 @@ export async function migrate(sql:Client,migrations:Migration[],options:Options=
       if(!retryable||Date.now()+retryDelayMs>=deadline)throw new MigrationError(phase,code);
       attempt++;
       log('Flow migration retry '+attempt+' after '+phase+' ['+code+']. Waiting for the database.');
-      // sql.begin has rolled back and released its transaction before this wait.
+      // The transaction rolled back and released its socket before this wait.
       await new Promise(resolve=>setTimeout(resolve,retryDelayMs));
     }
   }

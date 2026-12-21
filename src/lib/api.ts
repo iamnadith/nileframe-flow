@@ -33,5 +33,5 @@ export function useResource<T>(path:string,enabled=true,interval=7000) {
   return {data,error,refresh};
 }
 export type Panel={id:string;connection_id:string;name:string;origin:string;role:string;enabled:number};
-export type Job={id:string;asset_id:string;upload_id:string;title:string;reference_code:string;source_url:string;quality:string;panel_id:string;status:string;stage:string;bytes:number;total_bytes:number|null;media_id:string|null;metadata_status?:string;error:string|null;updated_at:number};
+export type Job={id:string;asset_id:string;upload_id:string;title:string;reference_code:string;source_url:string;quality:string;panel_id:string;status:string;stage:string;bytes:number;uploaded_bytes:number;total_bytes:number|null;media_id:string|null;metadata_status?:string;error:string|null;updated_at:number};
 export type Watcher={id:string;name:string;provider:string;category:string;enabled:number;baseline:number;last_scan:number|null;next_scan:number|null;panel_id:string;interval_minutes:number};

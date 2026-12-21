@@ -1,0 +1,122 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile,readdir} from 'node:fs/promises';
+import {connect,database} from '../src/server/database';
+import {app} from '../src/server/index';
+import {digest,now,seal} from '../src/server/security';
+import {transferProgress} from '../src/components/transfer-table';
+import type {Env,Job} from '../src/server/types';
+
+test('upload telemetry is distinct from downloaded bytes and never certifies media readiness',async t=>{
+  assert.ok(process.env.TEST_DATABASE_URL,'Use a disposable PostgreSQL database.');
+  const url=new URL(process.env.TEST_DATABASE_URL),admin=connect(url.href),schema='progress_'+crypto.randomUUID().replaceAll('-','');
+  await admin`CREATE SCHEMA ${admin(schema)}`;
+  url.searchParams.set('search_path',schema);
+  const db=database(url.href,12),migrate=connect(url.href);
+  t.after(async()=>{await db.close();await migrate.end();await admin`DROP SCHEMA ${admin(schema)} CASCADE`;await admin.end();});
+  await migrate`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
+  for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort())
+    await migrate.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
+  const env={DB:db,ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test',NILEFRAME_DASHBOARD_URL:'https://hub.example.test'} as Env;
+  const session='s'.repeat(43),token='w'.repeat(43),installationId=crypto.randomUUID();
+  await db.prepare('INSERT INTO sessions VALUES(?,?)').bind(await digest(session),now()+3600).run();
+  await db.prepare('INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES(?,?,?,?,?,?)')
+    .bind('connection',env.NILEFRAME_DASHBOARD_URL!,'fixture','Fixture',await seal(env,{access_token:'fixture-access'},'connection:connection'),now()+3600).run();
+  await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Panel','https://panel.example.test',?,'admin')").bind(installationId).run();
+  await db.prepare("INSERT INTO accounts(id,login,token,updated_at) VALUES('account','fixture','fixture',?)").bind(now()).run();
+  await db.prepare("INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,'account',?)").bind(await digest(token),now()+3600).run();
+  const call=(path:string,data?:unknown,worker=false,authenticated=true)=>app.request(env.PUBLIC_ORIGIN+'/api'+path,{method:data?'POST':'GET',headers:{origin:env.PUBLIC_ORIGIN,...(data?{'Content-Type':'application/json'}:{}),...(worker?{authorization:'Bearer '+token}:authenticated?{cookie:'__Host-nileframe-flow='+session}:{})},body:data?JSON.stringify(data):undefined},env);
+  const expect=async(response:Response,status:number)=>{const text=await response.text();assert.equal(response.status,status,text);return text?JSON.parse(text):null;};
+  const read=async(id:string)=>{const value=await db.prepare('SELECT * FROM jobs WHERE id=?').bind(id).first<Job>();assert.ok(value);return value;};
+  let job:Job,claim:Job&{claimToken:string};
+  const checkpoint=(input:Record<string,unknown>,current=claim)=>call('/worker/jobs/'+job.id+'/checkpoint',{claimToken:current.claimToken,generation:current.generation,eventId:crypto.randomUUID(),...input},true);
+  await t.test('worker progress is monotonic, bounded, and fenced to one upload generation',async()=>{
+    job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/progress-fixture/',panelId:'panel',title:'Progress fixture'}),201)).job;
+    claim=(await expect(await call('/worker/claim',{workerId:'fixture'},true),200)).job;
+    await expect(await checkpoint({stage:'downloading',bytes:500,totalBytes:1000,uploadedBytes:1}),400);
+    await expect(await checkpoint({stage:'downloaded',bytes:1000,totalBytes:1000,sha256:'a'.repeat(64)}),200);
+    assert.equal((await read(job.id)).uploaded_bytes,0);
+    await expect(await checkpoint({stage:'uploading',uploadedBytes:250}),200);
+    await expect(await checkpoint({stage:'uploading',uploadedBytes:100}),200);
+    assert.equal((await read(job.id)).uploaded_bytes,250);assert.equal((await read(job.id)).bytes,1000);
+    assert.equal(await db.prepare("SELECT count(*) AS n FROM events WHERE job_id=? AND kind='uploading'").bind(job.id).first('n'),1);
+    await expect(await checkpoint({stage:'uploading',uploadedBytes:1001}),400);
+    await expect(await checkpoint({stage:'uploading',totalBytes:200}),400);
+    const old=claim;
+    await db.prepare('UPDATE jobs SET lease_until=? WHERE id=?').bind(now()-1,job.id).run();
+    claim=(await expect(await call('/worker/claim',{workerId:'replacement'},true),200)).job;
+    assert.equal(claim.generation,2);assert.equal(claim.asset_id,old.asset_id);assert.equal(claim.upload_id,old.upload_id);
+    assert.equal((await read(job.id)).uploaded_bytes,0);
+    await expect(await checkpoint({stage:'uploading',uploadedBytes:800},old),409);
+    assert.equal((await read(job.id)).uploaded_bytes,0);
+    await expect(await checkpoint({stage:'uploading',uploadedBytes:500}),200);
+    assert.equal((await read(job.id)).uploaded_bytes,500);
+  });
+  await t.test('full bytes and media completion require separate authoritative receipts',async()=>{
+    const original=globalThis.fetch;
+    let swap=true,remoteStatus='uploaded',processorStatus='processing';
+    globalThis.fetch=async(url,init)=>{
+      assert.equal(String(url),'https://panel.example.test/api/v1/integrations/uploads/'+job.upload_id);
+      assert.equal(new Headers(init?.headers).get('X-Nileframe-Generation'),'2');
+      return Response.json({assetId:swap?crypto.randomUUID():job.asset_id,workId:job.id,uploadId:job.upload_id,installationId,generation:2,declaredSha256:'a'.repeat(64),objectKey:'fixture.mp4',status:remoteStatus,mediaId:'media-fixture',processorStatus});
+    };
+    try{
+      await expect(await checkpoint({stage:'uploaded',objectKey:'fixture.mp4'}),409);
+      assert.equal((await read(job.id)).uploaded_bytes,500);assert.equal((await read(job.id)).stage,'uploading');
+      swap=false;
+      await expect(await checkpoint({stage:'uploaded',objectKey:'fixture.mp4'}),200);
+      let current=await read(job.id);assert.equal(current.uploaded_bytes,1000);assert.equal(current.stage,'uploaded');assert.equal(current.status,'running');assert.equal(current.media_id,null);
+      await expect(await checkpoint({stage:'registered',mediaId:'media-fixture'}),409);
+      remoteStatus='registered';
+      await expect(await checkpoint({stage:'processing',mediaId:'media-fixture'}),200);
+      await expect(await checkpoint({stage:'completed',mediaId:'media-fixture'}),409);
+      processorStatus='ready';
+      await expect(await checkpoint({stage:'completed',mediaId:'media-fixture'}),200);
+      current=await read(job.id);assert.equal(current.status,'completed');assert.equal(current.uploaded_bytes,1000);
+    }finally{globalThis.fetch=original;}
+  });
+  await t.test('browser part acknowledgments are protected, monotonic, and cannot register media',async()=>{
+    const id=crypto.randomUUID(),assetId=crypto.randomUUID(),uploadId=crypto.randomUUID();
+    await db.prepare("INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,panel_id,kind,status,stage,generation,total_bytes,available_at,created_at,updated_at) VALUES(?,?,?,?,'','original','Browser fixture','panel','file','manual_upload','uploading',2,128,?,?,?)")
+      .bind(id,assetId,uploadId,id,now(),now(),now()).run();
+    const path='/uploads/'+id+'/progress';
+    await expect(await call(path,{generation:2,uploadedBytes:32},false,false),401);
+    await expect(await call(path,{generation:2,uploadedBytes:32}),200);
+    await expect(await call(path,{generation:2,uploadedBytes:16}),200);
+    await expect(await call(path,{generation:1,uploadedBytes:128}),409);
+    await expect(await call(path,{generation:2,uploadedBytes:129}),400);
+    await expect(await call(path,{generation:2,uploadedBytes:-1}),400);
+    await expect(await call(path,{generation:2,uploadedBytes:128}),200);
+    const current=await read(id);
+    assert.equal(current.uploaded_bytes,128);assert.equal(current.bytes,0);assert.equal(current.stage,'uploading');assert.equal(current.status,'manual_upload');assert.equal(current.media_id,null);
+    assert.equal(current.asset_id,assetId);assert.equal(current.upload_id,uploadId);
+    await db.prepare("UPDATE jobs SET stage='uploaded',status='queued' WHERE id=?").bind(id).run();
+    await expect(await call(path,{generation:2,uploadedBytes:128}),409);
+  });
+  await t.test('restarting a browser upload clears prior-attempt telemetry and fences the old tab',async()=>{
+    const original=globalThis.fetch;
+    globalThis.fetch=async(url,init)=>{
+      assert.equal(String(url),'https://panel.example.test/api/v1/integrations/uploads');
+      const body=JSON.parse(String(init?.body));
+      return Response.json({assetId:body.assetId,workId:body.workId,uploadId:body.upload.id,declaredSha256:body.sha256,generation:body.generation,installationId,status:'pending',assets:[{parts:1,partSize:128}]});
+    };
+    try{
+      const input={title:'Restart fixture',panelId:'panel',name:'restart.mp4',mime:'video/mp4',size:128,sha256:'b'.repeat(64)};
+      const first=await expect(await call('/uploads',input),200),path='/uploads/'+first.id+'/progress';
+      await expect(await call(path,{generation:first.generation,uploadedBytes:96}),200);
+      const originalJob=await read(first.id),replacement=await expect(await call('/uploads',input),200);
+      assert.equal(replacement.id,first.id);assert.equal(replacement.generation,first.generation+1);
+      const restarted=await read(first.id);assert.equal(restarted.uploaded_bytes,0);assert.equal(restarted.asset_id,originalJob.asset_id);assert.equal(restarted.upload_id,originalJob.upload_id);
+      await expect(await call(path,{generation:first.generation,uploadedBytes:128}),409);
+      assert.equal((await read(first.id)).uploaded_bytes,0);
+    }finally{globalThis.fetch=original;}
+  });
+  await t.test('UI distinguishes each phase instead of showing download bytes as upload success',()=>{
+    const fixture={status:'running',stage:'uploading',bytes:1000,uploaded_bytes:200,total_bytes:1000};
+    assert.deepEqual(transferProgress(fixture),{label:'Uploading',detail:'200 B / 1000 B - 20%',value:20});
+    assert.equal(transferProgress({...fixture,uploaded_bytes:1000}).label,'Confirming upload');
+    assert.equal(transferProgress({...fixture,stage:'processing'}).value,null);
+    assert.equal(transferProgress({...fixture,stage:'completed'}).label,'Syncing metadata');
+    assert.equal(transferProgress({...fixture,status:'completed',stage:'completed'}).label,'Media ready');
+  });
+});

@@ -1,4 +1,4 @@
-import {api} from './api';
+import {api,ApiError} from './api';
 import {referenceCode} from './reference-code';
 
 type Start={id:string;generation:number;status:string;assets:{partSize:number;parts:number}[];partChecksum?:string};
@@ -21,6 +21,7 @@ export async function uploadFile(form:FormData,progress:(label:string)=>void){
   const {parts,partSize}=start.assets[0];
   if(!Number.isSafeInteger(partSize)||partSize<=0||Math.ceil(file.size/partSize)!==parts)throw Error('Invalid part size from Media Panel.');
   const source=[];
+  let lastReport=0;
   for(let number=1;number<=parts;number++){
     progress('Uploading part '+number+' of '+parts);
     const blob=file.slice((number-1)*partSize,number*partSize);
@@ -40,6 +41,18 @@ export async function uploadFile(form:FormData,progress:(label:string)=>void){
       const etag=response.headers.get('etag')?.replaceAll('"','');
       if(!etag)throw Error('Expose ETag in storage CORS settings to finish multipart uploads.');
       source.push({partNumber:number,etag});
+    }
+    const acknowledged=Math.min(number*partSize,file.size);
+    progress('Uploaded '+Math.round(acknowledged*100/file.size)+'% · part '+number+' of '+parts);
+    if(number===parts||Date.now()-lastReport>=2000){
+      lastReport=Date.now();
+      try{
+        await api(path+'/progress',{generation:start.generation,uploadedBytes:acknowledged});
+      }catch(error){
+        // Progress is telemetry. The final receipt still confirms the upload;
+        // stale generations and expired browser sessions must stop immediately.
+        if(error instanceof ApiError&&error.status>=400&&error.status<500)throw error;
+      }
     }
   }
   progress('Confirming upload…');

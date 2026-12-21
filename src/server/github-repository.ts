@@ -1,9 +1,9 @@
 import { HTTPException } from 'hono/http-exception';
-import { github,conflict,source,sourceId,type Account } from './github-oauth';
+import { github,conflict,source,sourceId,type Account,type GitHubRepository,type GitHubContent } from './github-oauth';
 import type { Env } from './types';
 import { digest,now,random } from './security';
 
-function validate(account:Account,repo:any,requireFork:boolean){
+function validate(account:Account,repo:GitHubRepository|null|undefined,requireFork:boolean):asserts repo is GitHubRepository{
   if(!repo||String(repo.id)===sourceId||repo.archived||repo.disabled||
     String(repo.owner?.id)!==account.github_id||repo.owner.login.toLowerCase()!==account.login.toLowerCase()||
     (account.repository_id&&String(repo.id)!==account.repository_id)||
@@ -13,37 +13,37 @@ function validate(account:Account,repo:any,requireFork:boolean){
     conflict('Unsupported GitHub repository or branch name.');
 }
 export async function resolveWorker(env:Env,a:Account){
-  const root=await github(env,a,'/repos/'+source);
+  const root=await github<GitHubRepository>(env,a,'/repos/'+source);
   if(String(root.id)!==sourceId||root.private||root.fork)conflict('The Flow source identity changed.');
   const owner=String(root.owner.id)===a.github_id;
-  let repo;
+  let repo:GitHubRepository|null|undefined;
   if(a.repository_id){
     // This route follows the numeric identity even after a rename.
-    repo=await github(env,a,'/repositories/'+a.repository_id);
+    repo=await github<GitHubRepository>(env,a,'/repositories/'+a.repository_id);
     validate(a,repo,a.visibility==='public');
   }else{
     const name='nileframe-flow-worker-'+(await digest(env.PUBLIC_ORIGIN)).slice(0,8);
     if(owner){
       const existing=await github(env,a,'/repos/'+a.login+'/'+name,'GET',undefined,true);
       if(existing)conflict('That name is already in use. Flow will not adopt an unrelated private repository.');
-      repo=await github(env,a,'/user/repos','POST',{name,private:true,auto_init:true});
+      repo=await github<GitHubRepository>(env,a,'/user/repos','POST',{name,private:true,auto_init:true});
     }else{
       // Scan the source network, including forks whose owners changed the name.
       let page=1;
       for(;;page++){
-        const list=await github(env,a,'/repos/'+source+'/forks?per_page=100&page='+page+'&sort=oldest');
-        repo=list.find((item:any)=>String(item.owner.id)===a.github_id);
+        const list=await github<GitHubRepository[]>(env,a,'/repos/'+source+'/forks?per_page=100&page='+page+'&sort=oldest');
+        repo=list.find(item=>String(item.owner.id)===a.github_id);
         if(repo||list.length<100)break;
         if(page>=30)conflict('Incomplete fork scan. Provisioning stopped before creating another repository.');
       }
       if(!repo){
         const taken=await github(env,a,'/repos/'+a.login+'/'+name,'GET',undefined,true);
-        repo=await github(env,a,'/repos/'+source+'/forks','POST',{name:taken?name+'-'+a.id.slice(0,6):name,default_branch_only:true});
+        repo=await github<GitHubRepository>(env,a,'/repos/'+source+'/forks','POST',{name:taken?name+'-'+a.id.slice(0,6):name,default_branch_only:true});
       }
       if(String(repo.owner?.id)!==a.github_id||String(repo.id)===sourceId)conflict('Unexpected fork owner.');
       const id=repo.id;
       for(let attempt=0;attempt<5;attempt++){
-        repo=await github(env,a,'/repositories/'+id,'GET',undefined,true);
+        repo=await github<GitHubRepository>(env,a,'/repositories/'+id,'GET',undefined,true);
         if(repo?.source||repo?.parent)break;
         await new Promise(resolve=>setTimeout(resolve,1000));
       }
@@ -51,7 +51,7 @@ export async function resolveWorker(env:Env,a:Account){
     }
     validate(a,repo,!owner);
   }
-  const marker=await github(env,a,'/repos/'+repo.full_name+'/contents/nileframe-flow-worker.json','GET',undefined,true);
+  const marker=await github<GitHubContent>(env,a,'/repos/'+repo.full_name+'/contents/nileframe-flow-worker.json','GET',undefined,true);
   if(marker){
     const entry=JSON.parse(atob(marker.content.replaceAll('\n','')));
     if(entry.project!=='nileframe-flow'||entry.flowOrigin!==env.PUBLIC_ORIGIN||entry.accountId!==a.id)

@@ -6,7 +6,7 @@ assert.ok(origin&&/^http:\/\/127\.0\.0\.1:\d+$/.test(origin),'Requires an isolat
 const {chromium}=createRequire(new URL('../.runtime/browser-tests/package.json',import.meta.url))('playwright-core');
 const browser=await chromium.launch({channel:'chrome',headless:true});
 const job={id:'11111111-1111-4111-8111-111111111111',asset_id:'22222222-2222-4222-8222-222222222222',upload_id:'33333333-3333-4333-8333-333333333333',title:'Sample transfer',reference_code:'ABC-001',source_url:'https://source.example.test/sample/',quality:'highest',panel_id:'fixture-panel',status:'blocked',stage:'queued',bytes:0,total_bytes:null,media_id:null,metadata_status:'approved',error:'panel_approval_required',updated_at:1};
-const actor={id:'provider-actor-17',kind:'performer',provider:'javdb',sourceId:'17',name:'Midori Aoi',originalName:'アオイミドリ',aliases:['アオイミドリ','Midori Aoi'],movieCount:1};
+const actor={id:'provider-actor-17',kind:'performer',provider:'javdb',sourceId:'17',name:'Midori Aoi',originalName:'アオイミドリ',aliases:['アオイミドリ','Midori Aoi'],movieCount:1,nameProvenance:{provider:'javtrailers',sourceId:'fixture-cast',sourceUrl:'https://javtrailers.com/casts/fixture-cast',fetchedAt:'2026-12-20T00:00:00Z'}};
 const studio={id:'provider-studio-20',kind:'studio',provider:'javdb',sourceId:'20',name:'Sample Studio',aliases:[],movieCount:1};
 const original={title:'サンプル',performers:['アオイミドリ'],studio:'サンプルスタジオ'};
 const presentation={language:'en',formatVersion:2,originalLanguage:'ja',original,translatedFields:['performers','studio'],untranslatedFields:['title'],notes:[]};
@@ -85,6 +85,7 @@ try{
   await page.getByRole('button',{name:actor.name,exact:true}).first().click();
   const details=page.getByRole('dialog');
   await details.getByRole('heading',{name:actor.name,exact:true}).waitFor();
+  assert.equal(await details.getByRole('link',{name:'English name source',exact:true}).getAttribute('href'),actor.nameProvenance.sourceUrl);
   await details.getByText(actor.provider+' / '+actor.sourceId,{exact:true}).waitFor();
   assert.equal(await details.getByText(actor.aliases.join(', '),{exact:true}).isVisible(),false);
   await details.getByText('Original names and aliases',{exact:true}).click();

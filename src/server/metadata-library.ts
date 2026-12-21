@@ -6,8 +6,8 @@ import {digest,now} from './security';
 import type {ContextEnv,Env} from './types';
 
 const kinds=['performer','studio','series','tag','director','label'] as const;
-const providers=['javbus','javdb','javlibrary','dmm','r18','r18dev','manual'] as const;
-const sourceHosts:Record<string,string[]>={javbus:['javbus.com'],javdb:['javdb.com'],javlibrary:['javlibrary.com'],dmm:['dmm.co.jp','dmm.com'],r18:['r18.com'],r18dev:['r18.dev'],manual:[]};
+const providers=['javbus','javdb','javlibrary','libredmm','javtrailers','dmm','r18','r18dev','manual'] as const;
+const sourceHosts:Record<string,string[]>={javbus:['javbus.com'],javdb:['javdb.com'],javlibrary:['javlibrary.com'],libredmm:['libredmm.com'],javtrailers:['javtrailers.com'],dmm:['dmm.co.jp','dmm.com'],r18:['r18.com'],r18dev:['r18.dev'],manual:[]};
 const entityInput=z.object({kind:z.enum(kinds),provider:z.enum(providers),sourceId:z.string().trim().min(1).max(255),
   name:z.string().trim().min(1).max(255),originalName:z.string().trim().max(255).optional(),aliases:z.array(z.string().trim().min(1).max(255)).max(30).default([]),
   sourceUrl:z.string().max(2048).optional(),imageUrl:z.string().max(2048).optional()});
@@ -33,6 +33,115 @@ function sourceURL(provider:string,value:string|undefined){
 }
 function text(value:unknown,max=255){return typeof value==='string'?value.trim().slice(0,max):'';}
 function nonLatin(value:string){return [...value].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character));}
+function factualTitle(value:unknown,referenceCode:string,project:Record<string,unknown>,sourceTitle?:unknown){
+  const title=text(value),code=normalizeReferenceCode(referenceCode);
+  if(title&&normalizeReferenceCode(title)!==code)return title;
+  const presentation=project.presentation as {original?:{title?:unknown};notes?:unknown[]}|undefined;
+  const original=text(project.originalTitle??presentation?.original?.title??(project.original as {title?:unknown}|undefined)?.title);
+  const edition=Array.isArray(presentation?.notes)&&presentation.notes.some(note=>typeof note==='string'&&/physical edition|edition_specific_title/i.test(note));
+  for(const candidate of [edition?'':original,text(sourceTitle)])
+    if(candidate&&normalizeReferenceCode(candidate)!==code&&!/limited edition|photo set|生写真|アクリル|パンティセット/i.test(candidate))return candidate;
+  return '';
+}
+const projectFields=['referenceCode','contentId','releaseDate','runtime','duration','durationMinutes','language','originalTitle','sourceTitle','englishTitle','englishTitleSource','titleTranslationStatus','studio','director','directors','series','label','publisher','performers','categories','tags','genres','releaseYear','englishTitleVerified','locale'] as const;
+const imageFields=['posterUrl','coverUrl','thumbnailUrl','fanartUrl','bannerUrl'] as const;
+function boundedValue(value:unknown,depth=0):unknown{
+  if(depth>4)return undefined;
+  if(typeof value==='string')return value.slice(0,2048);
+  if(typeof value==='number')return Number.isFinite(value)?value:undefined;
+  if(typeof value==='boolean'||value===null)return value;
+  if(Array.isArray(value))return value.slice(0,100).map(item=>boundedValue(item,depth+1)).filter(item=>item!==undefined);
+  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).slice(0,50).filter(([key])=>!['__proto__','constructor','prototype'].includes(key)).map(([key,item])=>[key.slice(0,100),boundedValue(item,depth+1)]).filter(([,item])=>item!==undefined));
+}
+function projectRecord(project:Record<string,unknown>){
+  const output:Record<string,unknown>={};
+  for(const key of projectFields)if(project[key]!==undefined)output[key]=boundedValue(project[key]);
+  for(const key of imageFields){const url=publicURL(text(project[key],2048));if(url)output[key]=url;}
+  if(project.artwork&&typeof project.artwork==='object'&&!Array.isArray(project.artwork)){
+    const artwork=Object.fromEntries(Object.entries(project.artwork).slice(0,20).flatMap(([key,value])=>{
+      const url=publicURL(text(value,2048));return url?[[key.slice(0,100),url]]:[];
+    }));
+    if(Object.keys(artwork).length)output.artwork=artwork;
+  }
+  for(const key of ['original','originals','presentation'])if(project[key]!==undefined)output[key]=boundedValue(project[key]);
+  if(project.completeness&&typeof project.completeness==='object'&&!Array.isArray(project.completeness)){
+    output.completeness=Object.fromEntries(['availableFields','missingFields','englishFields','partialEnglishFields'].map(key=>{
+      const value=(project.completeness as Record<string,unknown>)[key];
+      return [key,Array.isArray(value)?value.filter(item=>typeof item==='string').slice(0,40).map(item=>item.slice(0,80)):[]];
+    }));
+  }
+  if(project.fieldProvenance&&typeof project.fieldProvenance==='object'&&!Array.isArray(project.fieldProvenance)){
+    const allowed=new Set<string>([...projectFields,'title','performers','categories','tags']);
+    output.fieldProvenance=Object.fromEntries(Object.entries(project.fieldProvenance).filter(([field])=>allowed.has(field)).flatMap(([field,value])=>{
+      if(!value||typeof value!=='object'||Array.isArray(value))return [];
+      const source=value as Record<string,unknown>,provider=text(source.provider,100);
+      if(!providers.includes(provider as typeof providers[number]))return [];
+      const url=sourceURL(provider,text(source.sourceUrl,2048));
+      return [[field,{provider,referenceCode:text(source.referenceCode),fetchedAt:text(source.fetchedAt,64),...(url?{sourceUrl:url}:{})}]];
+    }));
+  }
+  if(Array.isArray(project.performerLookups)){
+    output.performerLookups=project.performerLookups.slice(0,100).flatMap(value=>{
+      if(!value||typeof value!=='object'||Array.isArray(value))return [];
+      const record=value as Record<string,unknown>,provider=text(record.provider,100);
+      if(provider!=='javtrailers')return [];
+      const url=sourceURL(provider,text(record.sourceUrl,2048));
+      return [{provider,sourceId:text(record.sourceId),status:record.status==='verified'&&url?'verified':'unavailable',
+        ...(url?{name:text(record.name),originalName:text(record.originalName),sourceUrl:url,fetchedAt:text(record.fetchedAt,64)}:{})}];
+    });
+  }
+  if(Array.isArray(project.entities)){
+    output.entityNameProvenance=project.entities.slice(0,200).flatMap(value=>{
+      const parsed=entityInput.safeParse(value);
+      if(!parsed.success||!value||typeof value!=='object')return [];
+      const proof=(value as Record<string,unknown>).nameProvenance;
+      if(!proof||typeof proof!=='object'||Array.isArray(proof))return [];
+      const record=proof as Record<string,unknown>;
+      if(record.provider!=='javtrailers')return [];
+      const url=sourceURL('javtrailers',text(record.sourceUrl,2048));
+      if(!url)return [];
+      return [{kind:parsed.data.kind,provider:parsed.data.provider,sourceId:parsed.data.sourceId,name:parsed.data.name,
+        nameProvenance:{provider:'javtrailers',sourceId:text(record.sourceId),sourceUrl:url,fetchedAt:text(record.fetchedAt,64)}}];
+    });
+  }
+  if(project.providerData&&typeof project.providerData==='object'&&!Array.isArray(project.providerData)){
+    output.providerData=Object.fromEntries(Object.entries(project.providerData).filter(([provider])=>providers.includes(provider as typeof providers[number])).slice(0,8)
+      .map(([provider,value])=>[provider,value&&typeof value==='object'&&!Array.isArray(value)?Object.fromEntries(projectFields.filter(key=>key in value).map(key=>[key,boundedValue((value as Record<string,unknown>)[key])])):{}]));
+  }
+  return output;
+}
+function entityResponse(entity:Record<string,unknown>){
+  const {_displayPriority:priority,...value}=entity;
+  const name=text(value.name),original=text(value.originalName),kind=text(value.kind),sourceId=text(value.sourceId),id=text(value.id);
+  const prefix=kind[0]?.toUpperCase()+kind.slice(1)+' ';
+  const legacyPlaceholder=Number(priority)===0&&original&&[prefix+sourceId,prefix+id.slice(0,8)].includes(name);
+  const displayName=legacyPlaceholder?original:name;
+  return {...value,name:displayName,englishAvailable:!nonLatin(displayName),displayLanguage:nonLatin(displayName)?'original':'en'};
+}
+function movieResponse(movie:Record<string,unknown>){
+  const {_sourceTitle,...value}=movie;
+  const project=movie.projectData&&typeof movie.projectData==='object'?movie.projectData as Record<string,unknown>:{};
+  const title=factualTitle(movie.title,text(movie.referenceCode),project,_sourceTitle);
+  const presentation=project.presentation as {untranslatedFields?:unknown[]}|undefined;
+  const englishTitleAvailable=!!title&&!nonLatin(title)&&!presentation?.untranslatedFields?.includes('title');
+  return {...value,title,titleAvailable:!!title,englishTitleAvailable,titleLanguage:!title?null:nonLatin(title)?'original':'en',performers:Array.isArray(movie.performers)?movie.performers.map(entity=>entityResponse(entity)):[],
+    ...(movie.studio&&typeof movie.studio==='object'?{studio:entityResponse(movie.studio as Record<string,unknown>)}:{})};
+}
+function entityWithNameSource(entity:Record<string,unknown>,projects:unknown[]){
+  for(const project of projects){
+    if(!project||typeof project!=='object'||Array.isArray(project))continue;
+    const records=(project as Record<string,unknown>).entityNameProvenance;
+    if(!Array.isArray(records))continue;
+    for(const value of records){
+      if(!value||typeof value!=='object'||value.kind!==entity.kind||value.provider!==entity.provider||value.sourceId!==entity.sourceId||value.name!==entity.name)continue;
+      const proof=value.nameProvenance;
+      if(!proof||typeof proof!=='object'||proof.provider!=='javtrailers')continue;
+      const url=sourceURL('javtrailers',text(proof.sourceUrl,2048));
+      if(url)return entityResponse({...entity,nameProvenance:{provider:'javtrailers',sourceId:text(proof.sourceId),sourceUrl:url,fetchedAt:text(proof.fetchedAt,64)}});
+    }
+  }
+  return entityResponse(entity);
+}
 function approvedEntity(entity:z.infer<typeof entityInput>,metadata:Metadata){
   const patch=metadata.patch??{},project=metadata.projectData??{};
   const values=entity.kind==='performer'?patch.performers:entity.kind==='studio'?patch.studio:
@@ -67,13 +176,12 @@ export async function indexMetadata(env:Env,jobId:string,metadata?:Metadata,expe
   const reference=/^[A-Z0-9][A-Z0-9-]{1,254}$/.test(code)?code:null;
   const project=canonical.projectData??{},presentation=(canonical.presentation??project.presentation??{}) as Record<string,unknown>;
   const declaredPriority=presentation.language==='en'&&Number(presentation.formatVersion)>=2?2:0;
-  const proposedTitle=text(presentation.title??project.englishTitle??project.titleEnglish??canonical.patch?.title)||job.title;
-  const title=nonLatin(proposedTitle)?reference??'Untitled media':proposedTitle;
-  const priority=nonLatin(proposedTitle)?0:declaredPriority;
-  const projectData:Record<string,unknown>={};
-  for(const key of ['releaseDate','runtime','duration','durationMinutes','language','originalTitle','englishTitle','original','presentation'])if(project[key]!==undefined)projectData[key]=project[key];
+  const proposedTitle=text(canonical.patch?.title??presentation.title??project.englishTitle??project.titleEnglish)||job.title;
+  const title=factualTitle(proposedTitle,job.reference_code,project,job.title);
+  const priority=!title?0:nonLatin(title)?1:Math.max(1,declaredPriority);
+  const projectData=projectRecord(project);
   if(projectData.duration===undefined&&typeof project.durationMinutes==='number')projectData.duration=project.durationMinutes;
-  if(title!==proposedTitle&&!projectData.originalTitle)projectData.originalTitle=proposedTitle;
+  if(nonLatin(proposedTitle)&&!projectData.originalTitle)projectData.originalTitle=proposedTitle;
   const entities=new Map<string,z.infer<typeof entityInput>&{id:string;source_url:string|null;image_url:string|null;display_priority:number}>();
   const incoming=Array.isArray(project.entities)?project.entities.slice(0,200):[];
   for(const raw of incoming){
@@ -84,14 +192,13 @@ export async function indexMetadata(env:Env,jobId:string,metadata?:Metadata,expe
     const source_url=sourceURL(entity.provider,entity.sourceUrl);
     if(entity.sourceUrl&&!source_url)continue;
     const id=await digest(JSON.stringify([entity.kind,entity.provider,entity.sourceId]));
-    const displayName=nonLatin(entity.name)?entity.kind[0].toUpperCase()+entity.kind.slice(1)+' '+(/^[a-z0-9_.-]{1,60}$/i.test(entity.sourceId)?entity.sourceId:id.slice(0,8)):entity.name;
-    entities.set(id,{...entity,id,name:displayName,originalName:entity.originalName||(displayName!==entity.name?entity.name:undefined),source_url,image_url:publicURL(entity.imageUrl),display_priority:nonLatin(entity.name)?0:declaredPriority,aliases:[...new Set([...entity.aliases,entity.name,...(entity.originalName?[entity.originalName]:[])])]});
+    entities.set(id,{...entity,id,name:entity.name,originalName:entity.originalName||(nonLatin(entity.name)?entity.name:undefined),source_url,image_url:publicURL(entity.imageUrl),display_priority:nonLatin(entity.name)?0:declaredPriority,aliases:[...new Set([...entity.aliases,entity.name,...(entity.originalName?[entity.originalName]:[])])]});
   }
   const rows=JSON.stringify([...entities.values()].sort((a,b)=>a.id.localeCompare(b.id))
     .map(entity=>({...entity,aliases:[...entity.aliases].sort()})));
   const fence='EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata_version=? AND metadata=?)';
   const args=[job.id,job.metadata_version,job.metadata] as const;
-  const signature=await digest(stable([job.metadata,job.reference_code,job.media_id]));
+  const signature='library-v2:'+await digest(stable([job.metadata,job.reference_code,job.media_id]));
   const statements=[env.DB.prepare('SELECT id FROM jobs WHERE id=? AND metadata_version=? AND metadata=? FOR UPDATE').bind(...args)];
   if(entities.size)statements.push(env.DB.prepare(`SELECT pg_advisory_xact_lock(hashtextextended('nileframe-library-entity:'||ordered.id,217500354))
     FROM (SELECT id FROM jsonb_to_recordset(CAST(? AS text)::jsonb) AS input(id text) WHERE ${fence} ORDER BY id) ordered`)
@@ -99,7 +206,7 @@ export async function indexMetadata(env:Env,jobId:string,metadata?:Metadata,expe
   if(reference)statements.push(env.DB.prepare(`INSERT INTO library_movies(reference_code,title,patch,project_data,provenance,display_priority,updated_at)
     SELECT ?,?,CAST(? AS text)::jsonb,CAST(? AS text)::jsonb,CAST(? AS text)::jsonb,?,? WHERE ${fence} ON CONFLICT(reference_code) DO UPDATE SET
     title=excluded.title,patch=excluded.patch,project_data=excluded.project_data,provenance=excluded.provenance,display_priority=excluded.display_priority,updated_at=excluded.updated_at
-    WHERE excluded.display_priority>=library_movies.display_priority`)
+    WHERE excluded.title<>'' AND (excluded.display_priority>=library_movies.display_priority OR library_movies.title=library_movies.reference_code)`)
     .bind(reference,title,JSON.stringify(canonical.patch??{}),JSON.stringify(projectData),JSON.stringify(canonical.provenance??{}),priority,now(),...args));
   statements.push(env.DB.prepare(`INSERT INTO library_assets(asset_id,job_id,upload_id,panel_id,media_id,reference_code,indexed_version,signature,created_at,updated_at)
     SELECT ?,?,?,?,?,?,?,?,?,? WHERE ${fence} ON CONFLICT(asset_id) DO UPDATE SET
@@ -127,7 +234,7 @@ export async function indexMetadata(env:Env,jobId:string,metadata?:Metadata,expe
 export async function indexPendingMetadata(env:Env,limit=25){
   let rows:{id:string}[];
   try{rows=(await env.DB.prepare(`SELECT j.id FROM jobs j LEFT JOIN library_assets a ON a.job_id=j.id
-    WHERE ${approved} AND (a.job_id IS NULL OR a.indexed_version<>j.metadata_version OR a.media_id IS DISTINCT FROM j.media_id)
+    WHERE ${approved} AND (a.job_id IS NULL OR a.indexed_version<>j.metadata_version OR a.media_id IS DISTINCT FROM j.media_id OR a.signature NOT LIKE 'library-v2:%')
     ORDER BY j.updated_at,j.id LIMIT ?`).bind(Math.min(100,Math.max(1,Math.floor(limit)))).all<{id:string}>()).results;}
   catch{console.warn('Library maintenance could not read pending records.');return {indexed:0,failed:1};}
   let indexed=0,failed=0;
@@ -139,13 +246,14 @@ export async function indexPendingMetadata(env:Env,limit=25){
 const assetsSQL=`SELECT j.id AS "jobId",a.asset_id AS "assetId",a.upload_id AS "uploadId",j.media_id AS "mediaId",a.panel_id AS "panelId",j.status,
   j.metadata_status AS "metadataStatus",j.title,j.created_at AS "createdAt",j.metadata_version AS "metadataVersion",a.indexed_version AS "indexedVersion"
   FROM library_assets a JOIN jobs j ON j.id=a.job_id AND ${valid}`;
-const entityBrief=`jsonb_build_object('id',e.id,'kind',e.kind,'provider',e.provider,'sourceId',e.source_id,'name',e.name,'originalName',e.original_name)`;
+const entityBrief=`jsonb_build_object('id',e.id,'kind',e.kind,'provider',e.provider,'sourceId',e.source_id,'name',e.name,'originalName',e.original_name,'_displayPriority',e.display_priority)`;
 const moviesSQL=`SELECT m.reference_code AS "referenceCode",m.title,m.patch,m.project_data AS "projectData",
+  (SELECT j.title FROM library_assets a JOIN jobs j ON j.id=a.job_id AND ${valid} WHERE a.reference_code=m.reference_code ORDER BY j.updated_at DESC,j.id LIMIT 1) AS "_sourceTitle",
   coalesce((SELECT jsonb_agg(${entityBrief} ORDER BY e.name,e.id) FROM library_movie_entities l JOIN library_entities e ON e.id=l.entity_id WHERE l.reference_code=m.reference_code AND e.kind='performer'),'[]') AS performers,
   (SELECT ${entityBrief} FROM library_movie_entities l JOIN library_entities e ON e.id=l.entity_id WHERE l.reference_code=m.reference_code AND e.kind='studio' ORDER BY e.display_priority DESC,e.name,e.id LIMIT 1) AS studio,
   (SELECT count(*) FROM library_assets a JOIN jobs j ON j.id=a.job_id AND ${valid} WHERE a.reference_code=m.reference_code) AS "assetCount"
   FROM library_movies m`;
-const entitiesSQL=`SELECT e.id,e.kind,e.provider,e.source_id AS "sourceId",e.name,e.original_name AS "originalName",e.source_url AS "sourceUrl",e.image_url AS "imageUrl",
+const entitiesSQL=`SELECT e.id,e.kind,e.provider,e.source_id AS "sourceId",e.name,e.original_name AS "originalName",e.source_url AS "sourceUrl",e.image_url AS "imageUrl",e.display_priority AS "_displayPriority",
   coalesce((SELECT jsonb_agg(alias ORDER BY alias) FROM library_entity_aliases WHERE entity_id=e.id),'[]') AS aliases,
   (SELECT count(DISTINCT reference_code) FROM library_movie_entities WHERE entity_id=e.id) AS "movieCount" FROM library_entities e`;
 const entitySearch="(?='' OR strpos(lower(e.name),lower(?))>0 OR strpos(lower(coalesce(e.original_name,'')),lower(?))>0 OR EXISTS(SELECT 1 FROM library_entity_aliases x WHERE x.entity_id=e.id AND strpos(lower(x.alias),lower(?))>0))";
@@ -166,7 +274,7 @@ metadataLibraryRoutes.get('/library',async c=>{
     c.env.DB.prepare(entitiesSQL+` WHERE ${entitySearch} AND (?::text IS NULL OR e.kind=?) AND EXISTS(SELECT 1 FROM library_asset_entities l JOIN library_assets a ON a.asset_id=l.asset_id JOIN jobs j ON j.id=a.job_id AND ${valid} WHERE l.entity_id=e.id)
       ORDER BY e.name,e.id LIMIT 25 OFFSET ?`).bind(q,q,q,q,kind??null,kind??null,page*24),
   ]);
-  return c.json({counts:counts.results[0],movies:movies.results.slice(0,24),entities:entities.results.slice(0,24),hasMore:movies.results.length>24||entities.results.length>24});
+  return c.json({counts:counts.results[0],movies:movies.results.slice(0,24).map(movieResponse),entities:entities.results.slice(0,24).map(entityResponse),hasMore:movies.results.length>24||entities.results.length>24});
 });
 metadataLibraryRoutes.get('/library/entities/:id',async c=>{
   const entity=await c.env.DB.prepare(entitiesSQL+' WHERE e.id=?').bind(c.req.param('id')).first();
@@ -175,7 +283,7 @@ metadataLibraryRoutes.get('/library/entities/:id',async c=>{
     c.env.DB.prepare(moviesSQL+' WHERE m.reference_code IN(SELECT reference_code FROM library_movie_entities WHERE entity_id=?) ORDER BY m.reference_code LIMIT 200').bind(c.req.param('id')),
     c.env.DB.prepare(assetsSQL+' WHERE a.asset_id IN(SELECT asset_id FROM library_asset_entities WHERE entity_id=?) ORDER BY j.created_at DESC LIMIT 200').bind(c.req.param('id')),
   ]);
-  return c.json({entity,movies:movies.results,assets:assets.results});
+  return c.json({entity:entityWithNameSource(entity,movies.results.map(movie=>movie.projectData)),movies:movies.results.map(movieResponse),assets:assets.results});
 });
 metadataLibraryRoutes.get('/library/movies/:code',async c=>{
   const code=normalizeReferenceCode(c.req.param('code'));
@@ -185,5 +293,5 @@ metadataLibraryRoutes.get('/library/movies/:code',async c=>{
     c.env.DB.prepare(entitiesSQL+' WHERE e.id IN(SELECT entity_id FROM library_movie_entities WHERE reference_code=?) ORDER BY e.kind,e.name,e.id').bind(code),
     c.env.DB.prepare(assetsSQL+' WHERE a.reference_code=? ORDER BY j.created_at DESC LIMIT 200').bind(code),
   ]);
-  return c.json({movie,entities:entities.results,assets:assets.results});
+  return c.json({movie:movieResponse(movie),entities:entities.results.map(entity=>entityWithNameSource(entity,[movie.projectData])),assets:assets.results});
 });

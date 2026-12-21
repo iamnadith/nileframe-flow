@@ -25,6 +25,7 @@ try{
     else if(path==='/jobs'&&request.method()==='GET')json={jobs:[]};
     else if(path==='/jobs'){jobCalls.push(request.postDataJSON());json={id:'fixture-job'};}
     else if(path==='/panels/'+panel.id+'/authorize')json=await authorize();
+    else if(path==='/browse/runner')json={state:'running',idleSeconds:3600,canStart:true};
     else if(path==='/browse/catalog')json={sites:[{id:'JableTV',name:'Sample site',groups:[{id:'main',name:'Browse',targets:[{id:'latest',name:'Latest'}]}]}],workerReady:true};
     else if(path==='/browse/pages')json={page:{provider:'JableTV',category:'latest',query:'',page:1,offset:0,id:'fixture-page',status:'ready',items:[{id:'fixture-video',url:'https://jable.tv/videos/abc-001/',title:'Safe fixture item',thumbnail:'',duration:'02:00',referenceCode:'ABC-001'}],hasNext:false,nextOffset:null,error:null,updatedAt:1}};
     else if(path==='/browse/transfers'){browseCalls.push(request.postDataJSON());json={jobs:[{id:'unexpected-job'}]};}

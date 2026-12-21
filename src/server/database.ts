@@ -72,11 +72,25 @@ export function database(url:string,max=1,options:{queryTimeoutMs?:number;transa
     prepare:(query:string)=>new Statement(execute,query),
     batch:(statements:Statement[])=>{
       const owner=sql;
-      return bounded(owner.begin(async tx=>{
-      const results=[];
-      for(const statement of statements)results.push(await statement.execute(tx));
-      return results;
-      }),owner,transactionTimeout);
+      return bounded((async()=>{
+        // reserve waits for ReadyForQuery after a previous statement error.
+        // A subsequent begin() can otherwise race that driver state when
+        // max_pipeline is one behind a transaction pooler.
+        // Warm a new socket as well: postgres 3.4.7 does not resolve a cold
+        // reserve with fetch_types disabled until a normal query has run.
+        await owner.unsafe('SELECT 1').simple();
+        const tx=await owner.reserve();
+        try{
+          await tx.unsafe('BEGIN').simple();
+          const results=[];
+          for(const statement of statements)results.push(await statement.execute(tx));
+          await tx.unsafe('COMMIT').simple();
+          return results;
+        }catch(error){
+          await tx.unsafe('ROLLBACK').simple().catch(()=>{});
+          throw error;
+        }finally{tx.release();}
+      })(),owner,transactionTimeout);
     },
     close:()=>{closed=true;return sql.end({timeout:1});}
   };

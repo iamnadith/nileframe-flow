@@ -7,7 +7,7 @@ import type { ContextEnv, Env } from './types';
 import {provision} from './github-provisioning';
 
 const jwks=createRemoteJWKSet(new URL('https://token.actions.githubusercontent.com/.well-known/jwks'));
-import {callback,configured,connectGitHub,github,type Account} from './github-oauth';
+import {callback,configured,connectGitHub,github,type Account,type GitHubRun} from './github-oauth';
 import {pool} from './github-pool';
 import {maintain} from './maintenance';
 import {removeAccount,removedRuns} from './github-removal';
@@ -61,11 +61,11 @@ export async function exchangeRunner(env:Env,raw:unknown){
     await pool(env,'auto');
     return {scheduled:true};
   }
-  const run=await github(env,account,'/repos/'+account.repository+'/actions/runs/'+payload.run_id);
+  const run=await github<GitHubRun>(env,account,'/repos/'+account.repository+'/actions/runs/'+payload.run_id);
   const match=/^Flow ([0-9a-f-]{36})$/.exec(run.display_title??'');
   const confirmed=match&&await env.DB.prepare(`UPDATE dispatches SET state='observed',run_id=?,updated_at=? WHERE id=? AND account_id=? AND
-    (run_id IS NULL OR run_id=?) AND state IN ('dispatching','dispatched','observed','uncertain') RETURNING id`)
-    .bind(String(payload.run_id),now(),match[1],account.id,String(payload.run_id)).first();
+    (run_id IS NULL OR run_id=?) AND state IN ('dispatching','dispatched','observed','uncertain') RETURNING id,purpose`)
+    .bind(String(payload.run_id),now(),match[1],account.id,String(payload.run_id)).first<{id:string;purpose:'browse'|'transfer'}>();
   if(!confirmed||!['queued','requested','waiting','pending','in_progress'].includes(run.status)||run.run_attempt!==1)
     throw new HTTPException(403,{message:'Only a current Flow dispatch can claim work.'});
   const token=random();
@@ -75,11 +75,11 @@ export async function exchangeRunner(env:Env,raw:unknown){
       SELECT DISTINCT w.run_id,w.account_id FROM worker_credentials w
       JOIN dispatches d ON d.run_id=w.run_id AND d.account_id=w.account_id
       WHERE w.expires_at>? AND d.state='observed' AND w.run_id<>?
-    ) INSERT INTO worker_credentials(hash,account_id,expires_at,run_id)
-      SELECT ?,id,?,? FROM accounts WHERE id=? AND enabled=1 AND state='ready'
+    ) INSERT INTO worker_credentials(hash,account_id,expires_at,run_id,purpose,last_seen,last_activity)
+      SELECT ?,id,?,?,?,?,? FROM accounts WHERE id=? AND enabled=1 AND state='ready'
       AND (SELECT count(*) FROM active)<5 AND (SELECT count(*) FROM active WHERE account_id=?)<max_workers`)
-      .bind(now(),String(payload.run_id),await digest(token),now()+3600,String(payload.run_id),account.id,account.id)
+      .bind(now(),String(payload.run_id),await digest(token),now()+21600,String(payload.run_id),confirmed.purpose,0,0,account.id,account.id)
   ]);
   if(!issued.meta.changes)throw new HTTPException(409,{message:'Worker capacity changed.'});
-  return {token,expiresIn:3600};
+  return {token,expiresIn:21600,purpose:confirmed.purpose};
 }

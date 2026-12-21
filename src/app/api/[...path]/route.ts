@@ -3,6 +3,7 @@ import { app,maintain } from '@/server/index';
 import { database } from '@/server/database';
 import { pool } from '@/server/github-pool';
 import {indexMetadata,indexPendingMetadata} from '@/server/metadata-library';
+import {replaceRetiredRunner} from '@/server/runner-retirement';
 import type { Env } from '@/server/types';
 
 export const runtime='nodejs';
@@ -19,7 +20,7 @@ async function handle(request:Request) {
     GITHUB_CLIENT_ID,GITHUB_CLIENT_SECRET,ALLOW_LOOPBACK};
   const response=await app.fetch(request,env);
   const path=new URL(request.url).pathname;
-  const workChanged=request.method==='POST'&&/^\/api\/(browse\/(pages|transfers)|panels\/[^/]+\/authorize|jobs(?:\/[^/]+\/(?:control|reference-code|metadata(?:\/(?:approve|enrich))?))?|watchers\/[^/]+\/control|uploads\/[^/]+\/completion|github\/accounts\/[^/]+\/(control|provision))$/.test(path);
+  const workChanged=request.method==='POST'&&/^\/api\/(browse\/(pages|transfers|runner)|panels\/[^/]+\/authorize|jobs(?:\/[^/]+\/(?:control|reference-code|metadata(?:\/(?:approve|enrich))?))?|watchers\/[^/]+\/control|uploads\/[^/]+\/completion|github\/accounts\/[^/]+\/(control|provision))$/.test(path);
   const accountRemoved=request.method==='DELETE'&&/^\/api\/github\/accounts\/[^/]+$/.test(path);
   if(response.ok&&(workChanged||accountRemoved)){
     after(async()=>{
@@ -28,6 +29,10 @@ async function handle(request:Request) {
     });
   }
   if(response.ok&&!workChanged){
+    const retiredAccount=response.headers.get('X-Flow-Retired-Account'),retiredRun=response.headers.get('X-Flow-Retired-Run');
+    if(path==='/api/worker/retire'&&retiredAccount&&retiredRun)after(async()=>{
+      try{await replaceRetiredRunner(env,retiredAccount,retiredRun);}catch{console.warn('Worker replacement deferred to the scheduled pool check.');}
+    });
     const checkpoint=path.match(/^\/api\/worker\/jobs\/([^/]+)\/checkpoint$/);
     if(checkpoint||request.method==='GET'&&path==='/api/library')after(async()=>{
       try{if(checkpoint)await indexMetadata(env,checkpoint[1]);else await indexPendingMetadata(env,25);}

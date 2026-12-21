@@ -15,10 +15,14 @@ const candidate=z.object({provider:z.string().min(1).max(100),referenceCode:z.st
 const normalized=normalizeReferenceCode;
 function verifiedCandidate(value:z.infer<typeof candidate>,referenceCode:string){
   const provider=value.provider.trim().toLowerCase();
-  const providers:Record<string,string[]>={javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com']};
-  const presentation=value.projectData.presentation as {language?:string;formatVersion?:number}|undefined;
-  if(presentation?.language!=='en'||presentation.formatVersion!==2)return false;
-  if(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(JSON.stringify(value.patch)))return false;
+  const providers:Record<string,string[]>={javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
+  const presentation=value.projectData.presentation as {language?:string;formatVersion?:number;untranslatedFields?:unknown}|undefined;
+  if(presentation?.language!=='en'||![2,3].includes(presentation.formatVersion??0))return false;
+  // Proper names retain their verified native spelling when no authoritative
+  // Romanized alias exists. Narrative and taxonomy fields still use English.
+  const english={...value.patch};delete english.performers;delete english.studio;
+  if(Array.isArray(presentation.untranslatedFields)&&presentation.untranslatedFields.includes('title'))delete english.title;
+  if(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(JSON.stringify(english)))return false;
   const fields=Object.keys(value.patch);
   if((!providers[provider]&&provider!=='multi-source')||!fields.some(field=>field!=='referenceCode')||normalized(value.referenceCode)!==normalized(referenceCode))return false;
   return fields.every(field=>{
@@ -46,9 +50,11 @@ function preserveVerifiedEnglish(incoming:z.infer<typeof candidate>,saved:string
   const priorMissing=new Set(Array.isArray(display.untranslatedFields)?display.untranslatedFields:[]);
   const patch:Record<string,unknown>={...incoming.patch},proof={...incoming.provenance},kept=new Set<string>();
   for(const [field,value] of Object.entries(prior.patch)){
-    if(field==='referenceCode'||priorMissing.has(field))continue;
-    if(patch[field]===undefined||missing.has(field)){
-      patch[field]=value;proof[field]=prior.provenance[field];missing.delete(field);kept.add(field);
+    if(field==='referenceCode'||field==='title'&&typeof value==='string'&&normalized(value)===normalized(referenceCode))continue;
+    if(patch[field]===undefined||missing.has(field)&&!priorMissing.has(field)){
+      patch[field]=value;proof[field]=prior.provenance[field];
+      if(priorMissing.has(field))missing.add(field);else missing.delete(field);
+      kept.add(field);
     }
   }
   if(!kept.size)return incoming;
@@ -58,12 +64,24 @@ function preserveVerifiedEnglish(incoming:z.infer<typeof candidate>,saved:string
     for(const entry of Array.isArray(records)?records:[]){
       if(!entry||typeof entry!=='object'||old&&!kept.has(kinds[entry.kind]))continue;
       const key=JSON.stringify([entry.kind,entry.provider,entry.sourceId]);
-      if(!entities.has(key))entities.set(key,entry);
+      if(old||!entities.has(key))entities.set(key,entry);
+    }
+  }
+  const completeness=incoming.projectData.completeness;
+  const summary=completeness&&typeof completeness==='object'&&!Array.isArray(completeness)?{...completeness as Record<string,unknown>}:null;
+  if(summary){
+    for(const [name,include] of [['availableFields',true],['missingFields',false],['englishFields',null],['partialEnglishFields',null]] as const){
+      const fields=new Set(Array.isArray(summary[name])?summary[name].filter((value):value is string=>typeof value==='string'):[]);
+      for(const field of kept){
+        const contains=include??(name==='englishFields'?!missing.has(field):missing.has(field));
+        if(contains)fields.add(field);else fields.delete(field);
+      }
+      summary[name]=[...fields];
     }
   }
   return candidate.parse({...incoming,provider:'multi-source',patch,provenance:proof,projectData:{...prior.projectData,...incoming.projectData,
-    entities:[...entities.values()].slice(0,200),presentation:{...nextDisplay,untranslatedFields:[...missing],
-      notes:(Array.isArray(nextDisplay.notes)?nextDisplay.notes:[]).filter(note=>typeof note==='string'&&(!kept.has('title')||!/English title unavailable/i.test(note)))}}});
+    ...(summary?{completeness:summary}:{}),entities:[...entities.values()].slice(0,200),presentation:{...nextDisplay,untranslatedFields:[...missing],
+      notes:(Array.isArray(nextDisplay.notes)?nextDisplay.notes:[]).filter(note=>typeof note==='string'&&(!kept.has('title')||!/(?:English.*title.*unavailable|retains the original source video title)/i.test(note)))}}});
 }
 export const metadataRoutes=new Hono<ContextEnv>();
 metadataRoutes.post('/jobs/:id/reference-code',async c=>{
@@ -109,19 +127,25 @@ export const workerTasks=new Hono<ContextEnv>();
 workerTasks.post('/metadata/claim',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
   const token=random();
-  const task=await c.env.DB.prepare(`UPDATE metadata_tasks SET status='running',claim_hash=?,account_id=?,lease_until=?,attempts=attempts+1
+  const task=await c.env.DB.prepare(`UPDATE metadata_tasks SET status='running',claim_hash=?,account_id=?,lease_until=?,attempts=attempts+1,run_id=?
     WHERE id=(SELECT id FROM metadata_tasks WHERE attempts<5 AND (status='queued' OR (status='running' AND lease_until<?)) ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`)
-    .bind(await digest(token),c.get('account'),now()+120,now()).first<{id:string;job_id:string}>();
+    .bind(await digest(token),c.get('account'),now()+240,c.get('workerRun'),now()).first<{id:string;job_id:string}>();
   if(!task)return c.json({task:null});
-  const job=await c.env.DB.prepare('SELECT reference_code FROM jobs WHERE id=?').bind(task.job_id).first<{reference_code:string}>();
-  return c.json({task:{id:task.id,jobId:task.job_id,referenceCode:job!.reference_code,claimToken:token}});
+  const job=await c.env.DB.prepare('SELECT reference_code,title FROM jobs WHERE id=?').bind(task.job_id).first<{reference_code:string;title:string}>();
+  return c.json({task:{id:task.id,jobId:task.job_id,referenceCode:job!.reference_code,sourceTitle:job!.title,claimToken:token}});
 });
 workerTasks.post('/metadata/:id/result',async c=>{
   const input=z.object({claimToken:z.string().length(43),candidates:z.array(candidate).max(10),errors:z.array(z.object({provider:z.string().max(100),error:z.string().max(200)})).max(10).default([])}).parse(await boundedJson(c.req.raw,128000));
   const task=await c.env.DB.prepare("SELECT t.job_id,t.attempts,j.reference_code,j.metadata FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND t.status='running' AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?")
     .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;metadata:string}>();
   if(!task)throw new HTTPException(409,{message:'The metadata claim expired.'});
-  const accepted=input.candidates.filter(value=>normalized(value.referenceCode)===normalized(task.reference_code)&&(!value.patch.referenceCode||normalized(value.patch.referenceCode)===normalized(task.reference_code)));
+  const accepted=input.candidates.filter(value=>normalized(value.referenceCode)===normalized(task.reference_code)&&(!value.patch.referenceCode||normalized(value.patch.referenceCode)===normalized(task.reference_code))).map(value=>{
+    if(value.patch.title&&normalized(value.patch.title)===normalized(task.reference_code)){
+      const patch={...value.patch},proof={...value.provenance};delete patch.title;delete proof.title;
+      return {...value,patch,provenance:proof};
+    }
+    return value;
+  });
   if(accepted.length===1&&verifiedCandidate(accepted[0],task.reference_code))accepted[0]=preserveVerifiedEnglish(accepted[0],task.metadata,task.reference_code);
   const fence="id=? AND claim_hash=? AND status='running' AND lease_until>?";
   const args=[c.req.param('id'),await digest(input.claimToken),now()] as const;
@@ -190,9 +214,9 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
 workerTasks.post('/scans/claim',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
   const token=random();
-  const watcher=await c.env.DB.prepare(`UPDATE watchers SET scan_token=?,scan_account=?,scan_until=? WHERE id=(SELECT id FROM watchers
+  const watcher=await c.env.DB.prepare(`UPDATE watchers SET scan_token=?,scan_account=?,scan_until=?,scan_run_id=? WHERE id=(SELECT id FROM watchers
     WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?) ORDER BY next_scan LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,provider,category,baseline`)
-    .bind(await digest(token),c.get('account'),now()+120,now(),now()).first();
+    .bind(await digest(token),c.get('account'),now()+120,c.get('workerRun'),now(),now()).first();
   return c.json({scan:watcher?{...watcher,claimToken:token}:null});
 });
 workerTasks.post('/scans/:id/result',async c=>{

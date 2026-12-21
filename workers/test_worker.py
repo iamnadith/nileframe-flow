@@ -8,6 +8,7 @@ import urllib.parse
 import urllib.error
 import io
 import os
+import copy
 from contextlib import redirect_stderr, redirect_stdout
 from tempfile import TemporaryDirectory
 
@@ -29,12 +30,16 @@ HTML = """
 
 class MetadataContract(unittest.TestCase):
     def setUp(self):
+        libre=patch.object(runner,'libredmm_metadata',side_effect=ValueError('The provider did not return a matching release identifier'))
+        libre.start();self.addCleanup(libre.stop)
         missing=patch.object(runner,'r18dev_metadata',side_effect=ValueError('The provider did not return a matching release identifier'))
         missing.start();self.addCleanup(missing.stop)
+        unavailable=patch.object(runner,'javlibrary_metadata',side_effect=ValueError('The provider did not return a recognized metadata page'))
+        unavailable.start();self.addCleanup(unavailable.stop)
     def test_exact_code_and_per_field_provenance(self):
         result = runner.javbus_metadata('abc-001', HTML)
         self.assertEqual(result['patch'], dict(referenceCode='ABC-001', title='Example release',
-                         performers=['Sample performer'], tags=['Example tag'],studio='Example'))
+                         performers=['Sample performer'], tags=['Example tag'],categories=['Example tag'],studio='Example'))
         self.assertEqual(result['projectData']['releaseDate'], '2026-06-01')
         self.assertEqual(set(result['patch']), set(result['provenance']))
 
@@ -110,6 +115,12 @@ class MetadataContract(unittest.TestCase):
             self.assertEqual(next(e['error'] for e in report.call_args.args[1]['errors'] if e['provider']=='javbus'), 'The provider did not return a recognized metadata page')
 
 class JavDBContract(unittest.TestCase):
+    def setUp(self):
+        libre=patch.object(runner,'libredmm_metadata',side_effect=ValueError('The provider did not return a matching release identifier'))
+        libre.start();self.addCleanup(libre.stop)
+        unavailable=patch.object(runner,'javlibrary_metadata',side_effect=ValueError('The provider did not return a recognized metadata page'))
+        unavailable.start();self.addCleanup(unavailable.stop)
+
     DETAIL = '''<h2 class="title"><strong class="current-title">Fixture release</strong></h2>
     <div class="movie-panel-info">
       <div class="panel-block"><strong>番號:</strong><span class="value"><a>ABC</a>-001</span></div>
@@ -123,7 +134,7 @@ class JavDBContract(unittest.TestCase):
         result = runner.javdb_metadata('abc-001', self.DETAIL)
         self.assertEqual(result['referenceCode'], 'ABC-001')
         self.assertEqual(result['patch'], {'referenceCode': 'ABC-001', 'title': 'Fixture release', 'studio': 'Fixture studio',
-                                           'performers': ['Fixture performer'], 'tags': ['Fixture tag']})
+                                           'performers': ['Fixture performer'], 'tags': ['Fixture tag'],'categories':['Fixture tag']})
         self.assertEqual(result['projectData']['releaseDate'], '2026-06-01')
         self.assertEqual(set(result['provenance']), set(result['patch']))
         self.assertTrue(all(v['provider'] == 'javdb' and v['referenceCode'] == 'ABC-001' for v in result['provenance'].values()))
@@ -166,6 +177,190 @@ class JavDBContract(unittest.TestCase):
             self.assertEqual(body['errors'][0]['provider'], 'r18dev')
 
 
+class JavLibraryContract(unittest.TestCase):
+    DETAIL='''<html lang="en"><title>ABC-001 Example library release - JAVLibrary</title>
+      <div id="video_title"><h3 class="post-title text"><a>ABC-001 Example library release</a></h3></div>
+      <div id="video_info"><div id="video_id"><table><tr><td class="header">ID:</td><td class="text">ABC-001</td></tr></table></div>
+      <div id="video_date"><span class="text">2026-06-01</span></div>
+      <div id="video_length"><span class="text">124</span> min(s)</div>
+      <div id="video_maker"><span class="maker"><a href="vl_maker.php?m=maker1">Example Studio</a></span></div>
+      <div id="video_label"><span class="label"><a href="vl_label.php?l=label1">Example Label</a></span></div>
+      <div id="video_director"><span class="director"><a href="vl_director.php?d=director1">Example Director</a></span></div>
+      <div id="video_series"><a href="vl_series.php?s=series1">Example Series</a></div>
+      <div id="video_genres"><span class="genre"><a href="vl_genre.php?g=genre1">Example Genre</a></span></div>
+      <div id="video_cast"><span class="cast"><span class="star"><a href="vl_star.php?s=actor1">Family Given</a></span><span class="alias">Example Alias</span></span></div>
+      </div></html>'''
+
+    def test_english_cast_genres_and_scalar_fields_have_exact_release_provenance(self):
+        record=runner.javlibrary_metadata('ABC-001',self.DETAIL)
+        self.assertEqual(record['patch'],{'referenceCode':'ABC-001','title':'Example library release','performers':['Family Given'],
+            'studio':'Example Studio','categories':['Example Genre'],'tags':['Example Genre']})
+        project=record['projectData']
+        self.assertEqual(project['releaseDate'],'2026-06-01');self.assertEqual(project['durationMinutes'],124)
+        self.assertEqual([project[key] for key in ['director','series','label']],['Example Director','Example Series','Example Label'])
+        actor=next(entity for entity in project['entities'] if entity['kind']=='performer')
+        self.assertEqual(actor['sourceId'],'actor1');self.assertEqual(actor['name'],'Family Given')
+        self.assertEqual(actor['aliases'],['Example Alias'])
+        self.assertEqual(set(record['provenance']),set(record['patch']))
+        self.assertEqual(set(project['fieldProvenance']),{'releaseDate','durationMinutes','director','series','label'})
+        self.assertTrue(all(value['provider']=='javlibrary' and value['referenceCode']=='ABC-001' for value in record['provenance'].values()))
+
+    def test_exact_search_and_direct_redirect_use_canonical_detail_identity(self):
+        from bs4 import BeautifulSoup
+        search=BeautifulSoup('<div class="video"><a href="?v=wrong"><div class="id">ABC-002</div></a></div><div class="video"><a href="?v=right"><div class="id">ABC-001</div></a></div>','html.parser')
+        detail=BeautifulSoup(self.DETAIL,'html.parser')
+        with patch.object(runner,'public_html',side_effect=[search,detail]) as fetch:
+            record=runner.javlibrary_metadata('ABC-001')
+        self.assertEqual(fetch.call_args.args[0],'https://www.javlibrary.com/en/?v=right')
+        self.assertEqual(record['provenance']['performers']['sourceUrl'],'https://www.javlibrary.com/en/?v=right')
+        detail._flow_source_url='https://www.javlibrary.com/en/?v=redirected'
+        with patch.object(runner,'public_html',return_value=detail) as fetch:
+            record=runner.javlibrary_metadata('ABC-001')
+        self.assertEqual(fetch.call_count,1)
+        self.assertEqual(record['provenance']['title']['sourceUrl'],detail._flow_source_url)
+
+    def test_wrong_code_duplicates_challenges_and_external_search_links_fail_closed(self):
+        from bs4 import BeautifulSoup
+        for html in [self.DETAIL.replace('ABC-001','ABC-002'),self.DETAIL.replace('id="video_id"','id="other"'),'<title>Verify your browser</title>']:
+            with self.subTest(html=html[:20]),self.assertRaises(ValueError):runner.javlibrary_metadata('ABC-001',html)
+        searches=['<div class="video"><a href="?v=one"><div class="id">ABC-001</div></a><a href="?v=two"><div class="id">ABC-001</div></a></div>',
+                  '<div class="video"><a href="https://attacker.test/en/?v=one"><div class="id">ABC-001</div></a></div>']
+        for html in searches:
+            with patch.object(runner,'public_html',return_value=BeautifulSoup(html,'html.parser')) as fetch,self.assertRaises(ValueError):
+                runner.javlibrary_metadata('ABC-001')
+            self.assertEqual(fetch.call_count,1)
+
+    def test_aliases_are_bound_to_the_exact_cast_identity_and_generic_counters_are_ignored(self):
+        native='\u4f8b\u540d'
+        html=self.DETAIL.replace('Family Given',native).replace('Example Alias','Verified Latin Name')
+        record=runner.javlibrary_metadata('ABC-001',html)
+        self.assertEqual(record['patch']['performers'],['Verified Latin Name'])
+        html=html.replace('<span class="alias">Verified Latin Name</span>','<span class="section-meta">Movie(s)</span>')
+        record=runner.english_metadata('ABC-001',[runner.javlibrary_metadata('ABC-001',html)])
+        self.assertEqual(record['patch']['performers'],[native])
+        self.assertIn('performers',record['projectData']['presentation']['untranslatedFields'])
+        self.assertNotIn('Movie(s)',str(record['patch']))
+
+    def test_404_is_a_named_nonfatal_provider_warning_and_success_reports_fields(self):
+        record=runner.javlibrary_metadata('ABC-001',self.DETAIL)
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            with patch.object(runner,'r18dev_metadata',side_effect=urllib.error.HTTPError('https://secret.test/PRIVATE',404,'PRIVATE',{},None)),patch.object(runner,'libredmm_metadata',side_effect=ValueError('PRIVATE')),patch.object(runner,'javlibrary_metadata',return_value=record),patch.object(runner,'javdb_metadata',side_effect=ValueError('PRIVATE')),patch.object(worker,'api',return_value={'accepted':1,'autoApproved':True}) as api,redirect_stderr(io.StringIO()) as errors:
+                worker.lookup_metadata({'id':'fixture','referenceCode':'ABC-001','claimToken':'x'*43,'sourceTitle':'Actual source title'})
+            output=errors.getvalue()
+            self.assertIn('provider=r18dev reference=ABC-001 HTTP 404',output)
+            self.assertIn('result=approved providers=javlibrary',output)
+            self.assertIn('categories',output)
+            self.assertNotIn('Flow worker failed',output);self.assertNotIn('PRIVATE',output);self.assertNotIn('https://',output)
+            self.assertEqual(api.call_args.args[1]['candidates'][0]['patch']['performers'],['Family Given'])
+
+
+class LibreDMMContract(unittest.TestCase):
+    DATA={'movie':{'code':'ABC-001','base_code':'ABC-001','title':'\u30b5\u30f3\u30d7\u30eb\u4f5c\u54c1',
+        'release_date':'2026-06-01','runtime_minutes':122,
+        'actresses':[{'id':1,'name':'\u4f8b\u540d','ruby':'\u308c\u3044\u3081\u3044'}],
+        'makers':[{'id':2,'name':'\u30b9\u30bf\u30b8\u30aa'}],
+        'labels':[{'id':3,'name':'Example Label'}],'series':[{'id':4,'name':'Example Series'}],
+        'directors':[{'id':5,'name':'Example Director'}],
+        'genres':[{'id':6,'name':'Example Genre'},{'id':7,'name':'\u5206\u985e'}],
+        'products':[{'content_id':'abc00001','service':'digital','floor':'videoa','preferred':True,
+                     'title':'Example release','url':'https://video.dmm.co.jp/av/content/?id=abc00001'}]}}
+
+    def test_exact_work_preserves_actual_names_ids_facts_and_taxonomy_provenance(self):
+        record=runner.libredmm_metadata('abc-001',copy.deepcopy(self.DATA))
+        self.assertEqual(record['referenceCode'],'ABC-001')
+        self.assertEqual(record['patch']['performers'],['\u4f8b\u540d'])
+        self.assertEqual(record['patch']['categories'],['Example Genre','\u5206\u985e'])
+        self.assertEqual(record['patch']['tags'],record['patch']['categories'])
+        self.assertEqual(len(record['projectData']['entities']),7)
+        self.assertTrue(all(entity['provider']=='libredmm' and entity['sourceId'].isdigit() for entity in record['projectData']['entities']))
+        self.assertEqual(record['projectData']['entities'][0]['aliases'],[],'Ruby is not an English alias')
+        result=runner.english_metadata('ABC-001',[record]);data=result['projectData']
+        self.assertNotIn('title',result['patch'])
+        self.assertEqual(result['projectData']['original']['title'],self.DATA['movie']['title'])
+        self.assertEqual(result['patch']['categories'],['Example Genre'])
+        self.assertEqual(result['patch']['performers'],['\u4f8b\u540d'])
+        self.assertEqual(data['durationMinutes'],122);self.assertEqual(data['completeness']['missingFields'],['title'])
+        self.assertTrue({'title','performers','studio','categories','tags'}.issubset(data['presentation']['untranslatedFields']))
+        self.assertEqual(data['fieldProvenance']['label']['provider'],'libredmm')
+
+    def test_missing_conflicting_or_ambiguous_release_identity_is_rejected(self):
+        fixtures=[]
+        for updates in ({'code':'ABC-002'},{'base_code':'ABC-002'},{'code':None,'base_code':None}):
+            data=copy.deepcopy(self.DATA);data['movie'].update(updates);fixtures.append(data)
+        fixtures.extend([{}, {'works':[{'code':'ABC-001'},{'code':'ABC-002'}]},
+                         {**copy.deepcopy(self.DATA),'works':[{'code':'ABC-002'}]}])
+        for data in fixtures:
+            with self.subTest(data=data.keys()),self.assertRaises(ValueError):runner.libredmm_metadata('ABC-001',data)
+
+    def test_preferred_product_must_be_unambiguous_matching_and_safe(self):
+        products=self.DATA['movie']['products']
+        fixtures=[[],[{**products[0],'preferred':False}],products*2,
+            [{**products[0],'url':'https://video.dmm.co.jp/av/content/?id=other00001'}],
+            [{**products[0],'url':'https://attacker.test/av/content/?id=abc00001'}],
+            [{**products[0],'url':'http://video.dmm.co.jp/av/content/?id=abc00001'}],
+            [{**products[0],'url':'https://video.dmm.co.jp:8443/av/content/?id=abc00001'}],
+            [{**products[0],'title':'Example release physical edition photo set'}]]
+        for values in fixtures:
+            data=copy.deepcopy(self.DATA);data['movie']['products']=values
+            with self.subTest(products=values),self.assertRaises(ValueError):runner.libredmm_metadata('ABC-001',data)
+
+    def test_secondary_bonus_product_never_replaces_the_canonical_movie(self):
+        data=copy.deepcopy(self.DATA)
+        data['movie']['products'].append({'content_id':'abc00001bonus','preferred':False,'service':'mono','floor':'dvd',
+            'title':'Limited photo set','url':'https://www.dmm.co.jp/mono/dvd/-/detail/=/cid=abc00001bonus/'})
+        candidate=runner.libredmm_metadata('ABC-001',data)
+        fallback=runner.javdb_metadata('ABC-001',JavDBContract.DETAIL.replace('Fixture release','Limited photo set'))
+        result=runner.english_metadata('ABC-001',[candidate,fallback])
+        self.assertNotIn('title',result['patch'])
+        self.assertEqual(result['projectData']['original']['title'],data['movie']['title'])
+        self.assertEqual(result['projectData']['contentId'],'abc00001')
+
+    def test_richer_verified_native_cast_is_preserved_without_inventing_english_names(self):
+        first=runner.libredmm_metadata('ABC-001',copy.deepcopy(self.DATA))
+        second=runner.javdb_metadata('ABC-001',JavDBContract.DETAIL)
+        names=['\u4f8b\u540d','\u5225\u540d']
+        second['patch']['performers']=names;second['projectData']['original']['performers']=names
+        result=runner.english_metadata('ABC-001',[first,second])
+        self.assertEqual(result['patch']['performers'],names)
+        self.assertEqual(result['provenance']['performers']['provider'],'javdb')
+        self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
+
+    def test_larger_native_cast_does_not_discard_existing_verified_english_names(self):
+        data=copy.deepcopy(self.DATA);data['movie']['actresses'].insert(0,{'id':8,'name':'Example Performer'})
+        first=runner.libredmm_metadata('ABC-001',data)
+        second=runner.javdb_metadata('ABC-001',JavDBContract.DETAIL)
+        names=['\u4f8b\u540d','\u5225\u540d','\u5225\u4eba']
+        second['patch']['performers']=names;second['projectData']['original']['performers']=names
+        result=runner.english_metadata('ABC-001',[first,second])
+        self.assertEqual(result['patch']['performers'],['Example Performer','\u4f8b\u540d'])
+        self.assertEqual(result['provenance']['performers']['provider'],'libredmm')
+
+    def test_fetch_is_single_bounded_trusted_json_request_and_is_paced(self):
+        with patch.object(runner,'_libredmm_last_request',99.5),patch.object(runner.time,'monotonic',return_value=100),patch.object(runner.time,'sleep') as pause,patch.object(runner,'public_html',return_value=copy.deepcopy(self.DATA)) as fetch:
+            runner.libredmm_metadata('ABC-001')
+        pause.assert_called_once_with(.5)
+        fetch.assert_called_once_with('https://www.libredmm.com/api/v1/movies/ABC-001',allowed_hosts={'libredmm.com','www.libredmm.com'},language='en',as_json=True,timeout=8)
+        with patch.object(runner,'_libredmm_last_request',None),patch.object(runner,'public_html',side_effect=urllib.error.HTTPError('https://www.libredmm.com/',429,'rate limited',{},None)) as fetch,self.assertRaises(urllib.error.HTTPError):
+            runner.libredmm_metadata('ABC-001')
+        self.assertEqual(fetch.call_count,1,'A rate-limited provider is not immediately retried')
+
+    def test_slow_provider_body_cannot_extend_the_request_budget_per_chunk(self):
+        class Response:
+            fp=None
+            def __init__(self):self.reads=0
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def geturl(self):return 'https://www.libredmm.com/api/v1/movies/ABC-001'
+            def read(self,size):raise AssertionError('A filling read would hide slow chunks')
+            def read1(self,size):self.reads+=1;return b' '
+        response=Response()
+        with patch.object(runner.time,'monotonic',side_effect=[0,0,3,6,9]),patch.object(runner.urllib.request,'build_opener') as opener:
+            opener.return_value.open.return_value=response
+            with self.assertRaises(TimeoutError):runner.public_html(response.geturl(),allowed_hosts={'www.libredmm.com'},as_json=True,timeout=8)
+        self.assertEqual(response.reads,2,'The third slow chunk is rejected before another read')
+
+
 class EnglishMetadataContract(unittest.TestCase):
     DATA={'dvd_id':'ABC-001','content_id':'abc00001','title_en':'Example release','title_ja':'\u30b5\u30f3\u30d7\u30eb\u4f5c\u54c1',
           'title_en_is_machine_translation':False,'maker_id':1,'maker_name_en':'Example studio','maker_name_ja':'\u30b9\u30bf\u30b8\u30aa',
@@ -187,15 +382,44 @@ class EnglishMetadataContract(unittest.TestCase):
         self.assertEqual(result['patch']['title'],'Example release')
         self.assertEqual(result['patch']['performers'],['Example Performer'])
         self.assertEqual(result['projectData']['original']['title'],self.DATA['title_ja'])
-        self.assertEqual(result['projectData']['presentation']['formatVersion'],2)
+        self.assertEqual(result['projectData']['presentation']['formatVersion'],3)
         self.assertTrue(all(e['provider']=='r18dev' and e['sourceId'] for e in result['projectData']['entities']))
         self.assertTrue(all(p['referenceCode']=='ABC-001' and p['provider']=='r18dev' for p in result['provenance'].values()))
+        self.assertEqual(result['patch']['categories'],['Example tag'])
+
+    def test_full_available_field_inventory_includes_real_names_genres_and_fact_provenance(self):
+        raw=self.candidate(runtime_mins=123,release_date='2026-06-01',label_id=6,label_name_en='Example Label')
+        record=runner.english_metadata('ABC-001',[raw])
+        completeness=record['projectData']['completeness']
+        self.assertEqual(completeness['missingFields'],[])
+        self.assertEqual(completeness['partialEnglishFields'],[])
+        self.assertEqual(set(completeness['availableFields']),{'title','performers','studio','categories','tags','releaseDate','durationMinutes','director','series','label'})
+        self.assertEqual(record['projectData']['label'],'Example Label')
+        self.assertEqual(record['projectData']['fieldProvenance']['director']['provider'],'r18dev')
+
+    def test_title_and_reference_are_separate_and_missing_provider_title_does_not_replace_source_title(self):
+        raw=self.candidate(title_en='ABC-001',title_ja='ABC-001')
+        self.assertNotIn('title',raw['patch'])
+        record=runner.english_metadata('ABC-001',[raw],'Actual source video title')
+        self.assertNotIn('title',record['patch'])
+        self.assertEqual(record['patch']['referenceCode'],'ABC-001')
+        self.assertEqual(record['projectData']['sourceTitle'],'Actual source video title')
+        self.assertIn('title',record['projectData']['completeness']['missingFields'])
+
+    def test_machine_only_title_without_original_film_title_is_not_promoted(self):
+        raw=self.candidate(title_en='Machine provider title',title_en_is_machine_translation=True,title_ja='')
+        self.assertNotIn('title',raw['patch'])
+        result=runner.english_metadata('ABC-001',[raw])
+        self.assertNotIn('title',result['patch'])
+        self.assertIn('title',result['projectData']['completeness']['missingFields'])
 
     def test_provider_machine_title_and_untranslated_names_are_not_invented_as_english(self):
         raw=self.candidate(title_en_is_machine_translation=True,actresses=[{'id':2,'name_romaji':'','name_kanji':'\u4f8b\u540d'}])
         result=runner.english_metadata('ABC-001',[raw])
-        self.assertEqual(result['patch']['title'],'ABC-001')
-        self.assertNotIn('performers',result['patch'])
+        self.assertNotIn('title',result['patch'])
+        self.assertEqual(result['projectData']['original']['title'],self.DATA['title_ja'])
+        self.assertEqual(result['patch']['performers'],['\u4f8b\u540d'])
+        self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
         self.assertIn('title',result['projectData']['presentation']['untranslatedFields'])
         self.assertIn('English title unavailable',result['projectData']['presentation']['notes'])
         self.assertEqual(result['projectData']['entities'][0]['originalName'],'\u4f8b\u540d')
@@ -213,9 +437,25 @@ class EnglishMetadataContract(unittest.TestCase):
     def test_physical_bundle_title_is_preserved_without_becoming_the_film_display_title(self):
         candidate=runner.javdb_metadata('ABC-001',JavDBContract.DETAIL.replace('Fixture release','Limited edition photo set'))
         result=runner.english_metadata('ABC-001',[candidate])
-        self.assertEqual(result['patch']['title'],'ABC-001')
+        self.assertNotIn('title',result['patch'])
+        self.assertIn('title',result['projectData']['completeness']['missingFields'])
         self.assertEqual(result['projectData']['original']['title'],'Limited edition photo set')
         self.assertTrue(any('physical edition' in note for note in result['projectData']['presentation']['notes']))
+
+    def test_digital_store_exclusivity_is_not_mistaken_for_a_physical_bundle(self):
+        title='FANZA exclusive '+self.DATA['title_ja']
+        raw=self.candidate(title_en_is_machine_translation=True,title_ja=title)
+        record=runner.english_metadata('ABC-001',[raw])
+        self.assertNotIn('title',record['patch'])
+        self.assertEqual(record['projectData']['original']['title'],title)
+        self.assertIn('title',record['projectData']['presentation']['untranslatedFields'])
+        self.assertIn('title',record['projectData']['completeness']['missingFields'])
+        self.assertFalse(any('physical edition' in note for note in record['projectData']['presentation']['notes']))
+
+    def test_javdb_runtime_parenthesized_units_are_normalized(self):
+        html=JavDBContract.DETAIL.replace('</div>\n    </div>', '</div>\n    </div>')
+        html=html.replace('<div class="movie-panel-info">','<div class="movie-panel-info"><div class="panel-block"><strong>Duration:</strong><span class="value">124 minute(s)</span></div>')
+        self.assertEqual(runner.javdb_metadata('ABC-001',html)['projectData']['durationMinutes'],124)
 
     def test_partial_english_lists_are_flagged_when_a_name_has_no_verified_english_alias(self):
         for field in ['performers','tags']:
@@ -250,6 +490,144 @@ class EnglishMetadataContract(unittest.TestCase):
         self.assertIn(('tag','/tags?c6=12'),identities)
 
 
+class JavTrailersContract(unittest.TestCase):
+    CREDIT={'_id':'a'*24,'slug':'sample-performer','name':'Sample Performer','jpName':'\u5c71\u7530\u82b1\u5b50','link':'12345'}
+    MOVIE={'contentId':'abc00001','dvdId':'ABC-001','title':'A documentary sample film','jpTitle':'\u539f\u984c\u306e\u6620\u753b',
+           'casts':[CREDIT],'studio':{'_id':'b'*24,'name':'Sample Studio','jpName':'\u4f1a\u793e'},
+           'categories':[{'_id':'c'*24,'name':'Documentary','jpName':'\u8a18\u9332'}],
+           'series':{'_id':'d'*24,'name':'Sample Series','jpName':'\u9023\u4f5c'},'director':'Sample Director','jpDirector':'\u76e3\u7763','duration':122,'releaseDate':'2026-06-01T00:00:00Z'}
+
+    def setUp(self):runner._performer_profile_cache.clear()
+
+    @staticmethod
+    def soup(value):
+        from bs4 import BeautifulSoup
+        flat=[]
+        def encode(value):
+            index=len(flat);flat.append(None)
+            if isinstance(value,dict):flat[index]={key:encode(item) for key,item in value.items()}
+            elif isinstance(value,list):flat[index]=[encode(item) for item in value]
+            else:flat[index]=value
+            return index
+        encode(value)
+        return BeautifulSoup('<script type="application/json" id="__NUXT_DATA__">'+json.dumps(flat)+'</script>','html.parser')
+
+    def identity(self):return runner.libredmm_metadata('ABC-001',copy.deepcopy(LibreDMMContract.DATA))
+
+    def test_exact_release_uses_source_english_and_separate_verified_profile(self):
+        movie=self.soup(self.MOVIE);profile=self.soup(self.CREDIT)
+        with patch.object(runner,'public_html',return_value=profile) as fetch:
+            candidate=runner.javtrailers_metadata('ABC-001',self.identity(),movie)
+        self.assertEqual(fetch.call_args.args[0],'https://javtrailers.com/casts/sample-performer')
+        self.assertEqual(candidate['patch']['title'],'A documentary sample film')
+        self.assertEqual(candidate['patch']['performers'],['Sample Performer'])
+        self.assertEqual(candidate['projectData']['performerLookups'][0]['status'],'verified')
+        self.assertEqual(candidate['projectData']['entities'][0]['sourceUrl'],'https://javtrailers.com/casts/sample-performer')
+        self.assertEqual(candidate['projectData']['titleTranslationStatus'],'not-declared')
+        self.assertEqual(candidate['projectData']['identityProof']['contentId'],'abc00001')
+        self.assertEqual(candidate['provenance']['title']['sourceUrl'],'https://javtrailers.com/video/abc00001')
+        self.assertEqual(candidate['projectData']['series'],'Sample Series')
+        self.assertEqual(candidate['projectData']['director'],'Sample Director')
+        self.assertEqual(candidate['projectData']['fieldProvenance']['director']['provider'],'javtrailers')
+
+    def test_different_codes_content_ids_and_duplicate_matches_fail_closed(self):
+        for changes in [{'dvdId':'ABC-002'},{'contentId':'other00001'}]:
+            with self.subTest(changes=changes),self.assertRaises(ValueError):
+                runner.javtrailers_metadata('ABC-001',self.identity(),self.soup({**self.MOVIE,**changes}))
+        with self.assertRaises(ValueError):runner.javtrailers_metadata('ABC-001',self.identity(),self.soup([self.MOVIE,self.MOVIE]))
+
+    def test_product_identity_chain_rejects_wrong_code_url_and_provider(self):
+        for field,value in [('provider','untrusted'),('referenceCode','ABC-002')]:
+            identity=self.identity();identity[field]=value
+            with self.subTest(field=field),self.assertRaises(ValueError):runner.javtrailers_metadata('ABC-001',identity,self.soup(self.MOVIE))
+        for url in ['https://other.example.test/?cid=abc00001','https://video.dmm.co.jp/?cid=other00001','https://video.dmm.co.jp/?cid=abc00001&cid=abc00001']:
+            identity=self.identity();identity['projectData']['preferredProduct']['sourceUrl']=url
+            with self.subTest(url=url),self.assertRaises(ValueError):runner.javtrailers_metadata('ABC-001',identity,self.soup(self.MOVIE))
+
+    def test_positive_profile_cache_preserves_exact_actor_identity(self):
+        with patch.object(runner,'public_html',return_value=self.soup(self.CREDIT)) as fetch:
+            first=runner.javtrailers_performer(self.CREDIT);second=runner.javtrailers_performer(self.CREDIT)
+        self.assertEqual(fetch.call_count,1);self.assertEqual(first,second)
+        other={**self.CREDIT,'jpName':'Different original'}
+        with self.assertRaises(ValueError):runner.javtrailers_performer(other,self.soup(self.CREDIT))
+
+    def test_negative_profile_cache_prevents_repeated_failed_requests(self):
+        with patch.object(runner,'public_html',side_effect=urllib.error.HTTPError('https://javtrailers.com',403,'blocked',{},None)) as fetch:
+            with self.assertRaises(urllib.error.HTTPError):runner.javtrailers_performer(self.CREDIT)
+            with self.assertRaises(ValueError):runner.javtrailers_performer(self.CREDIT)
+        self.assertEqual(fetch.call_count,1)
+
+    def test_failed_profile_keeps_published_credit_and_reports_lookup_gap(self):
+        with patch.object(runner,'public_html',side_effect=TimeoutError()):
+            candidate=runner.javtrailers_metadata('ABC-001',self.identity(),self.soup(self.MOVIE))
+        self.assertEqual(candidate['patch']['performers'],['Sample Performer'])
+        self.assertEqual(candidate['projectData']['performerLookups'][0]['status'],'unavailable')
+        self.assertEqual(candidate['projectData']['entities'][0]['sourceUrl'],'https://javtrailers.com/video/abc00001')
+
+    def test_separate_profiles_update_other_linked_provider_names_without_changing_ids(self):
+        identity=self.identity();identity['patch']['performers']=[self.CREDIT['jpName']]
+        identity['projectData']['director']='\u76e3\u7763'
+        identity['projectData']['original']['performers']=[self.CREDIT['jpName']]
+        identity['projectData']['entities'][0].update(name=self.CREDIT['jpName'],originalName=self.CREDIT['jpName'])
+        with patch.object(runner,'public_html',return_value=self.soup(self.CREDIT)):
+            english=runner.javtrailers_metadata('ABC-001',identity,self.soup(self.MOVIE))
+        result=runner.english_metadata('ABC-001',[identity,english])
+        self.assertEqual(result['patch']['title'],'A documentary sample film')
+        self.assertEqual(result['patch']['performers'],['Sample Performer'])
+        linked=next(value for value in result['projectData']['entities'] if value['provider']=='libredmm' and value['kind']=='performer')
+        self.assertEqual(linked['sourceId'],'1');self.assertEqual(linked['name'],'Sample Performer')
+        self.assertEqual(linked['nameProvenance']['sourceId'],'a'*24)
+        self.assertEqual(linked['nameProvenance']['sourceUrl'],'https://javtrailers.com/casts/sample-performer')
+        self.assertEqual(result['projectData']['performerLookups'][0]['sourceId'],'a'*24)
+        self.assertEqual(result['projectData']['titleTranslationStatus'],'not-declared')
+        self.assertEqual(result['projectData']['director'],'Sample Director')
+        self.assertNotIn('director',result['projectData']['presentation']['untranslatedFields'])
+
+    def test_malformed_profile_graph_and_slug_cannot_trigger_arbitrary_fetch(self):
+        from bs4 import BeautifulSoup
+        invalid=BeautifulSoup('<script id="__NUXT_DATA__" type="application/json">[{"_id":0,"slug":0,"name":0,"jpName":0}]</script>','html.parser')
+        with self.assertRaises(ValueError):runner.nuxt_records(invalid,['_id','slug','name','jpName'])
+        with patch.object(runner,'public_html') as fetch,self.assertRaises(ValueError):runner.javtrailers_performer({**self.CREDIT,'slug':'../internal'})
+        fetch.assert_not_called()
+
+    def test_small_acyclic_graph_cannot_expand_without_a_total_work_budget(self):
+        from bs4 import BeautifulSoup
+        graph=[{'payload':1},[2]*256,[3]*256,'leaf']
+        soup=BeautifulSoup('<script id="__NUXT_DATA__" type="application/json">'+json.dumps(graph)+'</script>','html.parser')
+        with self.assertRaisesRegex(ValueError,'traversal budget'):runner.nuxt_records(soup,['payload'])
+
+    def test_same_native_name_on_different_profiles_never_renames_other_provider_identities(self):
+        identity=self.identity();native=self.CREDIT['jpName']
+        identity['projectData']['entities'][0].update(name=native,originalName=native)
+        candidate=runner.javtrailers_metadata('ABC-001',identity,self.soup(self.MOVIE),fetch_profiles=False)
+        candidate['projectData']['performerLookups']=[
+            {'provider':'javtrailers','sourceId':'a'*24,'name':'First Actor','originalName':native,'status':'verified'},
+            {'provider':'javtrailers','sourceId':'f'*24,'name':'Second Actor','originalName':native,'status':'verified'}]
+        result=runner.english_metadata('ABC-001',[identity,candidate])
+        linked=next(value for value in result['projectData']['entities'] if value['provider']=='libredmm' and value['kind']=='performer')
+        self.assertEqual(linked['sourceId'],'1');self.assertEqual(linked['name'],native)
+        self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
+        self.assertTrue(any('identity review' in note for note in result['projectData']['presentation']['notes']))
+
+    def test_unfetched_same_name_credit_is_still_identity_ambiguous(self):
+        native=self.CREDIT['jpName'];identity=self.identity()
+        identity['projectData']['entities'][0].update(name=native,originalName=native)
+        candidate=runner.javtrailers_metadata('ABC-001',identity,self.soup(self.MOVIE),fetch_profiles=False)
+        first=candidate['projectData']['entities'][0]
+        candidate['projectData']['entities'].append({**first,'sourceId':'f'*24,'name':'Other Performer'})
+        candidate['projectData']['performerLookups']=[{'provider':'javtrailers','sourceId':'a'*24,'name':'Sample Performer','originalName':native,'status':'verified'}]
+        result=runner.english_metadata('ABC-001',[identity,candidate])
+        linked=next(value for value in result['projectData']['entities'] if value['provider']=='libredmm' and value['kind']=='performer')
+        self.assertEqual(linked['name'],native)
+        self.assertEqual(next(value for value in result['projectData']['entities'] if value['sourceId']=='f'*24)['name'],'Other Performer')
+
+    def test_non_string_names_are_never_certified_as_english(self):
+        for name in [{'label':'Sample Performer'},['Sample Performer'],True,123]:
+            with self.subTest(name=name):
+                self.assertFalse(runner.latin_text(name));self.assertEqual(runner.english_alias(name),'')
+                with self.assertRaises(ValueError):runner.javtrailers_performer(self.CREDIT,self.soup({**self.CREDIT,'name':name}))
+
+
 class TransferOutcomes(unittest.TestCase):
     def test_panel_approval_is_blocked_and_no_download_starts(self):
         with TemporaryDirectory() as root:
@@ -259,7 +637,7 @@ class TransferOutcomes(unittest.TestCase):
                 outcome=worker.process(job)
             self.assertEqual(outcome,'blocked');download.assert_not_called()
             released.assert_called_once_with(job,'blocked','panel_approval_required')
-            self.assertIn('stage=queued code=panel_approval_required',errors.getvalue())
+            self.assertIn('stage=queued',errors.getvalue());self.assertIn('code=panel_approval_required',errors.getvalue())
             self.assertNotIn('PRIVATE_URL_AND_TITLE',errors.getvalue())
 
     def test_permanent_failure_reports_failed_and_entrypoint_respects_failure_exit(self):
@@ -271,6 +649,43 @@ class TransferOutcomes(unittest.TestCase):
             self.assertEqual(released.call_args.args[1],'failed')
             self.assertNotIn('untrusted_private_code',errors.getvalue())
         with patch.object(runner,'main',return_value=1):self.assertEqual(runner.entrypoint(),1)
+
+    def test_upload_progress_counts_only_confirmed_parts_and_is_throttled(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root);worker.deadline=1000
+            path=Path(root)/'sample.mp4';path.write_bytes(b'0123456789')
+            job={'id':'job','asset_id':'00000000-0000-4000-8000-000000000000','upload_id':'upload','generation':1,'claimToken':'token','stage':'queued','title':'Synthetic sample'}
+            receipt={'status':'registered','objectKey':'sample-key','mediaId':'media','metadataRevision':1,'assetId':job['asset_id'],'uploadId':'upload','workId':'job','processorStatus':'ready'}
+            clock=[0];parts=[];checkpoints=[];first=[True]
+            def panel(_job,address,data=None,method=None):
+                if address=='uploads/upload' and first[0]:first[0]=False;raise runner.RemoteError(404)
+                if address=='uploads':return {'status':'pending','assets':[{'parts':5,'partSize':2}]}
+                if address.endswith('/parts'):return {'size':2}
+                return receipt
+            def put(grant,source,offset,length,cancel):
+                parts.append(offset);clock[0]=[0,.2,2.2,2.4,2.6][len(parts)-1];return 'confirmed-etag'
+            def api(address,data):
+                if address.endswith('/checkpoint'):checkpoints.append(data)
+                return {'ok':True}
+            with patch.object(worker,'panel',side_effect=panel),patch.object(worker,'download',return_value=path),patch.object(worker,'put_part',side_effect=put),patch.object(worker,'api',side_effect=api),patch.object(worker,'heartbeat'),patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),redirect_stdout(io.StringIO()):
+                self.assertEqual(worker.process(job),'completed')
+            upload=[entry for entry in checkpoints if entry['stage']=='uploading']
+            self.assertEqual([entry['uploadedBytes'] for entry in upload],[0,2,6,10])
+            self.assertTrue(all('bytes' not in entry for entry in upload))
+            self.assertEqual(next(entry for entry in checkpoints if entry['stage']=='downloaded')['bytes'],10)
+
+    def test_registered_sync_error_reports_its_safe_operation_without_private_details(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            job={'id':'job','asset_id':'00000000-0000-4000-8000-000000000000','upload_id':'upload','generation':1,'claimToken':'token','stage':'queued','reference_code':'ABC-001','metadata_version':1,'metadata_synced_version':0}
+            receipt={'status':'registered','objectKey':'sample-key','mediaId':'media','metadataRevision':1,'assetId':job['asset_id'],'uploadId':'upload','workId':'job','processorStatus':'ready'}
+            def request(address,*args,**kwargs):
+                if address.endswith('/sync-metadata'):raise runner.RemoteError(503,'request_failed','PRIVATE_SIGNED_URL_AND_TOKEN')
+                return {'ok':True}
+            with patch.object(worker,'panel',return_value=receipt),patch.object(runner,'json_request',side_effect=request),patch.object(worker,'heartbeat'),redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(worker.process(job),'retry')
+            self.assertIn('stage=registered operation=sync_metadata code=request_failed HTTP 503',errors.getvalue())
+            self.assertNotIn('PRIVATE_SIGNED_URL_AND_TOKEN',errors.getvalue());self.assertNotIn('https://',errors.getvalue())
 
 
 class UavContract(unittest.TestCase):
@@ -432,6 +847,7 @@ class BrowseContract(unittest.TestCase):
     def test_once_browses_before_other_work_and_never_queues_or_downloads(self):
         with TemporaryDirectory() as root:
             worker = runner.Worker('https://flow.example.test', 'fixture', root)
+            worker.purpose = 'browse'
             calls = []
             def api(path, data):
                 calls.append(path)
@@ -445,6 +861,213 @@ class BrowseContract(unittest.TestCase):
                 worker.run(once=True)
             self.assertEqual(calls, ['/browse/claim', '/browse/browse-fixture/result'])
             download.assert_not_called()
+
+    def test_warm_browser_reuses_one_runner_and_resets_idle_after_a_later_page(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            worker.purpose='browse';worker.browse_idle_seconds=6;worker.deadline=1000
+            clock=[0];calls=[]
+            def api(path,data):
+                self.assertEqual(path,'/browse/claim')
+                calls.append(clock[0])
+                return {'task':self.task()} if len(calls) in {1,3} else {'task':None}
+            def wait(seconds):clock[0]+=seconds
+            with patch.object(worker,'api',side_effect=api),patch.object(worker,'browse') as browse,patch.object(worker.stop,'wait',side_effect=wait),patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]):
+                outcomes=worker.run()
+            self.assertEqual(browse.call_count,2)
+            self.assertEqual(clock[0],9)
+            self.assertEqual(sum(outcomes.values()),0)
+
+    def test_warm_browser_retries_transient_claim_errors_but_stops_on_disabled_credentials(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            worker.purpose='browse';worker.browse_idle_seconds=6;worker.deadline=1000
+            clock=[0]
+            def wait(seconds):clock[0]+=seconds
+            with patch.object(worker,'api',side_effect=[TimeoutError('PRIVATE_URL'),{'task':None},{'task':None}]),patch.object(worker.stop,'wait',side_effect=wait),patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),redirect_stderr(io.StringIO()) as errors:
+                worker.run()
+            self.assertEqual(clock[0],6)
+            self.assertNotIn('PRIVATE_URL',errors.getvalue())
+            worker.deadline=runner.time.monotonic()+1000
+            with patch.object(worker,'api',side_effect=runner.RemoteError(403,'disabled')),self.assertRaises(runner.RemoteError):
+                worker.run()
+
+    def test_warm_browser_respects_stop_and_worker_deadline(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            worker.purpose='browse';worker.browse_idle_seconds=300
+            with patch.object(worker,'api') as api:
+                worker.stop.set();worker.run();api.assert_not_called()
+                worker.stop.clear();worker.deadline=runner.time.monotonic()+40
+                worker.run();api.assert_not_called()
+
+    def test_transfer_role_never_claims_source_pages(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            worker.purpose='transfer';calls=[]
+            def api(path,data):
+                calls.append(path)
+                if path=='/metadata/claim':return {'task':None}
+                if path=='/scans/claim':return {'scan':None}
+                if path=='/claim':return {'job':None}
+                self.fail('Transfer worker claimed browse work')
+            worker.api=api;worker.run()
+            self.assertEqual(calls,['/metadata/claim','/scans/claim','/claim'])
+
+    def test_invalid_listing_result_is_reported_once_without_stopping_the_warm_runner(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            task=self.task()
+            with patch.object(runner,'browse_listing',return_value={'items':[],'hasNext':False,'nextOffset':None}),patch.object(worker,'api',side_effect=[runner.RemoteError(400,'unsafe_private_code','PRIVATE_URL'),{'ok':True}]) as api,redirect_stderr(io.StringIO()) as errors:
+                worker.browse(task)
+            self.assertEqual(api.call_count,2)
+            self.assertEqual(api.call_args.args[1]['error'],'Flow rejected this source listing (HTTP 400).')
+            self.assertNotIn('PRIVATE_URL',errors.getvalue())
+            with patch.object(runner,'browse_listing',return_value={'items':[],'hasNext':False,'nextOffset':None}),patch.object(worker,'api',side_effect=TimeoutError('PRIVATE_URL')),redirect_stderr(io.StringIO()) as errors:
+                worker.browse(task)
+            self.assertNotIn('PRIVATE_URL',errors.getvalue())
+
+
+class FiniteLifecycle(unittest.TestCase):
+    def test_cached_browsing_activity_extends_the_authoritative_idle_window(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            worker.purpose='browse';worker.browse_idle_seconds=3600;worker.deadline=21000
+            worker.browse_idle_until=103600
+            clock=[0];calls=[]
+            def claim(path,data):
+                self.assertEqual(path,'/browse/claim')
+                calls.append(clock[0])
+                # A cached page request updates the server session without
+                # creating a listing task. Polls themselves do not extend it.
+                return {'task':None,'idleUntil':103600 if clock[0]<3597 else 107197}
+            with patch.object(worker,'api',side_effect=claim),patch.object(worker.stop,'wait',side_effect=lambda seconds:clock.__setitem__(0,clock[0]+seconds)),patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'time',side_effect=lambda:100000+clock[0]):
+                result=worker.run()
+            self.assertEqual(clock[0],7197)
+            self.assertEqual(sum(result.values()),0)
+            self.assertGreater(len(calls),1200)
+
+    def test_expired_server_session_stops_without_extending_it_locally(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            worker.purpose='browse';worker.browse_idle_seconds=3600;worker.deadline=21000
+            with patch.object(worker,'api',return_value={'task':None,'idleUntil':100000}) as api,patch.object(worker.stop,'wait') as wait,patch.object(runner.time,'monotonic',return_value=0),patch.object(runner.time,'time',return_value=100000):
+                worker.run()
+            api.assert_called_once_with('/browse/claim',{})
+            wait.assert_not_called()
+
+    def test_one_transfer_runner_drains_multiple_files_then_stops_when_empty(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            jobs=[{'id':'file-one'},{'id':'file-two'},None];processed=[];calls=[]
+            def claim(path,data):
+                calls.append(path)
+                if path=='/metadata/claim':return {'task':None}
+                if path=='/scans/claim':return {'scan':None}
+                if path=='/claim':return {'job':jobs.pop(0)}
+                self.fail('Wrong queue '+path)
+            def process(job):processed.append(job['id']);return 'completed'
+            with patch.object(worker,'api',side_effect=claim),patch.object(worker,'process',side_effect=process),patch.object(worker.stop,'wait') as wait:
+                result=worker.run()
+            self.assertEqual(processed,['file-one','file-two'])
+            self.assertEqual(result['completed'],2)
+            self.assertEqual(calls.count('/claim'),3)
+            wait.assert_not_called()
+
+    def test_processing_poll_reuses_the_runner_and_once_never_waits(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            worker.deadline=1000;clock=[0];served=[False]
+            def claim(path,data):
+                if path=='/metadata/claim':return {'task':None}
+                if path=='/scans/claim':return {'scan':None}
+                self.assertEqual(path,'/claim')
+                if clock[0]<60:return {'job':None,'nextWakeAt':100060,'hasAuxiliary':False}
+                if not served[0]:served[0]=True;return {'job':{'id':'registered-media'}}
+                return {'job':None,'nextWakeAt':None,'hasAuxiliary':False}
+            with patch.object(worker,'api',side_effect=claim),patch.object(worker,'process',return_value='completed') as process,patch.object(worker.stop,'wait',side_effect=lambda seconds:clock.__setitem__(0,clock[0]+seconds)) as wait,patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'time',side_effect=lambda:100000+clock[0]):
+                self.assertEqual(worker.run()['completed'],1)
+                self.assertEqual(wait.call_args_list, [unittest.mock.call(30),unittest.mock.call(30)])
+                process.assert_called_once_with({'id':'registered-media'})
+                clock[0]=0;wait.reset_mock();process.reset_mock()
+                worker.run(once=True)
+                wait.assert_not_called();process.assert_not_called()
+
+    def test_processing_wait_respects_shutdown_deadline_and_stop(self):
+        with TemporaryDirectory() as root:
+            for stop in (False,True):
+                worker=runner.Worker('https://flow.example.test','fixture',root)
+                worker.deadline=50;clock=[0]
+                def claim(path,data):
+                    if path=='/metadata/claim':return {'task':None}
+                    if path=='/scans/claim':return {'scan':None}
+                    return {'job':None,'nextWakeAt':100060}
+                def wait(seconds):
+                    clock[0]+=seconds
+                    if stop:worker.stop.set()
+                with patch.object(worker,'api',side_effect=claim) as api,patch.object(worker.stop,'wait',side_effect=wait),patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'time',side_effect=lambda:100000+clock[0]):
+                    worker.run()
+                self.assertEqual(clock[0],5)
+                self.assertEqual(api.call_count,3)
+
+    def test_auxiliary_work_queued_during_claim_is_processed_before_exit(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            iterations=[0]
+            def claim(path,data):
+                if path=='/metadata/claim':
+                    iterations[0]+=1
+                    return {'task':{'id':'metadata-fixture'}} if iterations[0]==2 else {'task':None}
+                if path=='/scans/claim':return {'scan':None}
+                return {'job':None,'hasAuxiliary':iterations[0]==1}
+            with patch.object(worker,'api',side_effect=claim),patch.object(worker,'lookup_metadata') as lookup:
+                worker.run()
+            lookup.assert_called_once_with({'id':'metadata-fixture'})
+            self.assertEqual(iterations[0],3)
+
+    def test_each_transfer_claim_phase_recovers_a_transient_outage(self):
+        with TemporaryDirectory() as root:
+            for failed_path in ['/metadata/claim','/scans/claim','/claim']:
+                with self.subTest(path=failed_path):
+                    worker=runner.Worker('https://flow.example.test','fixture',root)
+                    worker.deadline=1000;clock=[0];failed=[False];processed=[False]
+                    def claim(path,data):
+                        if path==failed_path and not failed[0]:
+                            failed[0]=True;raise TimeoutError('PRIVATE_SERVER_MESSAGE')
+                        if path=='/metadata/claim':return {'task':None}
+                        if path=='/scans/claim':return {'scan':None}
+                        self.assertEqual(path,'/claim')
+                        if not processed[0]:processed[0]=True;return {'job':{'id':'unrelated-transfer'}}
+                        return {'job':None}
+                    with patch.object(worker,'api',side_effect=claim),patch.object(worker,'process',return_value='completed'),patch.object(worker.stop,'wait',side_effect=lambda seconds:clock.__setitem__(0,clock[0]+seconds)),patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),redirect_stderr(io.StringIO()) as errors:
+                        result=worker.run()
+                    self.assertEqual(result['completed'],1)
+                    self.assertEqual(clock[0],3)
+                    self.assertIsNone(worker.claim_retry_deadline)
+                    self.assertNotIn('PRIVATE_SERVER_MESSAGE',errors.getvalue())
+
+    def test_transfer_control_outage_retry_is_bounded_and_auth_rejection_is_not_retried(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            worker.deadline=1000;clock=[0]
+            with patch.object(worker,'api',side_effect=runner.RemoteError(503)),patch.object(worker.stop,'wait',side_effect=lambda seconds:clock.__setitem__(0,clock[0]+seconds)),patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),redirect_stderr(io.StringIO()),self.assertRaises(runner.RemoteError):
+                worker.run()
+            self.assertEqual(clock[0],300)
+            worker.claim_retry_deadline=None;worker.deadline=runner.time.monotonic()+1000
+            with patch.object(worker,'api',side_effect=runner.RemoteError(401)) as api,patch.object(worker.stop,'wait') as wait,self.assertRaises(runner.RemoteError):
+                worker.run()
+            self.assertEqual(api.call_count,1);wait.assert_not_called()
+
+    def test_recovery_deadline_bounds_the_actual_http_timeout(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            worker.claim_retry_deadline=300
+            with patch.object(runner.time,'monotonic',return_value=297),patch.object(runner,'json_request',return_value={'task':None}) as request:
+                worker.api('/metadata/claim',{})
+            self.assertEqual(request.call_args.kwargs['timeout'],3)
+            with patch.object(runner.time,'monotonic',return_value=300),patch.object(runner,'json_request') as request,self.assertRaises(TimeoutError):
+                worker.api('/metadata/claim',{})
+            request.assert_not_called()
 
 
 class ProbeDiagnostics(unittest.TestCase):
@@ -475,6 +1098,58 @@ class ProbeDiagnostics(unittest.TestCase):
                     self.assertEqual(err, '')
                     self.assertEqual(output.read_text(), 'has_work=' + str(due).lower() + '\n')
                     self.assertIn('Queued work is available.' if due else 'No work is due.', out)
+
+    def test_runtime_uses_the_credential_purpose_from_work_state(self):
+        with TemporaryDirectory() as root:
+            purposes=[]
+            def run(worker,once=False):
+                purposes.append((worker.purpose,worker.browse_idle_seconds))
+                return {key:0 for key in ['completed','processing','blocked','failed','retry']}
+            with patch.dict(os.environ,self.environment(root,FLOW_WORKER_TOKEN=self.secret,FLOW_WORKER_PURPOSE='transfer',FLOW_BROWSE_IDLE_SECONDS='300'),clear=True),patch.object(runner.sys,'argv',['flow-worker.py','--once']),patch.object(runner,'json_request',return_value={'purpose':'browse','hasWork':True,'idleSeconds':3600}),patch.object(runner.Worker,'run',run),redirect_stdout(io.StringIO()):
+                self.assertEqual(runner.entrypoint(),0)
+            self.assertEqual(purposes,[('browse',3600)])
+
+    def test_finite_runner_retires_once_after_completion_or_failure(self):
+        with TemporaryDirectory() as root:
+            for failure in (False,True):
+                with self.subTest(failure=failure):
+                    calls=[]
+                    def response(url,*_args,**_kwargs):
+                        calls.append(url.rsplit('/',1)[-1])
+                        return {'purpose':'transfer','hasWork':True}
+                    result={key:0 for key in ['completed','processing','blocked','failed','retry']}
+                    with patch.dict(os.environ,self.environment(root,FLOW_WORKER_TOKEN=self.secret),clear=True),patch.object(runner.sys,'argv',['flow-worker.py','--once']),patch.object(runner,'json_request',side_effect=response),patch.object(runner.Worker,'run',side_effect=runner.RemoteError(503,'private',self.secret) if failure else None,return_value=result),redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()) as errors:
+                        self.assertEqual(runner.entrypoint(),1 if failure else 0)
+                    self.assertEqual(calls,['work-state','retire'])
+                    self.assertNotIn(self.secret,errors.getvalue())
+
+    def test_finite_work_state_failure_retires_but_probe_never_does(self):
+        with TemporaryDirectory() as root:
+            for probe in (False,True):
+                with self.subTest(probe=probe):
+                    calls=[]
+                    def response(url,*_args,**_kwargs):
+                        path=url.rsplit('/',1)[-1];calls.append(path)
+                        if path=='work-state':raise runner.RemoteError(503,'private',self.secret)
+                        return {'retired':True}
+                    with patch.dict(os.environ,self.environment(root,FLOW_WORKER_TOKEN=self.secret),clear=True),patch.object(runner.sys,'argv',['flow-worker.py','--probe' if probe else '--once']),patch.object(runner,'json_request',side_effect=response),redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()) as errors:
+                        self.assertEqual(runner.entrypoint(),1)
+                    self.assertEqual(calls,['work-state'] if probe else ['work-state','retire'])
+                    self.assertNotIn(self.secret,errors.getvalue())
+
+    def test_retirement_failure_does_not_turn_a_completed_run_into_failure(self):
+        with TemporaryDirectory() as root:
+            calls=[]
+            def response(url,*_args,**_kwargs):
+                path=url.rsplit('/',1)[-1];calls.append(path)
+                if path=='retire':raise runner.RemoteError(503,'private',self.secret)
+                return {'purpose':'transfer','hasWork':True}
+            result={key:0 for key in ['completed','processing','blocked','failed','retry']}
+            with patch.dict(os.environ,self.environment(root,FLOW_WORKER_TOKEN=self.secret),clear=True),patch.object(runner.sys,'argv',['flow-worker.py','--once']),patch.object(runner,'json_request',side_effect=response),patch.object(runner.Worker,'run',return_value=result),redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(runner.entrypoint(),0)
+            self.assertEqual(calls,['work-state','retire'])
+            self.assertIn('retiring the finite runner',errors.getvalue())
+            self.assertNotIn(self.secret,errors.getvalue())
 
     def test_identity_network_error_reports_its_phase_without_a_token_or_url(self):
         with TemporaryDirectory() as root:

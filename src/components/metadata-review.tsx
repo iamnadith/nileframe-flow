@@ -21,6 +21,7 @@ type Review={
 type RecordData={patch?:Record<string,unknown>;provenance?:Record<string,unknown>;projectData?:Record<string,unknown>};
 type Snapshot={key:string;version:number;record:RecordData;provenance:Record<string,unknown>};
 type Presentation={language?:string;originalLanguage?:string;original?:Record<string,unknown>;untranslatedFields?:string[];translatedFields?:string[];notes?:string[]};
+const metadataLabels:Record<string,string>={title:'Title',performers:'Actors',studio:'Studio',categories:'Categories',tags:'Tags',releaseDate:'Release date',durationMinutes:'Runtime',director:'Director',series:'Series',label:'Label'};
 const fields=[['title','Title'],['studio','Studio'],['performers','Performers'],['tags','Tags'],['categories','Categories'],['contentType','Content types'],['caption','Caption'],['semanticDescription','Description']];
 const lists=['performers','tags','categories','contentType'];
 function parsed<T>(value:string|null|undefined,fallback:T):T{try{return value?JSON.parse(value)??fallback:fallback;}catch{return fallback;}}
@@ -53,6 +54,8 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
   const snapshot=draft??{key:selected+':'+data.job.metadata_version,version:data.job.metadata_version,record:liveRecord,provenance:match?parsed<Record<string,unknown>>(match.provenance,{}):{...previous.provenance}};
   const record=snapshot.record;
   const presentation=(record.projectData?.presentation??{}) as Presentation;
+  const completeness=(record.projectData?.completeness??{}) as {missingFields?:unknown[]};
+  const unavailable=Array.isArray(completeness.missingFields)?completeness.missingFields.filter((field):field is string=>typeof field==='string'):[];
   const originals=Object.entries(presentation.original??{}).filter(([,value])=>typeof value==='string'&&value||Array.isArray(value)&&value.length);
   const missing=Array.isArray(presentation.untranslatedFields)?presentation.untranslatedFields.filter(value=>typeof value==='string'):[];
   const approved=currentFields.length>0&&['approved','synced','conflict','partial'].includes(data.job.metadata_status);
@@ -95,7 +98,8 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
     {data.task?.status==='no_match'&&<Alert><AlertTitle>No matching metadata found</AlertTitle><AlertDescription>Check the reference code, retry the lookup, or enter the fields manually.</AlertDescription></Alert>}
     {(active.length>0||approved)&&<Alert><AlertTitle>{approved?'Metadata approved': 'Metadata is ready for review'}</AlertTitle><AlertDescription>{approved?(job.media_id?'Flow will synchronize the approved fields to this exact media record.':'The metadata is approved. Synchronization waits for this asset to be registered by Media Panel.'):'Check the provider fields below and choose Approve for sync to send them to this media record.'}{approved&&job.error==='panel_approval_required'&&<p>Transfer is waiting for panel upload access. Approve access from Transfers or Connections to continue.</p>}</AlertDescription></Alert>}
     {presentation.language!=='en'&&currentFields.length>0&&<Alert><AlertTitle>English metadata refresh available</AlertTitle><AlertDescription>This record predates English metadata support. Fetch metadata again to request English provider fields. Original names stay available for reference.</AlertDescription></Alert>}
-    {presentation.language==='en'&&missing.length>0&&<Alert><AlertTitle>Some English fields are unavailable</AlertTitle><AlertDescription><p>{missing.join(', ')}. Flow preserves the original values below and uses the reference code when no verified English title is available.</p><p>Actor and studio names use verified provider aliases when available.</p></AlertDescription></Alert>}
+    {presentation.language==='en'&&missing.length>0&&<Alert><AlertTitle>Some English fields are unavailable</AlertTitle><AlertDescription><p>{missing.map(field=>metadataLabels[field]??field).join(', ')}. Flow keeps accurate original source values when a verified English value is unavailable. The video title and reference code stay separate.</p><p>Actor and studio names use verified provider aliases when available.</p></AlertDescription></Alert>}
+    {unavailable.length>0&&<Alert><AlertTitle>Some metadata is unavailable</AlertTitle><AlertDescription>{unavailable.map(field=>metadataLabels[field]??field).join(', ')}. The checked sources have not supplied these fields.</AlertDescription></Alert>}
     {Array.isArray(presentation.notes)&&presentation.notes.length>0&&<p className="text-sm text-muted-foreground">{presentation.notes.filter(note=>typeof note==='string').map(note=>note==='edition_specific_title'?'The provider title may describe a particular product edition. Review the release before applying it.':note.replaceAll('_',' ')).join(' ')}</p>}
     {data.job.metadata_synced_version===data.job.metadata_version&&receipt.applied?.includes('referenceCode')&&['pending','review','no_match','lookup_failed'].includes(data.job.metadata_status)&&<p className="text-sm text-muted-foreground">The reference code reached Media Panel. Provider fields still require review and approval.</p>}
     {receipt.ignored&&receipt.ignored.length>0&&<p className="text-sm">Skipped by panel settings / {receipt.ignored.join(', ')}</p>}
@@ -106,7 +110,8 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
     {originals.length>0&&<details className="rounded-lg border p-4"><summary className="cursor-pointer text-sm font-medium">Original provider metadata{presentation.originalLanguage?' / '+presentation.originalLanguage:''}</summary><dl className="mt-3 flex flex-col gap-3">{originals.map(([field,value])=><div key={field}><dt className="text-xs capitalize text-muted-foreground">{field}</dt><dd className="mt-1 break-words text-sm">{Array.isArray(value)?value.join(', '):String(value)}</dd></div>)}</dl></details>}
     <form key={snapshot.key} onSubmit={submit} onChange={()=>{if(!draft){setSource(selected);setDraft(snapshot);}}}>
       <FieldGroup className="grid gap-4 sm:grid-cols-2">{fields.map(([key,label])=>{
-        const value=record.patch?.[key]??(key==='title'?data.job.reference_code||job.title:'');
+        let value=record.patch?.[key]??(key==='title'?job.title:'');
+        if(key==='title'&&typeof value==='string'&&normalizeReferenceCode(value)===normalizeReferenceCode(data.job.reference_code))value='';
         const props={id:'edit-'+key,name:key,defaultValue:Array.isArray(value)?value.join(', '):typeof value==='string'?value:''};
         return <Field key={key}><FieldLabel htmlFor={props.id}>{label}</FieldLabel>{['caption','semanticDescription'].includes(key)?<Textarea {...props} maxLength={1000}/>:<Input {...props} maxLength={key==='title'||key==='studio'?255:1000}/>}</Field>;
       })}</FieldGroup>

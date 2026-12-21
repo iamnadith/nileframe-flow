@@ -1,7 +1,7 @@
 'use client';
 
 import {useEffect,useRef,useState,type FormEvent} from 'react';
-import {ArrowDownToLine,ArrowLeft,ArrowRight,ArrowUpRight,CheckCheck,Clock3,Film,Globe2,Layers3,LoaderCircle,RefreshCw,Search,Workflow,X} from 'lucide-react';
+import {ArrowDownToLine,ArrowLeft,ArrowRight,ArrowUpRight,CheckCheck,Clock3,Film,Globe2,Layers3,LoaderCircle,Play,RefreshCw,Search,Workflow,X} from 'lucide-react';
 import {toast} from 'sonner';
 import {api,useResource,type Job,type Panel} from '@/lib/api';
 import {cn} from '@/lib/utils';
@@ -25,9 +25,41 @@ type SourceVideo={id:string;url:string;title:string;thumbnail:string;duration:st
 type SourcePage=Criteria&{id:string;status:'queued'|'running'|'ready'|'failed';items:SourceVideo[];hasNext:boolean;nextOffset:number|null;error:string|null;updatedAt:number};
 type Selection={pageId:string;videoId:string;title:string;provider:string};
 type Quality='highest'|'1080'|'720'|'480'|'360'|'lowest';
+type BrowseRunner={state:'offline'|'starting'|'running';idleSeconds:number;lastActivityAt?:number|null;lastSeenAt?:number|null;idleUntil?:number|null;runUrl?:string;canStart:boolean;message?:string};
 const qualities:{value:Quality;label:string}[]=[{value:'highest',label:'Best available'},{value:'1080',label:'1080p'},{value:'720',label:'720p'},{value:'480',label:'480p'},{value:'360',label:'360p'},{value:'lowest',label:'Smallest available'}];
 const selectionLimit=50;
 const listingKey=(value:Criteria)=>JSON.stringify([value.provider,value.category,value.page,value.offset,value.query]);
+
+function BrowsingWorker(){
+  const runner=useResource<BrowseRunner>('/browse/runner',true,10000);
+  const [busy,setBusy]=useState(false),[failure,setFailure]=useState('');
+  const [submitted,setSubmitted]=useState<{before:BrowseRunner|undefined;value:BrowseRunner}|null>(null);
+  const controller=useRef<AbortController|null>(null);
+  useEffect(()=>()=>{controller.current?.abort();},[]);
+  const submittedCurrent=submitted&&runner.data===submitted.before?submitted.value:null;
+  const status=submittedCurrent??runner.data;
+  const state=busy?'starting':status?.state;
+  const message=status?.message?.trim()||(state==='offline'&&!status?.canStart?'Connect and sync a GitHub account in Workers to start a browsing session.':state==='starting'?'Waiting for GitHub runner capacity and startup.':state==='running'?'Browsing runner ready.':'Start a runner, or browse a page to start one automatically.');
+  let runUrl:string|undefined;
+  try{const url=new URL(status?.runUrl??'');if(url.origin==='https://github.com'&&!url.username&&!url.password&&/\/actions\/runs\/\d+\/?$/.test(url.pathname))runUrl=url.href;}catch{}
+  async function start(){
+    if(controller.current||!status?.canStart||state!=='offline')return;
+    const request=new AbortController();controller.current=request;setBusy(true);setFailure('');
+    try{
+      const result=await api<BrowseRunner>('/browse/runner',{},'POST',request.signal);
+      if(request.signal.aborted)return;
+      setSubmitted({before:runner.data,value:result});runner.refresh();
+    }catch(error){if(!request.signal.aborted)setFailure(error instanceof Error?error.message:'The browsing worker could not be started.');}
+    finally{if(controller.current===request){controller.current=null;if(!request.signal.aborted)setBusy(false);}}
+  }
+  return <section aria-label="Browsing worker" className="mb-5 flex flex-col gap-3">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-col gap-1.5"><div className="flex flex-wrap items-center gap-2"><span className="text-sm font-medium">Browsing worker</span><Badge variant={state==='running'?'secondary':'outline'} aria-live="polite">{state==='starting'&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}{state==='running'?'Running':state==='starting'?'Starting':state==='offline'?'Offline':'Checking runner'}</Badge></div>{status&&<p role="status" className="text-xs text-muted-foreground">{message}</p>}<p className="text-xs text-muted-foreground">One worker keeps browsing responsive. It stops after 1 hour without browsing. New browsing activity extends the session.</p></div>
+      <div className="flex flex-wrap gap-2">{runUrl&&<Button asChild variant="ghost" size="sm"><a href={runUrl} target="_blank" rel="noopener noreferrer">View runner<ArrowUpRight data-icon="inline-end"/></a></Button>}<Button type="button" variant="outline" size="sm" disabled={busy||!!runner.error||!status?.canStart||state!=='offline'} onClick={()=>void start()}>{state==='starting'?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<Play data-icon="inline-start"/>}{state==='starting'?'Starting browsing worker':state==='running'?'Browsing worker active':'Start browsing worker'}</Button></div>
+    </div>
+    {(runner.error||failure)&&<Alert variant="destructive"><AlertTitle>Browsing worker unavailable</AlertTitle><AlertDescription><p>{failure||runner.error?.message} Cached videos and your current selection are preserved.</p><Button type="button" variant="outline" size="sm" onClick={()=>{setFailure('');runner.refresh();}}><RefreshCw data-icon="inline-start"/>Retry runner status</Button></AlertDescription></Alert>}
+  </section>;
+}
 
 function Poster({video,selected,onToggle,disabled}:{video:SourceVideo;selected:boolean;onToggle:()=>void;disabled:boolean}){
   const [failed,setFailed]=useState('');
@@ -189,6 +221,7 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
         <CardAction><Badge variant="outline">{catalog.data?.sites.length??5} sites</Badge></CardAction>
       </CardHeader>
       <CardContent>
+        <BrowsingWorker/>
         <form onSubmit={search}>
           <FieldGroup className="grid items-end gap-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_minmax(0,1.5fr)_auto]">
             <Field><FieldLabel htmlFor="source-site">Site</FieldLabel>

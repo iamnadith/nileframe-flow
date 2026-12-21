@@ -40,12 +40,22 @@ test('build migrations tolerate inherited timeouts and contention without changi
         VALUES(${id},${'asset-'+id},${'upload-'+id},${id},'https://jable.tv/videos/fixture','highest','Sample','SAMPLE-001','p',${JSON.stringify(metadata)},1,${status},0,0,0)`;
       await sql`INSERT INTO metadata_tasks(id,job_id,status,claim_hash,created_at) VALUES(${'task-'+id},${id},'review','stale',0)`;
     }
-    await migrate(sql,files.slice(refreshIndex));
+    await migrate(sql,files.slice(refreshIndex,refreshIndex+1));
     const rows=await sql`SELECT j.id,j.asset_id,j.upload_id,j.metadata,t.status,t.claim_hash FROM jobs j JOIN metadata_tasks t ON t.job_id=j.id ORDER BY j.id`;
     assert.equal(rows.find(row=>row.id==='automatic')!.status,'queued');assert.equal(rows.find(row=>row.id==='automatic')!.claim_hash,null);
     for(const id of ['manual','english','cancelled'])assert.equal(rows.find(row=>row.id===id)!.status,'review');
     for(const row of rows){assert.equal(row.asset_id,'asset-'+row.id);assert.equal(row.upload_id,'upload-'+row.id);}
     assert.equal(JSON.parse(rows.find(row=>row.id==='manual')!.metadata).patch.title,'Manual sample');
+    await migrate(sql,files.slice(refreshIndex+1));
+    const refreshed=await sql`SELECT j.id,j.asset_id,j.upload_id,j.metadata,t.status,t.claim_hash,t.run_id FROM jobs j JOIN metadata_tasks t ON t.job_id=j.id ORDER BY j.id`;
+    for(const id of ['automatic','english']){
+      assert.equal(refreshed.find(row=>row.id===id)!.status,'queued');
+      assert.equal(refreshed.find(row=>row.id===id)!.claim_hash,null);
+      assert.equal(refreshed.find(row=>row.id===id)!.run_id,null);
+    }
+    for(const id of ['manual','cancelled'])assert.equal(refreshed.find(row=>row.id===id)!.status,'review');
+    for(const row of refreshed){assert.equal(row.asset_id,'asset-'+row.id);assert.equal(row.upload_id,'upload-'+row.id);}
+    assert.equal(JSON.parse(refreshed.find(row=>row.id==='manual')!.metadata).patch.title,'Manual sample');
   });
   await t.test('migration succeeds under a role-like 20ms timeout and restores it on commit',async()=>{
     const {sql}=await fixture();

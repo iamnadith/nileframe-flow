@@ -1,0 +1,326 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile,readdir} from 'node:fs/promises';
+import {connect,database} from '../src/server/database';
+import {pool} from '../src/server/github-pool';
+import {replaceRetiredRunner} from '../src/server/runner-retirement';
+import {workerVersion,workerWorkflow} from '../src/server/github-provisioning';
+import {now,seal} from '../src/server/security';
+import {Hono} from 'hono';
+import {browseWorkerRoutes} from '../src/server/browse';
+import type {ContextEnv,Env} from '../src/server/types';
+import type {Account} from '../src/server/github-oauth';
+
+test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings',async t=>{
+  assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to an isolated PostgreSQL database.');
+  const url=new URL(process.env.TEST_DATABASE_URL),admin=connect(url.href);
+  const schema='pool_'+crypto.randomUUID().replaceAll('-','');
+  await admin`CREATE SCHEMA ${admin(schema)}`;
+  url.searchParams.set('search_path',schema);
+  const db=database(url.href,12),migrate=connect(url.href);
+  const original=globalThis.fetch;
+  t.after(async()=>{
+    globalThis.fetch=original;
+    await db.close();await migrate.end();
+    await admin`DROP SCHEMA ${admin(schema)} CASCADE`;await admin.end();
+  });
+  await migrate`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
+  for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort())
+    await migrate.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
+  const env={DB:db,ENCRYPTION_KEY:'c'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test'} as Env;
+  type FixtureRun={id:number;account:number;display_title:string;status:string;html_url:string;hidden:boolean;purpose:string};
+  const runs:FixtureRun[]=[];
+  let posts=0,rejectDispatch=false,uncertainDispatch=false,mismatchedLookup=false,failedLookup=false,runLookups=0;
+  globalThis.fetch=async(input,options)=>{
+    const url=new URL(String(input));
+    assert.equal(url.origin,'https://api.github.com','The test must never reach a live service.');
+    const repo=/^\/repositories\/([12])$/.exec(url.pathname);
+    if(repo){const id=Number(repo[1]);return Response.json({id,owner:{id,login:'sample-'+id},full_name:'sample-'+id+'/worker',private:false});}
+    const path=/^\/repos\/sample-([12])\/worker(.*)$/.exec(url.pathname);
+    assert.ok(path,'Unexpected GitHub fixture route');
+    const account=Number(path[1]);
+    if(path[2]==='/actions/workflows/flow-worker.yml/runs')return Response.json({workflow_runs:runs.filter(run=>run.account===account&&!run.hidden)});
+    if(path[2].startsWith('/actions/runs/')){
+      runLookups++;
+      if(failedLookup)return Response.json({},{status:503});
+      const run=runs.find(run=>run.id===Number(path[2].split('/').at(-1)));
+      return Response.json(mismatchedLookup&&run?{...run,id:run.id+10000}:run);
+    }
+    assert.equal(path[2],'/actions/workflows/flow-worker.yml/dispatches');
+    if(rejectDispatch)return new Response('{}',{status:403});
+    if(uncertainDispatch)throw new TypeError('Fixture connection lost after dispatch');
+    const body=JSON.parse(String(options?.body));
+    assert.ok(['browse','transfer'].includes(body.inputs.purpose));
+    posts++;
+    runs.push({id:posts,account,display_title:'Flow '+body.inputs.dispatch_id,status:'queued',html_url:'https://github.com/fixture',hidden:true,purpose:body.inputs.purpose});
+    return new Response(null,{status:204});
+  };
+  for(let i=1;i<=2;i++)await db.prepare(`INSERT INTO accounts(id,login,token,repository,repository_id,github_id,visibility,state,max_workers,workflow_sha,worker_version,updated_at)
+    VALUES(?,?,?,?,?,?,'public','ready',?,'head',?,?)`).bind(String(i),'sample-'+i,await seal(env,'fixture-access','github:'+i),'sample-'+i+'/worker',String(i),String(i),i===1?2:5,workerVersion,now()).run();
+  await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.example.test','subject','Sample','unused',?)").bind(now()+3600).run();
+  await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Sample','https://panel.example.test','installation','admin')").run();
+  async function reset(){
+    runs.splice(0);posts=0;rejectDispatch=false;uncertainDispatch=false;mismatchedLookup=false;failedLookup=false;runLookups=0;
+    await db.prepare('DELETE FROM source_pages').run();await db.prepare('DELETE FROM metadata_tasks').run();
+    await db.prepare('DELETE FROM dispatches').run();await db.prepare('DELETE FROM jobs').run();
+    await db.prepare('UPDATE browse_runtime SET last_activity=0,active_until=0 WHERE id=1').run();
+    for(let i=1;i<=2;i++)await db.prepare("UPDATE accounts SET enabled=1,state='ready',last_error=NULL,runs='[]',max_workers=CASE WHEN id='1' THEN 2 ELSE 5 END,token=? WHERE id=?")
+      .bind(await seal(env,'fixture-access','github:'+i),String(i)).run();
+  }
+  async function listing(page:number){
+    await db.prepare("INSERT INTO source_pages(id,cache_key,provider,category,page_number,created_at,updated_at) VALUES(?,?,'jable','latest',?,?,?)")
+      .bind('page-'+page,'key-'+page,page,now(),now()).run();
+  }
+  async function transfer(index:number){
+    const id='job-'+index;
+    await db.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,panel_id,available_at,created_at,updated_at)
+      VALUES(?,?,?,?,?,'highest','Sample transfer','panel',?,?,?)`)
+      .bind(id,'asset-'+index,'upload-'+index,'source-'+index,'https://jable.tv/videos/sample-'+index+'/',now(),now(),now()).run();
+  }
+  async function oneSlot(){
+    await db.prepare("UPDATE accounts SET max_workers=1 WHERE id='1'").run();
+    await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await db.prepare('UPDATE browse_runtime SET last_activity=?,active_until=? WHERE id=1').bind(now(),now()+3600).run();
+  }
+  const browseApp=new Hono<ContextEnv>();
+  browseApp.use('*',async(c,next)=>{
+    c.set('account','1');c.set('workerRun','101');c.set('workerPurpose','browse');c.set('credential','pool-browse-fixture');
+    await next();
+  });
+  browseApp.route('/',browseWorkerRoutes);
+  const browseCall=async(path='/browse/claim',data:unknown={})=>{
+    const response=await browseApp.request('https://flow.example.test'+path,
+      {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)},env);
+    const body=await response.text();assert.equal(response.status,200,body);return JSON.parse(body);
+  };
+  await t.test('many listing pages and concurrent requests reserve exactly one browser across accounts',async()=>{
+    await reset();for(let i=1;i<=8;i++)await listing(i);
+    await pool(env,'inspect','1');
+    await Promise.all(Array.from({length:12},()=>pool(env,'auto')));
+    assert.equal(posts,1);assert.equal(runs[0].purpose,'browse');
+    for(let i=0;i<3;i++)await pool(env,'auto');
+    assert.equal(posts,1,'GitHub eventual consistency cannot create another browse worker');
+    await db.prepare('UPDATE dispatches SET updated_at=?').bind(now()-1200).run();
+    await pool(env,'auto');assert.equal(posts,1,'A delayed browse run stays reserved beyond the old ten minute window');
+    runs[0].hidden=false;runs[0].status='in_progress';
+    await pool(env,'auto');assert.equal(posts,1,'An in-progress browser serves later pages');
+    runs[0].hidden=true;await pool(env,'auto');assert.equal(posts,1,'A known run omitted from the list is checked by ID');
+    runs[0].hidden=false;runs[0].status='completed';
+    await pool(env,'auto');assert.equal(posts,2,'A finished browser may be replaced for queued work');
+    assert.ok(runs.every(run=>run.purpose==='browse'));
+  });
+  await t.test('manual browser start works before a page request and reuses an idle running browser',async()=>{
+    await reset();
+    assert.equal((await pool(env,'auto')).submitted.length,0);
+    assert.equal((await pool(env,'browse')).submitted.length,1);
+    assert.equal((await pool(env,'browse')).submitted.length,0);
+    runs[0].hidden=false;runs[0].status='in_progress';
+    assert.equal((await pool(env,'browse')).submitted.length,0);
+    await listing(1);await pool(env,'auto');assert.equal(posts,1);
+  });
+  await t.test('recent browsing activity hands off a finite runner without requiring a queued page',async()=>{
+    await reset();
+    await db.prepare('UPDATE browse_runtime SET last_activity=?,active_until=? WHERE id=1').bind(now(),now()+3600).run();
+    await pool(env,'auto');assert.equal(posts,1);assert.equal(runs[0].purpose,'browse');
+    runs[0].hidden=false;runs[0].status='completed';
+    await pool(env,'auto');assert.equal(posts,2,'The durable activity window survives runner retirement');
+    runs[1].hidden=false;runs[1].status='completed';
+    await db.prepare('UPDATE browse_runtime SET active_until=? WHERE id=1').bind(now()-1).run();
+    await pool(env,'auto');assert.equal(posts,2,'Expired browsing activity cannot perpetually replace idle runners');
+  });
+  await t.test('browser and transfers share the global five and each account limit without losing demand',async()=>{
+    await reset();await listing(1);for(let i=1;i<=8;i++)await transfer(i);
+    await pool(env,'auto');assert.equal(posts,5);
+    assert.equal(runs.filter(run=>run.purpose==='browse').length,1);
+    assert.equal(runs.filter(run=>run.purpose==='transfer').length,4);
+    assert.ok(runs.filter(run=>run.account===1).length<=2);
+    assert.ok(runs.filter(run=>run.account===2).length<=5);
+    await pool(env,'auto');assert.equal(posts,5,'Pending browser and transfer reservations consume capacity');
+    for(const run of runs){run.hidden=false;run.status='in_progress';}
+    await pool(env,'auto');assert.equal(posts,5);
+    const completed=runs.find(run=>run.purpose==='transfer')!;completed.status='completed';
+    await pool(env,'auto');assert.equal(posts,6,'Only the released transfer slot is replenished');
+    assert.equal(runs.filter(run=>run.status!=='completed').length,5);
+    assert.equal(runs.filter(run=>run.purpose==='browse').length,1);
+  });
+  await t.test('transfer-only demand keeps all five slots available for normal workers',async()=>{
+    await reset();for(let i=1;i<=7;i++)await transfer(i);
+    await pool(env,'auto');assert.equal(posts,5);assert.ok(runs.every(run=>run.purpose==='transfer'));
+  });
+  await t.test('a one-slot pool drains files before resuming its durable browsing window',async()=>{
+    await reset();await oneSlot();await listing(1);await transfer(1);await transfer(2);
+    await pool(env,'auto');assert.equal(posts,1);assert.equal(runs[0].purpose,'transfer');
+    await pool(env,'auto');assert.equal(posts,1,'The single pending reservation consumes the only slot');
+    const retiring=runs[0];retiring.hidden=false;retiring.status='in_progress';
+    await pool(env,'inspect');
+    await db.prepare("UPDATE jobs SET status='completed'").run();
+    await replaceRetiredRunner(env,'1',String(retiring.id),{waitMs:500,pause:async()=>{retiring.status='completed';}});
+    assert.equal(posts,2);assert.equal(runs[1].purpose,'browse');
+    assert.equal(runs.filter(run=>run.status!=='completed').length,1);
+    const idleUntil=await db.prepare('SELECT active_until FROM browse_runtime WHERE id=1').first<number>('active_until');
+    assert.ok(idleUntil!==null&&idleUntil>now());
+    assert.equal(await db.prepare("SELECT status FROM source_pages WHERE id='page-1'").first('status'),'queued');
+  });
+  await t.test('idle one-slot browser yields without consuming a pending page or clearing activity',async()=>{
+    await reset();await oneSlot();await listing(1);await transfer(1);
+    const before=await db.prepare('SELECT * FROM browse_runtime WHERE id=1').first();
+    const start=now(),result=await browseCall();
+    assert.equal(result.task,null);assert.ok(result.idleUntil>=start&&result.idleUntil<=now());
+    assert.deepEqual(await db.prepare('SELECT * FROM browse_runtime WHERE id=1').first(),before);
+    assert.deepEqual(await db.prepare("SELECT status,attempts,claim_hash FROM source_pages WHERE id='page-1'").first(),
+      {status:'queued',attempts:0,claim_hash:null});
+    await db.prepare("UPDATE jobs SET status='completed'").run();
+    const resumed=await browseCall();assert.equal(resumed.task.id,'page-1');assert.ok(resumed.idleUntil>now());
+  });
+  await t.test('one-slot priority lets an active page finish and yields at the next idle claim',async()=>{
+    await reset();await oneSlot();await listing(1);
+    const first=await browseCall();assert.equal(first.task.id,'page-1');
+    const active=await db.prepare("SELECT * FROM source_pages WHERE id='page-1'").first();
+    await listing(2);await transfer(1);
+    const occupied=await browseCall();assert.equal(occupied.task,null);assert.ok(occupied.idleUntil>now());
+    assert.deepEqual(await db.prepare("SELECT * FROM source_pages WHERE id='page-1'").first(),active);
+    await browseCall('/browse/page-1/result',{claimToken:first.task.claimToken,items:[],hasNext:false});
+    const idle=await browseCall();assert.equal(idle.task,null);assert.ok(idle.idleUntil<=now());
+    assert.equal(await db.prepare("SELECT attempts FROM source_pages WHERE id='page-2'").first('attempts'),0);
+  });
+  await t.test('one-slot policy preserves explicit starts and ignores long transfer backoff',async()=>{
+    await reset();await oneSlot();await transfer(1);
+    await pool(env,'browse');assert.equal(posts,1);assert.equal(runs[0].purpose,'browse','An explicit browser start remains explicit');
+    await reset();await oneSlot();await listing(1);await transfer(1);
+    await db.prepare("UPDATE jobs SET available_at=? WHERE id='job-1'").bind(now()+600).run();
+    await pool(env,'auto');assert.equal(posts,1);assert.equal(runs[0].purpose,'browse');
+    assert.equal((await browseCall()).task.id,'page-1','Source failure backoff cannot starve browsing');
+    await reset();await oneSlot();await listing(1);await transfer(1);
+    await pool(env,'manual','1');assert.equal(posts,1);assert.equal(runs[0].purpose,'transfer');
+  });
+  await t.test('two files and their metadata use two runners including workers already in progress',async()=>{
+    await reset();for(let i=1;i<=2;i++){
+      await transfer(i);
+      await db.prepare("INSERT INTO metadata_tasks(id,job_id,created_at) VALUES(?,?,?)").bind('metadata-'+i,'job-'+i,now()).run();
+    }
+    await pool(env,'auto');assert.equal(posts,2);
+    for(const run of runs){run.hidden=false;run.status='in_progress';}
+    await pool(env,'auto');assert.equal(posts,2,'Running workers are still counted against the two-file demand');
+    await db.prepare("UPDATE jobs SET status='running',lease_until=?,attempts=max_attempts").bind(now()+90).run();
+    await pool(env,'auto');assert.equal(posts,2,'An active final-attempt transfer remains demand, not a free slot');
+    runs[0].status='completed';await pool(env,'auto');assert.equal(posts,3,'Only one retired runner is replaced');
+  });
+  await t.test('metadata without transfer demand only wakes one auxiliary runner',async()=>{
+    await reset();for(let i=1;i<=4;i++){
+      await transfer(i);
+      await db.prepare("UPDATE jobs SET status='completed' WHERE id=?").bind('job-'+i).run();
+      await db.prepare("INSERT INTO metadata_tasks(id,job_id,created_at) VALUES(?,?,?)").bind('metadata-'+i,'job-'+i,now()).run();
+    }
+    await pool(env,'auto');assert.equal(posts,1);
+    runs[0].hidden=false;runs[0].status='in_progress';
+    await pool(env,'auto');assert.equal(posts,1);
+  });
+  await t.test('removed account runners retain their global slot for the full six-hour maximum',async()=>{
+    await reset();await listing(1);for(let i=1;i<=8;i++)await transfer(i);
+    const id=crypto.randomUUID();
+    await db.prepare("INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at) VALUES(?,'1','observed','101','browse',?,?)")
+      .bind(id,now()-14400,now()-14400).run();
+    runs.push({id:101,account:1,display_title:'Flow '+id,status:'in_progress',html_url:'https://github.com/fixture',hidden:false,purpose:'browse'});
+    await db.prepare("UPDATE accounts SET state='removed',enabled=0,token='' WHERE id='1'").run();
+    await pool(env,'auto');assert.equal(posts,4);
+    assert.equal(runs.filter(run=>run.purpose==='browse').length,1,'A retired account cannot cause a second active browser');
+    assert.equal(runs.filter(run=>run.status!=='completed').length,5);
+  });
+  await t.test('rejected dispatch frees its reservation while an uncertain response fails closed',async()=>{
+    await reset();await listing(1);rejectDispatch=true;
+    await assert.rejects(pool(env,'auto'));
+    assert.equal(await db.prepare("SELECT count(*) AS n FROM dispatches WHERE state<>'completed'").first('n'),0);
+    rejectDispatch=false;await pool(env,'auto');assert.equal(posts,1);
+    await reset();await listing(1);uncertainDispatch=true;
+    await assert.rejects(pool(env,'auto'));uncertainDispatch=false;
+    await pool(env,'auto');assert.equal(posts,0,'An ambiguous accepted dispatch cannot cause a duplicate browser');
+  });
+  await t.test('retirement cannot replace an active GitHub run or consume a sixth slot',async()=>{
+    await reset();for(let i=1;i<=7;i++)await transfer(i);
+    await pool(env,'auto');assert.equal(posts,5);
+    for(const run of runs){run.hidden=false;run.status='in_progress';}
+    await pool(env,'inspect');
+    const retiring=runs[0];
+    await replaceRetiredRunner(env,String(retiring.account),String(retiring.id),{waitMs:0});
+    assert.equal(posts,5);
+    assert.equal(await db.prepare('SELECT state FROM dispatches WHERE run_id=?').bind(String(retiring.id)).first('state'),'observed');
+    assert.equal(runs.filter(run=>run.status!=='completed').length,5);
+    let pauses=0;
+    await replaceRetiredRunner(env,String(retiring.account),String(retiring.id),{waitMs:500,pause:async()=>{
+      pauses++;assert.equal(posts,5,'A live predecessor still consumes its slot');retiring.status='completed';
+    }});
+    assert.equal(pauses,1);assert.equal(posts,6);
+    assert.equal(runs.filter(run=>run.status!=='completed').length,5,'Completion releases one slot, not an extra sixth runner');
+    assert.equal(await db.prepare('SELECT state FROM dispatches WHERE run_id=?').bind(String(retiring.id)).first('state'),'completed');
+  });
+  await t.test('two-file handoff replaces only its retiring worker and an empty queue stops replacements',async()=>{
+    await reset();await transfer(1);await transfer(2);
+    await pool(env,'auto');assert.equal(posts,2);
+    for(const run of runs){run.hidden=false;run.status='in_progress';}
+    await pool(env,'inspect');
+    const retiring=runs[0];
+    await replaceRetiredRunner(env,String(retiring.account),String(retiring.id),{waitMs:500,pause:async()=>{retiring.status='completed';}});
+    assert.equal(posts,3);assert.equal(runs.filter(run=>run.status!=='completed').length,2);
+    await db.prepare("UPDATE jobs SET status='completed'").run();
+    const next=runs.find(run=>run.status!=='completed')!;next.status='completed';
+    await replaceRetiredRunner(env,String(next.account),String(next.id),{waitMs:0});
+    assert.equal(posts,3,'A completed transfer queue cannot keep replacing runners');
+    assert.ok(runs.every(run=>run.purpose==='transfer'));
+  });
+  await t.test('browser retirement preserves a live activity window and stops after inactivity',async()=>{
+    await reset();
+    await db.prepare('UPDATE browse_runtime SET last_activity=?,active_until=? WHERE id=1').bind(now(),now()+3600).run();
+    await pool(env,'auto');assert.equal(posts,1);
+    const retiring=runs[0];retiring.hidden=false;retiring.status='in_progress';
+    await pool(env,'inspect');
+    await replaceRetiredRunner(env,String(retiring.account),String(retiring.id),{waitMs:500,pause:async()=>{retiring.status='completed';}});
+    assert.equal(posts,2);assert.ok(runs.every(run=>run.purpose==='browse'));
+    assert.equal(runs.filter(run=>run.status!=='completed').length,1);
+    await db.prepare('UPDATE browse_runtime SET active_until=? WHERE id=1').bind(now()-1).run();
+    const idle=runs[1];idle.hidden=false;idle.status='completed';
+    await replaceRetiredRunner(env,String(idle.account),String(idle.id),{waitMs:0});
+    assert.equal(posts,2,'One-hour inactivity does not create a replacement browser');
+  });
+  await t.test('retirement replaces a processing poll due shortly without waiting for a scheduled probe',async()=>{
+    await reset();await transfer(1);await pool(env,'auto');assert.equal(posts,1);
+    const retiring=runs[0];retiring.hidden=false;retiring.status='in_progress';
+    await pool(env,'inspect');
+    await db.prepare("UPDATE jobs SET stage='processing',available_at=? WHERE id='job-1'").bind(now()+60).run();
+    retiring.status='completed';
+    await replaceRetiredRunner(env,String(retiring.account),String(retiring.id),{waitMs:0});
+    assert.equal(posts,2,'A replacement can remain alive until the existing processing poll is due');
+    assert.equal(runs.filter(run=>run.status!=='completed').length,1);
+    const waiting=runs[1];waiting.hidden=false;waiting.status='completed';
+    await db.prepare("UPDATE jobs SET stage='queued',available_at=? WHERE id='job-1'").bind(now()+600).run();
+    await replaceRetiredRunner(env,String(waiting.account),String(waiting.id),{waitMs:0});
+    assert.equal(posts,2,'A long source failure backoff is not mistaken for a short processing wait');
+  });
+  await t.test('retirement ignores mismatched run responses, lookup failures and removed accounts',async()=>{
+    await reset();await transfer(1);await pool(env,'auto');
+    const retiring=runs[0];retiring.hidden=false;retiring.status='in_progress';
+    await pool(env,'inspect');
+    const before=await db.prepare('SELECT state,updated_at FROM dispatches WHERE run_id=?').bind(String(retiring.id)).first();
+    mismatchedLookup=true;
+    await replaceRetiredRunner(env,String(retiring.account),String(retiring.id),{waitMs:0});
+    assert.deepEqual(await db.prepare('SELECT state,updated_at FROM dispatches WHERE run_id=?').bind(String(retiring.id)).first(),before);
+    mismatchedLookup=false;failedLookup=true;
+    await replaceRetiredRunner(env,String(retiring.account),String(retiring.id),{waitMs:0});
+    assert.deepEqual(await db.prepare('SELECT state,updated_at FROM dispatches WHERE run_id=?').bind(String(retiring.id)).first(),before);
+    failedLookup=false;
+    await db.prepare("UPDATE accounts SET state='removed',enabled=0,token='' WHERE id=?").bind(String(retiring.account)).run();
+    const requests=runLookups;
+    await replaceRetiredRunner(env,String(retiring.account),String(retiring.id),{waitMs:0});
+    await replaceRetiredRunner(env,String(retiring.account),'invalid-run-id',{waitMs:0});
+    assert.equal(runLookups,requests,'Removed accounts and malformed IDs cannot call GitHub');
+    assert.equal(posts,1);
+    assert.deepEqual(await db.prepare('SELECT state,updated_at FROM dispatches WHERE run_id=?').bind(String(retiring.id)).first(),before);
+  });
+  await t.test('generated workflow gives browser a one-hour idle window within the six-hour runner limit',async()=>{
+    const workflow=workerWorkflow(env,{id:'1'} as Account);
+    assert.match(workflow,/FLOW_WORKER_PURPOSE:/);
+    assert.match(workflow,/FLOW_BROWSE_IDLE_SECONDS: '3600'/);
+    assert.match(workflow,/timeout-minutes: 360/);
+    assert.match(workflow,/FLOW_MAX_SECONDS: '21000'/);
+    assert.match(workflow,/options:\n\s+- transfer\n\s+- browse/);
+  });
+});

@@ -12,11 +12,14 @@ import {browseRoutes,browseWorkerRoutes} from './browse';
 import { metadataRoutes, workerTasks } from './tasks';
 import {metadataLibraryRoutes} from './metadata-library';
 import {maintain} from './maintenance';
+import {DatabaseTimeoutError} from './database';
+import {browseRuntimeRoutes} from './browse-runtime';
 export {maintain} from './maintenance';
 
 const app=new Hono<ContextEnv>();
 app.use('/api/*',async(c,next)=>{ await next(); c.header('Cache-Control','no-store'); c.header('X-Content-Type-Options','nosniff'); c.header('Referrer-Policy','no-referrer'); });
 app.onError((error,c)=>{
+  if(error instanceof DatabaseTimeoutError)return c.json({error:'The database is busy or its connection stalled. Retry shortly.'},503);
   if(error instanceof HTTPException) return c.json({error:error.message},error.status);
   if(error instanceof ZodError) return c.json({error:'Invalid request.',fields:error.issues.map(i=>({path:i.path.join('.'),message:i.message}))},400);
   console.warn('Flow request failed',error.name); return c.json({error:'The operation could not be completed. Retry after checking the connection.'},503);
@@ -32,9 +35,13 @@ app.use('/api/*',async(c,next)=>{
   c.set('session',hash); await next();
 });
 app.route('/api',operator);
-app.get('/api/health',c=>c.json({name:'Nileframe Flow',version:1,status:'ok'}));
+app.get('/api/health',async c=>{
+  await c.env.DB.prepare('SELECT 1 AS ready').first();
+  return c.json({name:'Nileframe Flow',version:1,release:'worker-pool-2',status:'ok',database:'ready'});
+});
 app.route('/api/github',githubRoutes);
 app.route('/api',browseRoutes);
+app.route('/api',browseRuntimeRoutes);
 app.route('/api',metadataRoutes);
 app.route('/api',metadataLibraryRoutes);
 app.route('/api',uploadRoutes);
@@ -79,15 +86,15 @@ app.delete('/api/connections/:id',async c=>{
 });
 app.get('/api/overview',async c=>{
   const [counts,recent,workers,watchers]=await c.env.DB.batch([
-    c.env.DB.prepare('SELECT status,count(*) AS total,sum(bytes) AS bytes FROM jobs GROUP BY status'),
-    c.env.DB.prepare('SELECT id,title,status,stage,bytes,total_bytes,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id,error,panel_id FROM jobs ORDER BY updated_at DESC LIMIT 12'),
+    c.env.DB.prepare('SELECT status,count(*) AS total,sum(bytes) AS bytes,sum(uploaded_bytes) AS uploaded_bytes FROM jobs GROUP BY status'),
+    c.env.DB.prepare('SELECT id,title,status,stage,bytes,uploaded_bytes,total_bytes,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id,error,panel_id FROM jobs ORDER BY updated_at DESC LIMIT 12'),
     c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed'"),
     c.env.DB.prepare('SELECT count(*) AS total,sum(enabled) AS enabled FROM watchers')]);
   return c.json({counts:counts.results,recent:recent.results,workers:workers.results,watchers:watchers.results[0]});
 });
 app.get('/api/jobs',async c=>{
   const cursor=Number(c.req.query('before')??Number.MAX_SAFE_INTEGER); if(!Number.isSafeInteger(cursor)) throw new HTTPException(400,{message:'Invalid cursor.'});
-  return c.json({jobs:(await c.env.DB.prepare(`SELECT id,asset_id,upload_id,title,source_url,quality,reference_code,panel_id,status,stage,bytes,total_bytes,media_id,metadata_status,error,updated_at,created_at FROM jobs WHERE created_at<=? ORDER BY created_at DESC,id LIMIT 100`).bind(cursor).all()).results});
+  return c.json({jobs:(await c.env.DB.prepare(`SELECT id,asset_id,upload_id,title,source_url,quality,reference_code,panel_id,status,stage,bytes,uploaded_bytes,total_bytes,media_id,metadata_status,error,updated_at,created_at FROM jobs WHERE created_at<=? ORDER BY created_at DESC,id LIMIT 100`).bind(cursor).all()).results});
 });
 app.post('/api/jobs',async c=>{ const job=await createJob(c.env,jobInput.parse(await boundedJson(c.req.raw))); return c.json({job},201); });
 app.get('/api/jobs/:id',async c=>{
@@ -125,27 +132,67 @@ app.post('/api/watchers/:id/control',async c=>{
 app.use('/api/worker/*',async(c,next)=>{
   if(c.req.path==='/api/worker/exchange') return next();
   const token=c.req.header('authorization')?.match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1];
-  const account=token?await c.env.DB.prepare(`SELECT a.id FROM worker_credentials w JOIN accounts a ON a.id=w.account_id
-    WHERE w.hash=? AND w.expires_at>? AND a.enabled=1`).bind(await digest(token),now()).first<{id:string}>():null;
+  const hash=token?await digest(token):'';
+  const account=token?await c.env.DB.prepare(`SELECT a.id,w.run_id,w.purpose FROM worker_credentials w JOIN accounts a ON a.id=w.account_id
+    WHERE w.hash=? AND w.expires_at>? AND a.enabled=1`).bind(hash,now()).first<{id:string;run_id:string|null;purpose:'browse'|'transfer'}>():null;
   if(!account) throw new HTTPException(401,{message:'The worker credential expired or was revoked.'});
-  c.set('account',account.id); await next();
+  c.set('account',account.id);c.set('workerRun',account.run_id);c.set('workerPurpose',account.purpose);c.set('credential',hash);
+  const browse=c.req.path.startsWith('/api/worker/browse/');
+  if(browse&&account.purpose!=='browse'||!browse&&account.purpose==='browse'&&!['/api/worker/work-state','/api/worker/retire'].includes(c.req.path))
+    throw new HTTPException(403,{message:'This runner is assigned to a different kind of work.'});
+  await next();
 });
 app.route('/api/worker',workerTasks);
 app.route('/api/worker',browseWorkerRoutes);
 app.get('/api/worker/work-state',async c=>{
-  // Scheduled probes must wake due metadata retries even with no browser open.
+  if(c.get('workerPurpose')==='browse'){
+    const ready=await c.env.DB.prepare(`SELECT active_until AS "idleUntil",active_until>? OR EXISTS(
+      SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?)) AS "hasWork" FROM browse_runtime WHERE id=1`)
+      .bind(now(),now()).first<{idleUntil:number;hasWork:boolean}>();
+    return c.json({...ready,purpose:'browse',idleSeconds:3600});
+  }
+  // Scheduled transfer probes also wake due metadata retries without a browser.
   await maintain(c.env);
   const ready=await c.env.DB.prepare(`SELECT
-    EXISTS(SELECT 1 FROM jobs WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
+    EXISTS(SELECT 1 FROM jobs WHERE ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
     EXISTS(SELECT 1 FROM metadata_tasks WHERE status='queued' OR (status='running' AND lease_until<?)) OR
-    EXISTS(SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR (status='running' AND lease_until<?))) OR
     EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready`)
-    .bind(now(),now(),now(),now(),now(),now()).first<{ready:boolean}>();return c.json({hasWork:!!ready?.ready});
+    .bind(now(),now()+90,now(),now(),now(),now()).first<{ready:boolean}>();return c.json({hasWork:!!ready?.ready,purpose:'transfer'});
+});
+app.post('/api/worker/retire',async c=>{
+  if(c.req.raw.body)await boundedJson(c.req.raw);
+  const run=c.get('workerRun');
+  if(!run)return c.json({retired:true});
+  await c.env.DB.batch([
+    c.env.DB.prepare(`WITH released AS (UPDATE jobs SET status=CASE WHEN status='cancel_requested' THEN 'cancelled' WHEN status='pause_requested' THEN 'paused' WHEN attempts>=max_attempts THEN 'failed' ELSE 'queued' END,
+      claim_hash=NULL,lease_until=NULL,available_at=?,updated_at=? WHERE account_id=? AND worker_id=? AND status IN ('running','pause_requested','cancel_requested') RETURNING id,generation)
+      INSERT INTO events(job_id,kind,data,dedupe,created_at) SELECT id,'runner_retired',json_build_object('runId',?::text,'generation',generation)::text,?||id,? FROM released ON CONFLICT(dedupe) DO NOTHING`)
+      .bind(now(),now(),c.get('account'),run,run,'retire:'+run+':',now()),
+    c.env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN attempts>=5 THEN 'lookup_failed' ELSE 'queued' END,
+      claim_hash=NULL,lease_until=NULL,account_id=NULL,run_id=NULL,next_retry_at=0,
+      error=CASE WHEN attempts>=5 THEN '[{"provider":"flow","error":"The metadata runner stopped repeatedly. Request a fresh lookup."}]' ELSE error END
+      WHERE account_id=? AND run_id=? AND status='running'`).bind(c.get('account'),run),
+    c.env.DB.prepare(`UPDATE source_pages SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,
+      claim_hash=NULL,lease_until=NULL,account_id=NULL,run_id=NULL,error=CASE WHEN attempts>=3 THEN 'The browsing runner stopped before returning this page. Reload to retry.' ELSE error END
+      WHERE account_id=? AND run_id=? AND status='running'`).bind(c.get('account'),run),
+    c.env.DB.prepare('UPDATE watchers SET scan_token=NULL,scan_account=NULL,scan_until=NULL,scan_run_id=NULL WHERE scan_account=? AND scan_run_id=?').bind(c.get('account'),run),
+    c.env.DB.prepare('DELETE FROM worker_credentials WHERE account_id=? AND run_id=?').bind(c.get('account'),run),
+  ]);
+  c.header('X-Flow-Retired-Account',c.get('account'));c.header('X-Flow-Retired-Run',run);
+  return c.json({retired:true});
 });
 const claimInput=z.object({claimToken:z.string().length(43),generation:z.number().int().positive()});
 app.post('/api/worker/claim',async c=>{
   const {workerId}=z.object({workerId:z.string().min(1).max(150)}).parse(await boundedJson(c.req.raw));
-  await maintain(c.env); return c.json({job:await claimJob(c.env,c.get('account'),workerId)});
+  if(c.get('workerRun')&&workerId!==c.get('workerRun'))throw new HTTPException(403,{message:'The worker identity does not match its GitHub run.'});
+  await maintain(c.env);
+  const job=await claimJob(c.env,c.get('account'),workerId);
+  if(job)return c.json({job});
+  const pending=await c.env.DB.prepare(`SELECT
+    (SELECT min(available_at) FROM jobs WHERE status='queued' AND stage='processing' AND attempts<max_attempts AND available_at>? AND available_at<=?) AS "nextWakeAt",
+    EXISTS(SELECT 1 FROM metadata_tasks WHERE status='queued') OR EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS "hasAuxiliary"`)
+    .bind(now(),now()+90,now(),now()).first<{nextWakeAt:number|null;hasAuxiliary:boolean}>();
+  return c.json({job:null,...pending});
 });
 app.post('/api/worker/jobs/:id/heartbeat',async c=>{
   const input=claimInput.parse(await boundedJson(c.req.raw)); const job=await requireClaim(c.env,c.req.param('id'),c.get('account'),input.claimToken,input.generation);
@@ -165,8 +212,9 @@ app.post('/api/worker/jobs/:id/release',async c=>{
   const waiting=input.outcome==='processing';
   if(waiting && (job.stage!=='processing'||!job.media_id)) throw new HTTPException(409,{message:'Processing requires a registered media receipt.'});
   const state=job.status==='cancel_requested'?'cancelled':job.status==='pause_requested'?'paused':waiting?'queued':input.outcome==='retry'?(job.attempts>=job.max_attempts?'failed':'queued'):input.outcome;
+  const handoff=input.outcome==='retry'&&input.reason==='Worker paused or its time budget ended.';
   const released=await c.env.DB.prepare(`UPDATE jobs SET status=?,error=?,available_at=?,claim_hash=NULL,lease_until=NULL,updated_at=?,attempts=CASE WHEN ?=1 THEN 0 ELSE attempts END WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND status=?`)
-     .bind(state,waiting?null:input.reason,now()+(waiting?60:Math.min(900,2**job.attempts*5)),now(),Number(waiting),job.id,job.generation,job.claim_hash,now(),job.status).run();
+     .bind(state,waiting?null:input.reason,now()+(waiting?60:handoff?0:Math.min(900,2**job.attempts*5)),now(),Number(waiting),job.id,job.generation,job.claim_hash,now(),job.status).run();
   if(!released.meta.changes) throw new HTTPException(409,{message:'The job changed before release.'});
   await appendEvent(c.env,job.id,state,{reason:input.reason,generation:job.generation},crypto.randomUUID()); return c.json({ok:true});
 });

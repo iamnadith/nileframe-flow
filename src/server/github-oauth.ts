@@ -8,6 +8,13 @@ export type Account={
   enabled:number; max_workers:number; github_id:string; token:string; workflow_sha:string; worker_version:string;
   visibility:string; runs:string; last_error:string|null; access?:string;
 };
+export type GitHubUser={id:number;login:string};
+export type GitHubRepository={
+  id:number;owner:GitHubUser;full_name:string;default_branch:string;private:boolean;fork:boolean;archived:boolean;disabled:boolean;
+  source?:{id:number};parent?:{id:number};
+};
+export type GitHubRun={id:number;status:string;display_title?:string;html_url:string;run_attempt:number;path?:string};
+export type GitHubContent={content:string};
 export const source='iamnadith/nileframe-flow';
 export const sourceId='1504166396';
 export const configured=(env:Env)=>!!(env.GITHUB_CLIENT_ID&&env.GITHUB_CLIENT_SECRET);
@@ -38,7 +45,7 @@ function operation(path:string,method:string){
   return 'read repository details';
 }
 
-async function api(token:string,path:string,method='GET',body?:unknown,allow404=false,scope?:string):Promise<any>{
+async function api<T>(token:string,path:string,method='GET',body?:unknown,allow404=false,scope?:string):Promise<T|null>{
   checkGrant(token,null);
   const response=await fetch('https://api.github.com'+path,{method,cache:'no-store',headers:{
     authorization:'Bearer '+token,accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',
@@ -62,10 +69,12 @@ async function api(token:string,path:string,method='GET',body?:unknown,allow404=
   const text=await response.text();
   return text?JSON.parse(text):null;
 }
-export async function github(env:Env,account:Account,path:string,method='GET',body?:unknown,allow404=false){
+export function github<T>(env:Env,account:Account,path:string,method?:string,body?:unknown,allow404?:false):Promise<T>;
+export function github<T>(env:Env,account:Account,path:string,method:string,body:unknown,allow404:true):Promise<T|null>;
+export async function github<T>(env:Env,account:Account,path:string,method='GET',body?:unknown,allow404=false):Promise<T|null>{
   if(!account.token)conflict('Reconnect this account through GitHub.');
   account.access??=await unseal<string>(env,account.token,'github:'+account.id);
-  return api(account.access!,path,method,body,allow404);
+  return api<T>(account.access!,path,method,body,allow404);
 }
 
 type Ctx=Context<ContextEnv>;
@@ -94,8 +103,8 @@ export async function callback(c:Ctx,provision:(env:Env,account:Account)=>Promis
   const grant=response.ok?await response.json() as {access_token?:string;scope?:string}:null;
   const token=grant?.access_token;
   if(!token)return c.redirect('/?view=workers&github=exchange');
-  let user;
-  try{user=await api(token,'/user','GET',undefined,false,grant?.scope);}
+  let user:GitHubUser;
+  try{user=(await api<GitHubUser>(token,'/user','GET',undefined,false,grant?.scope))!;}
   catch(error){
     if(error instanceof GrantError)return c.redirect('/?view=workers&github='+error.reason);
     throw error;

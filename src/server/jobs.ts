@@ -67,7 +67,7 @@ export async function appendEvent(env: Env, jobId: string, kind: string, data: u
 export async function claimJob(env: Env, account: string, worker: string) {
   const claim=random(), hash=await digest(claim);
   // A single conditional UPDATE is the serialization point across all runners.
-  const job=await env.DB.prepare(`UPDATE jobs SET status='running',generation=generation+1,claim_hash=?,worker_id=?,account_id=?,
+  const job=await env.DB.prepare(`UPDATE jobs SET status='running',generation=generation+1,uploaded_bytes=CASE WHEN stage='uploading' THEN 0 ELSE uploaded_bytes END,claim_hash=?,worker_id=?,account_id=?,
     lease_until=?,attempts=attempts+1,updated_at=? WHERE id=(SELECT id FROM jobs
     WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts
     ORDER BY priority DESC,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now()).first<Job>();
@@ -83,7 +83,7 @@ export async function requireClaim(env: Env,id: string,account: string,claim: st
 }
 export const checkpointInput=z.object({claimToken:z.string().length(43),generation:z.number().int().positive(),eventId:z.uuid(),
   stage:z.enum(['downloading','downloaded','uploading','uploaded','registering','registered','processing','completed']),
-  bytes:z.number().int().nonnegative().optional(),totalBytes:z.number().int().positive().max(8*1024**3).optional(),
+  bytes:z.number().int().nonnegative().optional(),uploadedBytes:z.number().int().nonnegative().max(8*1024**3).optional(),totalBytes:z.number().int().positive().max(8*1024**3).optional(),
   sha256:z.string().regex(/^[a-f0-9]{64}$/).optional(),mediaId:z.string().min(1).max(100).optional(),objectKey:z.string().max(1024).optional(),metadataRevision:z.number().int().nonnegative().optional(),
   uploadInput:z.object({id:z.uuid(),title:z.string().min(1).max(200),originalName:z.string().min(1).max(255).regex(/^[^/\\\x00-\x1f]+$/),type:z.literal('video'),hidden:z.boolean(),tags:z.array(z.string().max(80)).max(24),albums:z.array(z.string().regex(/^[\w-]{1,100}$/)).max(24),source:z.object({mime:z.enum(['video/mp4','video/quicktime','video/x-matroska','video/x-msvideo','video/webm','video/x-m4v']),size:z.number().int().positive().max(8*1024**3)})}).optional()});
 const stages=['queued','downloading','downloaded','uploading','uploaded','registering','registered','processing','completed'];
@@ -97,29 +97,40 @@ export async function checkpoint(env: Env,id: string,account: string,input: z.in
   if(input.uploadInput&&(input.uploadInput.id!==job.upload_id||(saved?.upload_input&&JSON.stringify(JSON.parse(saved.upload_input))!==JSON.stringify(input.uploadInput))))throw new HTTPException(409,{message:'The immutable upload request does not match this asset.'});
   if(stages.indexOf(input.stage)>=stages.indexOf('registered') && !(input.mediaId||job.media_id)) throw new HTTPException(409,{message:'Registration requires an authoritative media receipt.'});
   const registered=stages.indexOf(input.stage)>=stages.indexOf('registered');
+  const uploaded=stages.indexOf(input.stage)>=stages.indexOf('uploaded');
+  const confirmingUpload=uploaded&&stages.indexOf(job.stage)<stages.indexOf('uploaded');
+  const total=input.totalBytes??job.total_bytes;
+  if(input.uploadedBytes!==undefined){
+    if(stages.indexOf(input.stage)<stages.indexOf('uploading'))throw new HTTPException(400,{message:'Upload progress requires the uploading stage.'});
+    if(total===null||input.uploadedBytes>total)throw new HTTPException(400,{message:'Upload progress exceeds the known file size.'});
+  }
+  if(total!==null&&(job.uploaded_bytes??0)>total)throw new HTTPException(400,{message:'The file size is smaller than already confirmed upload progress.'});
   if(!registered && input.mediaId) throw new HTTPException(409,{message:'A media ID requires registration.'});
-  if(registered) {
-    if(!job.sha256 || !job.object_key) throw new HTTPException(409,{message:'Missing upload identity.'});
+  if(registered||confirmingUpload) {
+    const objectKey=job.object_key||input.objectKey;
+    if(!job.sha256||!objectKey||total===null) throw new HTTPException(409,{message:'Missing upload identity.'});
     const panel=await destination(env,job.panel_id);
     const receipt=await externalJson(panel.url+'/api/v1/integrations/uploads/'+job.upload_id,{headers:{
       authorization:'Bearer '+panel.token,'X-Nileframe-Installation':panel.installationId,'X-Nileframe-Generation':String(job.generation)}});
-    if(receipt.status!=='registered'||receipt.assetId!==job.asset_id||receipt.workId!==id||receipt.uploadId!==job.upload_id||
+    if(!(registered?receipt.status==='registered':['uploaded','registered'].includes(receipt.status))||receipt.assetId!==job.asset_id||receipt.workId!==id||receipt.uploadId!==job.upload_id||
        receipt.installationId!==panel.installationId||receipt.generation!==job.generation||receipt.declaredSha256!==job.sha256||
-       receipt.objectKey!==job.object_key||receipt.mediaId!==(job.media_id||input.mediaId)||
+       receipt.objectKey!==objectKey||(registered&&receipt.mediaId!==(job.media_id||input.mediaId))||
        (input.stage==='completed' && receipt.processorStatus!=='ready'))
       throw new HTTPException(409,{message:'Media Panel could not confirm this exact registration or processing state.'});
-    input.metadataRevision=receipt.metadataRevision;
+    if(registered)input.metadataRevision=receipt.metadataRevision;
   }
   if(input.totalBytes && (input.bytes??job.bytes)>input.totalBytes) throw new HTTPException(400,{message:'Progress exceeds the file size.'});
-  const statement=env.DB.prepare(`UPDATE jobs SET stage=?,status=?,bytes=greatest(bytes,?),total_bytes=coalesce(?,total_bytes),sha256=coalesce(sha256,?),
+  const statement=env.DB.prepare(`UPDATE jobs SET stage=?,status=?,bytes=greatest(bytes,?),uploaded_bytes=greatest(uploaded_bytes,?),total_bytes=coalesce(?,total_bytes),sha256=coalesce(sha256,?),
     media_id=coalesce(media_id,?),object_key=coalesce(object_key,?),metadata_revision=coalesce(?,metadata_revision),updated_at=?
     ,upload_input=coalesce(upload_input,?)
     WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND status='running' AND stage=? AND media_id IS NOT DISTINCT FROM ? AND sha256 IS NOT DISTINCT FROM ? AND object_key IS NOT DISTINCT FROM ? AND (?!='completed' OR (metadata_version=? AND (metadata_version=metadata_synced_version OR (metadata_version=0 AND reference_code=''))))`)
-    .bind(input.stage,input.stage==='completed'?'completed':'running',input.bytes??0,input.totalBytes??null,input.sha256??null,input.mediaId??null,input.objectKey??null,
+    .bind(input.stage,input.stage==='completed'?'completed':'running',input.bytes??0,uploaded?(total??0):(input.uploadedBytes??0),input.totalBytes??null,input.sha256??null,input.mediaId??null,input.objectKey??null,
       input.metadataRevision??null,now(),input.uploadInput?JSON.stringify(input.uploadInput):null,id,input.generation,job.claim_hash,now(),job.stage,job.media_id,job.sha256,job.object_key,input.stage,job.metadata_version);
-  const [result]=await env.DB.batch([statement,env.DB.prepare(`INSERT INTO events(job_id,kind,data,dedupe,created_at)
+  // Byte telemetry updates the live counter; stage transitions remain the
+  // durable journey so long uploads do not create thousands of trace events.
+  const [result]=input.stage===job.stage&&input.uploadedBytes!==undefined?[await statement.run()]:await env.DB.batch([statement,env.DB.prepare(`INSERT INTO events(job_id,kind,data,dedupe,created_at)
     SELECT id,?,?,?,? FROM jobs WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND stage=?
-    ON CONFLICT(dedupe) DO NOTHING`).bind(input.stage,JSON.stringify({generation:input.generation,bytes:input.bytes,mediaId:input.mediaId}),id+':'+input.generation+':'+input.eventId,now(),id,input.generation,job.claim_hash,now(),input.stage)]);
+    ON CONFLICT(dedupe) DO NOTHING`).bind(input.stage,JSON.stringify({generation:input.generation,bytes:input.bytes,uploadedBytes:uploaded?(total??0):input.uploadedBytes,mediaId:input.mediaId}),id+':'+input.generation+':'+input.eventId,now(),id,input.generation,job.claim_hash,now(),input.stage)]);
   if(!result.meta.changes) throw new HTTPException(409,{message:'The worker claim changed.'});
 }
 export async function controlJob(env: Env,id: string,operation: string) {

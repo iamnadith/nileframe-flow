@@ -24,10 +24,17 @@ node tools/audit-local.mjs --test-build
 node tools/audit-local.mjs --test-api
 node tools/audit-local.mjs --test-migrations
 node tools/audit-local.mjs --test-library
+node tools/audit-local.mjs --test-pool
+node tools/audit-local.mjs --test-progress
+node tools/audit-local.mjs --test-metadata-sync
+node tools/audit-local.mjs --test-database
+pnpm exec tsx --test test/upload-client.test.ts
 node tools/audit-local.mjs --test-metadata-ui
 node tools/audit-local.mjs --test-panel-access-ui
 node tools/audit-local.mjs --test-worker-removal
 node tools/audit-local.mjs --test-site-browser
+node tools/audit-local.mjs --test-browse-runner-ui
+node tools/audit-local.mjs --test-auth-recovery-ui
 node tools/audit-local.mjs --keep
 ~~~
 
@@ -59,3 +66,5 @@ The --test-site-browser fixture uses generated sample listing records rather tha
 The metadata library test exercises provider IDs, aliases, English display priority, exact asset/media associations, stale approvals, edited cast membership and concurrent indexing. The metadata UI test uses intercepted sample API responses for review drafts, missing English fields, actor/release links, original text and mobile layout. The panel access UI test holds and cancels consent requests, checks immutable input snapshots and verifies that unmounted or stale requests cannot queue transfers. The source browser test also verifies that panel consent preserves selections and resumes the original operation.
 
 The full integration audit verifies that real Media Panel consent recovers a previously approval-blocked asset, then checks English metadata, actor identities and project data in both Flow and the exact registered Media Panel record. Live provider availability is checked separately with [the read-only metadata audit](metadata-providers.md).
+
+The pool suite checks shared capacity, per-account limits, purpose isolation, two-file demand, delayed run visibility, retirement handoff, and browsing yielding to transfers when only one slot is configured. Progress tests check generation fencing, monotonic counters, retry reset, exact receipt bindings, and phase-aware display. Multipart client tests check acknowledged parts, stale generations, and transient telemetry failures. Database recovery tests hold real PostgreSQL locks and verify bounded failure, rollback, and recovery through a replacement pool. Browser recovery tests verify the one-hour browsing control and an authentication failure followed by Retry.

@@ -73,7 +73,7 @@ if(process.argv.includes('--test-build')){
       assert.equal((await pg.db.query('SELECT * FROM flow_migrations')).rowCount,migrationCount);
     }
   }finally{await cleanup();}
-}else if(process.argv.includes('--test-site-browser')||process.argv.includes('--test-metadata-ui')||process.argv.includes('--test-panel-access-ui')){
+}else if(['--test-site-browser','--test-metadata-ui','--test-panel-access-ui','--test-browse-runner-ui','--test-auth-recovery-ui'].some(flag=>process.argv.includes(flag))){
   try{
     const pg=await database(),flowPort=await port(),flowOrigin='http://127.0.0.1:'+flowPort;
     const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:pg.url}});
@@ -81,19 +81,19 @@ if(process.argv.includes('--test-build')){
     const accountId=randomUUID(),connectionId=randomUUID(),token=secret(),key=secret();
     const time=Math.floor(Date.now()/1000);
     await pg.db.query("INSERT INTO accounts(id,login,token,repository_id,state,updated_at) VALUES($1,'browse-fixture','fixture-token','fixture-repo','ready',$2)",[accountId,time]);
-    await pg.db.query('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES($1,$2,$3)',[hash(token),accountId,time+3600]);
+    await pg.db.query('INSERT INTO worker_credentials(hash,account_id,expires_at,purpose) VALUES($1,$2,$3,\'browse\')',[hash(token),accountId,time+21600]);
     await pg.db.query("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES($1,'https://hub.example.test','fixture-operator','Fixture connection','fixture-token',$2)",[connectionId,time+3600]);
     await pg.db.query("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('fixture-panel',$1,'Fixture Media Panel','https://panel.example.test',$2,'admin')",[connectionId,randomUUID()]);
     const server=processRun('flow',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,NODE_ENV:'production',DATABASE_URL:pg.url,PUBLIC_ORIGIN:flowOrigin,SETUP_KEY:key,ENCRYPTION_KEY:randomBytes(32).toString('hex'),ALLOW_LOOPBACK:'true',GITHUB_CLIENT_ID:'',GITHUB_CLIENT_SECRET:'',NILEFRAME_DASHBOARD_URL:''}});
     await waitHttp(flowOrigin+'/api/health',server);
     const metadataUi=process.argv.includes('--test-metadata-ui'),panelAccessUi=process.argv.includes('--test-panel-access-ui');
-    const script=metadataUi?'metadata-ui':panelAccessUi?'panel-access-ui':'site-browser';
+    const script=metadataUi?'metadata-ui':panelAccessUi?'panel-access-ui':process.argv.includes('--test-browse-runner-ui')?'browse-runner-ui':process.argv.includes('--test-auth-recovery-ui')?'auth-recovery-ui':'site-browser';
     const check=processRun(script,process.execPath,['tools/audit-'+script+'.mjs'],{cwd:root,env:{...process.env,FLOW_TEST_URL:flowOrigin,FLOW_TEST_SETUP_KEY:key,FLOW_TEST_WORKER_TOKEN:token}});
     const code=await check.done;
     console.log(check.auditLog);
     if(code!==0&&server.auditLog)console.log(server.auditLog.slice(-4000));
     assert.equal(code,0,check.auditLog);
-    if(!metadataUi&&!panelAccessUi){
+    if(script==='site-browser'){
       assert.equal((await pg.db.query('SELECT count(*)::int AS n FROM jobs')).rows[0].n,2);
       assert.equal((await pg.db.query('SELECT count(DISTINCT asset_id)::int AS n FROM jobs')).rows[0].n,2);
     }
@@ -117,10 +117,10 @@ if(process.argv.includes('--test-build')){
     assert.deepEqual(row,{state:'removed',token:'',enabled:'0'});
     assert.equal((await pg.db.query('SELECT * FROM worker_credentials WHERE account_id=$1',[fixtureId])).rowCount,0);
   }finally{await cleanup();}
-}else if(process.argv.includes('--test-api')||process.argv.includes('--test-migrations')||process.argv.includes('--test-library')){
+}else if(['--test-api','--test-migrations','--test-library','--test-pool','--test-database','--test-progress','--test-metadata-sync'].some(flag=>process.argv.includes(flag))){
   try{
     const pg=await database();
-    const entry=process.argv.includes('--test-library')?'test/metadata-library.test.ts':process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
+    const entry=process.argv.includes('--test-metadata-sync')?'test/metadata-sync.test.ts':process.argv.includes('--test-progress')?'test/transfer-progress.test.ts':process.argv.includes('--test-database')?'test/database-recovery.test.ts':process.argv.includes('--test-pool')?'test/github-pool.test.ts':process.argv.includes('--test-library')?'test/metadata-library.test.ts':process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
     const tests=processRun('tests',process.execPath,['--import','tsx','--test',entry],{cwd:root,env:{...process.env,TEST_DATABASE_URL:pg.url}});
     process.exitCode=await tests.done;
     console.log(tests.auditLog);
@@ -260,6 +260,10 @@ if(process.argv.includes('--test-build')){
   const panelCookie='authjs.session-token='+await encode({secret:panelSecret,salt:'authjs.session-token',maxAge:3600,token:{sub:localId,id:localId,email,role:'superadmin',status:'active',sessionKind:'web',webSessionId}});
   const panelHeaders={authorization:'Bearer '+tokens.access_token,'X-Nileframe-Installation':installationId,'X-Nileframe-Generation':'1'};
   await scenario('Media Panel requires verified local project approval',async()=>{
+    // Compile the fixture's integration route before Flow's bounded HTTP call.
+    // Production runs a compiled server; a cold Next development compilation
+    // must not be mistaken for an integration request timing out.
+    await waitHttp(panelOrigin+'/api/v1/integrations/session');
     const target=(await expect(await flowCall('/connections'),200)).panels[0];
     const blocked=(await expect(await flowCall('/jobs',{sourceUrl:storageOrigin+'/sample.mp4',title:'Synthetic sample video',referenceCode:'SAMPLE-001',panelId:target.id}),201)).job;
     await flow.db.query("UPDATE jobs SET status='failed',error='panel_approval_required' WHERE id=$1",[blocked.id]);
@@ -289,6 +293,7 @@ if(process.argv.includes('--test-build')){
     await runWorker();const trace=await expect(await flowCall('/jobs/'+job.id),200);assert.ok(trace.job.media_id,JSON.stringify(trace));
     const rows=await panel.db.query('SELECT * FROM media WHERE id=$1',[trace.job.media_id]);assert.equal(rows.rows.length,1);assert.equal(rows.rows[0].transcode_status,'pending');
     const saved=objects.get(trace.job.object_key);assert.ok(saved);assert.equal(hash(saved),hash(sample));assert.equal(trace.job.sha256,hash(sample));job={...job,...trace.job};
+    assert.equal(trace.job.uploaded_bytes,sample.length);
   });
   await scenario('Lost registration response reconciles without another media row or upload',async()=>{
     const before=puts;await flow.db.query("UPDATE jobs SET available_at=0 WHERE id=$1",[job.id]);await runWorker();assert.equal(puts,before);
@@ -301,8 +306,10 @@ if(process.argv.includes('--test-build')){
     const {task}=await expect(await workerCall('/metadata/claim',{}),200);
     assert.equal(task.jobId,job.id);
     const patch={referenceCode:'SAMPLE-001',title:'Verified sample title',studio:'Verified sample studio',performers:['Verified sample performer'],tags:['sample']};
-    const provenance=Object.fromEntries(Object.keys(patch).map(field=>[field,{provider:'javdb',referenceCode:'SAMPLE-001',sourceUrl:'https://javdb.com/v/fixture',fetchedAt:new Date().toISOString()}]));
-    const result=await expect(await workerCall('/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[{provider:'javdb',referenceCode:'SAMPLE-001',patch,provenance,projectData:{presentation:{language:'en',formatVersion:2,original:{title:'Original fixture title'}},releaseDate:'2026-12-20',entities:[{kind:'performer',provider:'javdb',sourceId:'fixture-actor',name:'Verified sample performer',sourceUrl:'https://javdb.com/actors/fixture-actor'}]}}]}),200);
+    const provenance=Object.fromEntries(Object.keys(patch).map(field=>[field,{provider:'javtrailers',referenceCode:'SAMPLE-001',sourceUrl:'https://javtrailers.com/video/fixture00001',fetchedAt:new Date().toISOString()}]));
+    const result=await expect(await workerCall('/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[{provider:'javtrailers',referenceCode:'SAMPLE-001',patch,provenance,projectData:{presentation:{language:'en',formatVersion:3,original:{title:'Original fixture title'}},releaseDate:'2026-12-20',englishTitleSource:'source-published',titleTranslationStatus:'not-declared',
+      performerLookups:[{provider:'javtrailers',sourceId:'fixture-actor',name:'Verified sample performer',originalName:'Original performer',sourceUrl:'https://javtrailers.com/casts/fixture-actor',status:'verified',fetchedAt:new Date().toISOString()}],
+      entities:[{kind:'performer',provider:'javtrailers',sourceId:'fixture-actor',name:'Verified sample performer',sourceUrl:'https://javtrailers.com/casts/fixture-actor'}]}}]}),200);
     assert.equal(result.autoApproved,true);
     const before=puts;
     await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);
@@ -321,6 +328,9 @@ if(process.argv.includes('--test-build')){
     const panelProject=(await panel.db.query('SELECT project_data FROM nileframe_project_assets WHERE asset_id=$1',[job.asset_id])).rows[0];
     assert.equal(panelProject.project_data.presentation.language,'en');
     assert.equal(panelProject.project_data.entities[0].sourceId,'fixture-actor');
+    assert.equal(panelProject.project_data.performerLookups[0].status,'verified');
+    assert.equal(panelProject.project_data.titleTranslationStatus,'not-declared');
+    assert.equal(linked.movie.projectData.performerLookups[0].name,'Verified sample performer');
 
   });
   await scenario('Flow metadata targets its media ID and preserves manual panel edits',async()=>{

@@ -47,7 +47,7 @@ async function send(env:Env,job:FileJob,path:string,data:unknown){
     throw new HTTPException(409,{message:'The upload receipt belongs to another asset or upload attempt.'});
   if(['uploaded','registered'].includes(result.status)){
     if(!result.objectKey)throw new HTTPException(409,{message:'Missing object key.'});
-    const update=await env.DB.prepare("UPDATE jobs SET stage='uploaded',status='queued',bytes=total_bytes,object_key=?,updated_at=? WHERE id=? AND status='manual_upload' AND generation=?")
+    const update=await env.DB.prepare("UPDATE jobs SET stage='uploaded',status='queued',bytes=total_bytes,uploaded_bytes=total_bytes,object_key=?,updated_at=? WHERE id=? AND status='manual_upload' AND generation=?")
       .bind(result.objectKey,now(),job.id,job.generation).run();
     if(!update.meta.changes)throw new HTTPException(409,{message:'Upload attempt superseded.'});
     await appendEvent(env,job.id,'uploaded',{uploadId:job.upload_id,objectKey:result.objectKey},'file:'+job.id);
@@ -67,7 +67,7 @@ uploadRoutes.post('/uploads',async c=>{
   if(previous&&!previous.reference_code&&input.referenceCode&&previous.title===input.title)await updateReferenceCode(c.env,previous.id,input.referenceCode,previous.metadata_version,'');
   const job=await c.env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,kind,status,stage,generation,total_bytes,sha256,upload_input,available_at,created_at,updated_at)
     VALUES(?,?,?,?,'','original',?,?,?,'file','manual_upload','uploading',1,?,?,?,?,?,?)
-    ON CONFLICT(source_key,quality,panel_id) DO UPDATE SET generation=jobs.generation+1,updated_at=excluded.updated_at
+    ON CONFLICT(source_key,quality,panel_id) DO UPDATE SET generation=jobs.generation+1,uploaded_bytes=0,updated_at=excluded.updated_at
     WHERE jobs.status='manual_upload' AND jobs.reference_code=excluded.reference_code AND jobs.title=excluded.title RETURNING *`)
     .bind(id,crypto.randomUUID(),uploadId,input.sha256,input.title,input.referenceCode,input.panelId,input.size,input.sha256,JSON.stringify(spec),now(),now(),now()).first<FileJob>();
   if(!job)throw new HTTPException(409,{message:'This file already exists on this destination. Check Transfers or resume with the original title and code.'});
@@ -75,6 +75,17 @@ uploadRoutes.post('/uploads',async c=>{
   if(job.reference_code)await c.env.DB.prepare('INSERT INTO metadata_tasks(id,job_id,created_at) VALUES(?,?,?) ON CONFLICT(job_id) DO NOTHING').bind(crypto.randomUUID(),job.id,now()).run();
   const receipt=await send(c.env,job,'',{workId:job.id,assetId:job.asset_id,generation:job.generation,sha256:job.sha256,upload:JSON.parse(job.upload_input)});
   return c.json({id:job.id,generation:job.generation,status:receipt.status,assets:receipt.assets,partChecksum:receipt.partChecksum});
+});
+uploadRoutes.post('/uploads/:id/progress',async c=>{
+  const input=z.object({generation:z.number().int().positive(),uploadedBytes:z.number().int().nonnegative().max(8*1024**3)}).strict().parse(await boundedJson(c.req.raw));
+  const job=await c.env.DB.prepare("SELECT total_bytes FROM jobs WHERE id=? AND kind='file' AND status='manual_upload' AND stage='uploading' AND generation=?")
+    .bind(c.req.param('id'),input.generation).first<{total_bytes:number|null}>();
+  if(!job)throw new HTTPException(409,{message:'This file upload stopped or was replaced.'});
+  if(job.total_bytes===null||input.uploadedBytes>job.total_bytes)throw new HTTPException(400,{message:'Upload progress exceeds the known file size.'});
+  const changed=await c.env.DB.prepare("UPDATE jobs SET uploaded_bytes=greatest(uploaded_bytes,?),updated_at=? WHERE id=? AND kind='file' AND status='manual_upload' AND stage='uploading' AND generation=? AND total_bytes>=? RETURNING uploaded_bytes")
+    .bind(input.uploadedBytes,now(),c.req.param('id'),input.generation,input.uploadedBytes).first<{uploaded_bytes:number}>();
+  if(!changed)throw new HTTPException(409,{message:'This file upload stopped or was replaced.'});
+  return c.json({uploadedBytes:changed.uploaded_bytes});
 });
 uploadRoutes.post('/uploads/:id/:operation',async c=>{
   const operation=z.enum(['parts','completion']).parse(c.req.param('operation'));

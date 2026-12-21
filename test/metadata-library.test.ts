@@ -79,7 +79,7 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     const related=await get('/library/entities/'+stableActor.id);
     assert.equal(related.movies.length,1);assert.equal(related.assets.length,2);
   });
-  await t.test('legacy names stay as aliases with an English fallback and malformed identities are skipped',async()=>{
+  await t.test('actual native titles and proper names remain visible and malformed identities are skipped',async()=>{
     const entry=await job('LEG-001',{patch:{title:'\u65e5\u672c\u8a9e\u984c\u540d',performers:['\u65e5\u672c\u540d']},projectData:{presentation:{formatVersion:2,language:'ja'},entities:[
       {...performer,sourceId:'legacy-name',name:'\u65e5\u672c\u540d',originalName:undefined,sourceUrl:'https://javbus.com/star/legacy-name'},
       {...performer,sourceId:'unsafe-source',sourceUrl:'https://evil.example.test/actor'},
@@ -87,9 +87,11 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     ]}});
     await indexMetadata(env,entry.id);
     const detail=await get('/library/movies/LEG-001');
-    assert.equal(detail.movie.title,'LEG-001');
+    assert.equal(detail.movie.title,'\u65e5\u672c\u8a9e\u984c\u540d');
+    assert.equal(detail.movie.englishTitleAvailable,false);assert.equal(detail.movie.titleLanguage,'original');
     assert.equal(detail.movie.projectData.originalTitle,'\u65e5\u672c\u8a9e\u984c\u540d');
-    assert.equal(detail.entities.length,1);assert.equal(detail.entities[0].name,'Performer legacy-name');
+    assert.equal(detail.entities.length,1);assert.equal(detail.entities[0].name,'\u65e5\u672c\u540d');
+    assert.equal(detail.entities[0].englishAvailable,false);assert.equal(detail.entities[0].displayLanguage,'original');
     assert.equal(detail.entities[0].originalName,'\u65e5\u672c\u540d');
   });
   await t.test('stale metadata and unapproved candidates never enter the library',async()=>{
@@ -156,13 +158,69 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     await indexMetadata(env,entry.id);
     let detail=await get('/library/movies/AUTO-001');
     assert.equal(detail.entities.length,1);
-    assert.equal(detail.entities[0].name,'Performer untranslated-actor');
+    assert.equal(detail.entities[0].name,originalName);
+    assert.equal(detail.entities[0].englishAvailable,false);
     assert.ok(detail.entities[0].aliases.includes(originalName));
+    const entityId=detail.entities[0].id;
+    await db.prepare('UPDATE library_entities SET name=?,display_priority=0 WHERE id=?').bind('Performer untranslated-actor',entityId).run();
+    detail=await get('/library/movies/AUTO-001');
+    assert.equal(detail.entities[0].name,originalName);
+    assert.equal(detail.movie.performers[0].name,originalName);
+    const legacy=await get('/library/entities/'+entityId);
+    assert.equal(legacy.entity.name,originalName);assert.equal(legacy.entity.englishAvailable,false);
+    assert.equal(await db.prepare('SELECT name FROM library_entities WHERE id=?').bind(entityId).first('name'),'Performer untranslated-actor','Read repair must not mutate the database.');
     const manual={...metadata,automatic:false,patch:{...metadata.patch,performers:['Replacement actor']}};
     await db.prepare('UPDATE jobs SET metadata=?,metadata_version=2 WHERE id=?').bind(JSON.stringify(manual),entry.id).run();
     await indexMetadata(env,entry.id);
     detail=await get('/library/movies/AUTO-001');
     assert.equal(detail.entities.length,0);
+  });
+  await t.test('runtime, categories and curated source fields survive indexing and same-version backfill',async()=>{
+    const release={patch:{title:'A factual video title',performers:['English Name'],categories:['Documentary'],tags:['Sample tag'],contentType:['Video']},projectData:{
+      referenceCode:'FIELDS-001',contentId:'source-fields001',releaseDate:'2026-12-20',durationMinutes:123,series:'Sample series',director:'Sample director',label:'Sample label',
+      sourceTitle:'Source fixture title',englishTitleSource:'source-published',titleTranslationStatus:'not-declared',
+      performerLookups:[{provider:'javtrailers',sourceId:'fixture-profile',name:'English Name',originalName:'Original Name',sourceUrl:'https://javtrailers.com/casts/fixture-profile',status:'verified',fetchedAt:'2026-12-20T00:00:00Z'},
+        {provider:'untrusted',sourceId:'untrusted-profile',sourceUrl:'https://untrusted.example.test/private',status:'verified'}],
+      presentation:{language:'en',formatVersion:3,original:{title:'\u539f\u984c'}},artwork:{cover:'https://images.example.test/cover.jpg',unsafe:'http://127.0.0.1/private'},
+      providerData:{javdb:{referenceCode:'FIELDS-001',durationMinutes:123,series:'Sample series',rawHtml:'<html>not catalog data</html>',cookies:'not catalog data'}},
+      completeness:{availableFields:['title','performers','categories','tags','durationMinutes'],missingFields:[],englishFields:['title','performers','categories','tags'],partialEnglishFields:[]},
+      fieldProvenance:{durationMinutes:{provider:'javdb',referenceCode:'FIELDS-001',sourceUrl:'https://javdb.com/v/fields',fetchedAt:'2026-12-20T00:00:00Z'}},
+      entities:[{...performer,nameProvenance:{provider:'javtrailers',sourceId:'fixture-profile',sourceUrl:'https://javtrailers.com/casts/fixture-profile',fetchedAt:'2026-12-20T00:00:00Z'}}],
+    }};
+    const entry=await job('FIELDS-001',release);await indexMetadata(env,entry.id);
+    let detail=await get('/library/movies/FIELDS-001');
+    const project=detail.movie.projectData;
+    assert.equal(detail.movie.title,'A factual video title');assert.equal(detail.movie.referenceCode,'FIELDS-001');
+    assert.equal(project.durationMinutes,123);assert.equal(project.duration,123);assert.equal(project.series,'Sample series');assert.equal(project.director,'Sample director');assert.equal(project.label,'Sample label');assert.equal(project.contentId,'source-fields001');
+    assert.deepEqual(detail.movie.patch.categories,['Documentary']);assert.deepEqual(detail.movie.patch.tags,['Sample tag']);
+    assert.equal(project.artwork.cover,'https://images.example.test/cover.jpg');assert.equal(project.artwork.unsafe,undefined);
+    assert.equal(project.providerData.javdb.durationMinutes,123);assert.equal(project.providerData.javdb.rawHtml,undefined);assert.equal(project.providerData.javdb.cookies,undefined);
+    assert.equal(project.fieldProvenance.durationMinutes.sourceUrl,'https://javdb.com/v/fields');assert.deepEqual(project.completeness.missingFields,[]);
+    assert.equal(project.sourceTitle,'Source fixture title');assert.equal(project.titleTranslationStatus,'not-declared');
+    assert.equal(project.performerLookups.length,1);assert.equal(project.performerLookups[0].name,'English Name');
+    assert.equal(project.performerLookups[0].sourceUrl,'https://javtrailers.com/casts/fixture-profile');
+    const sourced=detail.entities.find((entity:any)=>entity.sourceId===performer.sourceId);
+    assert.equal(sourced.nameProvenance.sourceUrl,'https://javtrailers.com/casts/fixture-profile');
+    const profile=await get('/library/entities/'+sourced.id);
+    assert.equal(profile.entity.nameProvenance.sourceId,'fixture-profile');
+    await db.prepare("UPDATE library_movies SET project_data='{}'::jsonb WHERE reference_code='FIELDS-001'").run();
+    await db.prepare("UPDATE library_assets SET signature='old-index-format' WHERE job_id=?").bind(entry.id).run();
+    assert.ok((await indexPendingMetadata(env)).indexed>=1);
+    detail=await get('/library/movies/FIELDS-001');assert.equal(detail.movie.projectData.durationMinutes,123);
+    assert.equal(detail.assets[0].jobId,entry.id);assert.equal(detail.assets[0].assetId,entry.asset);assert.equal(detail.assets[0].uploadId,entry.upload);
+  });
+  await t.test('legacy code titles repair to factual source data without treating a product bundle as the video title',async()=>{
+    const actual='\u539f\u984c\u306e\u6620\u753b';
+    const entry=await job('TITLE-001',{patch:{title:'TITLE-001'},projectData:{presentation:{language:'en',formatVersion:2,untranslatedFields:['title'],original:{title:actual}}}});
+    await indexMetadata(env,entry.id);
+    let detail=await get('/library/movies/TITLE-001');assert.equal(detail.movie.title,actual);assert.equal(detail.movie.referenceCode,'TITLE-001');
+    await db.prepare("UPDATE library_movies SET title='TITLE-001',display_priority=2 WHERE reference_code='TITLE-001'").run();
+    detail=await get('/library/movies/TITLE-001');assert.equal(detail.movie.title,actual);assert.equal(detail.movie.titleLanguage,'original');
+    await indexMetadata(env,entry.id);assert.equal(await db.prepare("SELECT title FROM library_movies WHERE reference_code='TITLE-001'").first('title'),actual);
+    const bundle=await job('TITLE-002',{patch:{title:'TITLE-002'},projectData:{presentation:{language:'en',formatVersion:2,original:{title:'Product photo set'},notes:['The provider title may describe a physical edition. Review the release identity.']}}});
+    await db.prepare('UPDATE jobs SET title=? WHERE id=?').bind('The actual source video title',bundle.id).run();
+    await indexMetadata(env,bundle.id);
+    detail=await get('/library/movies/TITLE-002');assert.equal(detail.movie.title,'The actual source video title');assert.notEqual(detail.movie.title,detail.movie.referenceCode);
   });
   await t.test('parallel movies lock shared entities in a consistent order and preserve English display priority',async()=>{
     const cast=['a','b','c'].map(id=>({kind:'performer',provider:'javdb',sourceId:'concurrent-'+id,name:'Concurrent '+id,

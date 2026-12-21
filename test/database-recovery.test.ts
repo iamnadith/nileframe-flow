@@ -95,4 +95,18 @@ test('database deadlines recover an isolated pool without terminating server bac
     assert.equal((await control.unsafe('SELECT count(*)::integer AS n FROM writes_fixture'))[0].n,0,'Neither pre-timeout nor later batch writes may commit');
     assert.equal(await db.prepare('INSERT INTO writes_fixture VALUES(?) RETURNING id').bind(9).first('id'),9);
   });
+  await t.test('an immediate batch after a statement error waits for an idle socket and commits atomically',async()=>{
+    const db=create(1000,2000);
+    for(let attempt=0;attempt<10;attempt++){
+      await assert.rejects(db.prepare('SELECT 1/0').run(),{code:'22012'});
+      const result=await db.batch([
+        db.prepare('INSERT INTO writes_fixture VALUES(?) RETURNING id').bind(100+attempt),
+        db.prepare('SELECT 42 AS value'),
+      ]);
+      assert.equal(result[0].results[0].id,100+attempt);assert.equal(result[1].results[0].value,42);
+    }
+    await assert.rejects(db.batch([db.prepare('INSERT INTO writes_fixture VALUES(999)'),db.prepare('SELECT 1/0')]),{code:'22012'});
+    assert.equal(await db.prepare('SELECT count(*)::integer AS n FROM writes_fixture WHERE id=999').first('n'),0);
+    assert.equal((await db.batch([db.prepare('SELECT 7 AS value')]))[0].results[0].value,7);
+  });
 });

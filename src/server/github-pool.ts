@@ -1,4 +1,4 @@
-import { github,conflict,type Account } from './github-oauth';
+import { github,conflict,type Account,type GitHubRepository,type GitHubRun } from './github-oauth';
 import { now,random } from './security';
 import type { Env } from './types';
 import { HTTPException } from 'hono/http-exception';
@@ -7,8 +7,9 @@ import {reconcileRemoved} from './github-removal';
 
 const workflow='/actions/workflows/flow-worker.yml';
 type Run={id:string;status:string;url:string};
+type Purpose='transfer'|'browse';
 async function inspect(env:Env,a:Account){
-  const repo=await github(env,a,'/repositories/'+a.repository_id);
+  const repo=await github<GitHubRepository>(env,a,'/repositories/'+a.repository_id);
   if(String(repo.id)!==a.repository_id||String(repo.owner.id)!==a.github_id||repo.private!==(a.visibility==='private'))
     conflict('Worker repository identity changed. Dispatch stopped.');
   if(repo.full_name!==a.repository){
@@ -20,7 +21,7 @@ async function inspect(env:Env,a:Account){
   const runs:Run[]=[];
   const since=encodeURIComponent('>='+new Date((now()-86400)*1000).toISOString());
   for(let page=1;;page++){
-    const list=await github(env,a,path+'/runs?event=workflow_dispatch&per_page=100&page='+page+'&created='+since);
+    const list=await github<{workflow_runs:GitHubRun[]}>(env,a,path+'/runs?event=workflow_dispatch&per_page=100&page='+page+'&created='+since);
     const ids:string[]=[],states:string[]=[],numbers:string[]=[];
     for(const run of list.workflow_runs){
       const match=/^Flow ([0-9a-f-]{36})$/.exec(run.display_title||'');
@@ -39,37 +40,45 @@ async function inspect(env:Env,a:Account){
     AND state IN ('dispatched','observed','uncertain') AND NOT(run_id=ANY(string_to_array(?,','))) LIMIT 6`)
     .bind(a.id,runs.map(r=>r.id).join(',')).all<{id:string;run_id:string}>()).results;
   for(const known of missing){
-    const run=await github(env,a,'/repos/'+a.repository+'/actions/runs/'+known.run_id);
+    const run=await github<GitHubRun>(env,a,'/repos/'+a.repository+'/actions/runs/'+known.run_id);
     if(String(run.id)!==known.run_id)conflict('Unexpected GitHub run identity.');
     if(run.status!=='completed')runs.push({id:known.run_id,status:run.status,url:run.html_url});
     await env.DB.prepare('UPDATE dispatches SET state=?,updated_at=? WHERE id=? AND account_id=?')
       .bind(run.status==='completed'?'completed':'observed',now(),known.id,a.id).run();
   }
-  const pending=await env.DB.prepare(`SELECT count(*) AS n FROM dispatches WHERE account_id=? AND
+  const pending=(await env.DB.prepare(`SELECT run_id,purpose FROM dispatches WHERE account_id=? AND
     ((run_id IS NULL AND state IN ('dispatching','dispatched','uncertain') AND updated_at>?) OR
     (run_id IS NOT NULL AND state<>'completed' AND NOT (run_id=ANY(string_to_array(?,',')))))`)
-    .bind(a.id,now()-600,runs.map(r=>r.id).join(',')).first<number>('n');
+    .bind(a.id,now()-21600,runs.map(r=>r.id).join(',')).all<{run_id:string|null;purpose:Purpose}>()).results;
+  const known=(await env.DB.prepare("SELECT run_id,purpose FROM dispatches WHERE account_id=? AND run_id IS NOT NULL AND state<>'completed'")
+    .bind(a.id).all<{run_id:string;purpose:Purpose}>()).results;
+  const purposes=new Map(known.map(dispatch=>[dispatch.run_id,dispatch.purpose]));
   await env.DB.prepare("UPDATE accounts SET runs=?,checked_at=?,last_error=CASE WHEN state='ready' THEN NULL ELSE last_error END WHERE id=?").bind(JSON.stringify(runs),now(),a.id).run();
-  return {account:a,runs,used:runs.length+(pending??0),starting:(pending??0)+runs.filter(r=>r.status!=='in_progress').length};
+  return {account:a,runs,used:runs.length+pending.length,
+    transfers:pending.filter(dispatch=>dispatch.purpose==='transfer').length+
+      runs.filter(run=>purposes.get(run.id)!=='browse').length};
 }
-async function submit(env:Env,a:Account,key:string){
+async function submit(env:Env,a:Account,key:string,purpose:Purpose){
   const id=crypto.randomUUID();
-  const reservation=await env.DB.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at)
-    SELECT ?,id,'dispatching',?,? FROM accounts WHERE id=? AND enabled=1 AND state='ready' AND max_workers=?
-    AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)`)
-    .bind(id,now(),now(),a.id,a.max_workers,key,now()+16).run();
+  const reservation=await env.DB.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at,purpose)
+    SELECT ?,id,'dispatching',?,?,? FROM accounts WHERE id=? AND enabled=1 AND state='ready' AND max_workers=?
+    AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)
+    AND (?<>'browse' OR NOT EXISTS(SELECT 1 FROM dispatches WHERE purpose='browse' AND state<>'completed'
+      AND updated_at>?))`)
+    .bind(id,now(),now(),purpose,a.id,a.max_workers,key,now()+16,purpose,now()-21600).run();
   if(!reservation.meta.changes)conflict('Worker capacity changed. Refresh the pool.');
   try{
-    const result=await github(env,a,'/repos/'+a.repository+workflow+'/dispatches','POST',{ref:a.branch,inputs:{dispatch_id:id}});
+    const result=await github<{workflow_run_id?:number}|null>(env,a,'/repos/'+a.repository+workflow+'/dispatches','POST',{ref:a.branch,inputs:{dispatch_id:id,purpose}});
     await env.DB.prepare("UPDATE dispatches SET state='dispatched',run_id=?,updated_at=? WHERE id=? AND state='dispatching'")
       .bind(result?.workflow_run_id?String(result.workflow_run_id):null,now(),id).run();
   }catch(error){
-    await env.DB.prepare("UPDATE dispatches SET state='uncertain',updated_at=? WHERE id=? AND state='dispatching'").bind(now(),id).run();
+    const state=error instanceof HTTPException&&error.status===409?'completed':'uncertain';
+    await env.DB.prepare("UPDATE dispatches SET state=?,updated_at=? WHERE id=? AND state='dispatching'").bind(state,now(),id).run();
     throw error;
   }
   return id;
 }
-export async function pool(env:Env,mode:'inspect'|'auto'|'manual',target?:string){
+export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',target?:string){
   const key=random();
   const lock=await env.DB.prepare('UPDATE pool_lock SET key=?,expires_at=? WHERE id=1 AND (expires_at IS NULL OR expires_at<?)')
     .bind(key,now()+150,now()).run();
@@ -98,19 +107,41 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual',target?:string
     }
     if(mode==='inspect')return {state:'checked',total,submitted:[]};
     if(blocked)conflict('Could not verify every worker. Dispatch paused until GitHub responds.');
-    const due=mode==='manual'?1:await env.DB.prepare(`SELECT
-      (SELECT count(*) FROM jobs WHERE status='queued' AND available_at<=? AND attempts<max_attempts OR status='running' AND lease_until<?)
-      +(SELECT count(*) FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?))
-      +(SELECT count(*) FROM metadata_tasks WHERE status='queued' OR status='running' AND lease_until<?)
-      +(SELECT count(*) FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS due`)
-      .bind(now(),now(),now(),now(),now(),now()).first<number>('due')??0;
-    const desired=mode==='manual'?1:Math.max(0,due-members.reduce((sum,m)=>sum+m.starting,0));
+    const demand=mode==='auto'?await env.DB.prepare(`SELECT
+      (SELECT count(*) FROM jobs WHERE
+        (status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?) AND attempts<max_attempts) OR
+        (status='running' AND (lease_until>=? OR attempts<max_attempts))) AS files,
+      EXISTS(SELECT 1 FROM metadata_tasks WHERE status='queued' OR status='running') OR
+      EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS auxiliary`)
+      .bind(now(),now()+90,now(),now(),now()).first<{files:number;auxiliary:boolean}>():null;
+    // Metadata for a transfer belongs to that file's existing worker demand.
+    // A running worker still drains the queue, so it consumes demand as well as
+    // capacity. Auxiliary metadata/scans only need one worker without files.
+    const due=demand?.files?Math.min(5,demand.files):demand?.auxiliary?1:0;
+    const desired=mode==='manual'?1:Math.max(0,due-members.reduce((sum,m)=>sum+m.transfers,0));
+    // A single warm runner drains the interactive listing queue. Count its
+    // durable intent even before GitHub's run list catches up, and keep counting
+    // it after it starts or goes idle between page requests.
+    const browse=(mode==='auto'||mode==='browse')&&await env.DB.prepare(`SELECT
+      (? OR EXISTS(SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?))
+        OR EXISTS(SELECT 1 FROM browse_runtime WHERE id=1 AND active_until>?))
+      AND NOT EXISTS(SELECT 1 FROM dispatches WHERE purpose='browse' AND state<>'completed'
+        AND updated_at>?) AS needed`)
+      .bind(mode==='browse',now(),now(),now()-21600).first<boolean>('needed');
+    // With just one configured slot a warm browser must not monopolize every
+    // replacement. Its durable activity window remains for after files drain.
+    // Explicit manual starts keep their existing semantics.
+    const usableCapacity=Math.min(5,members.reduce((sum,member)=>sum+
+      (member.account.enabled&&member.account.state==='ready'?member.account.max_workers:0),0));
+    const filePriority=mode==='auto'&&usableCapacity===1&&Number(demand?.files??0)>0;
+    const requested:Purpose[]=[...(browse&&!filePriority?['browse' as const]:[]),...Array.from({length:Math.min(5,desired)},()=>'transfer' as const)];
     const submitted=[];
-    while(total<5&&submitted.length<desired){
+    for(const purpose of requested){
+      if(total>=5)break;
       const next=members.filter(m=>m.account.state==='ready'&&m.account.enabled&&(!target||m.account.id===target)&&m.used<m.account.max_workers)
         .sort((a,b)=>a.used-b.used)[0];
       if(!next)break;
-      submitted.push(await submit(env,next.account,key));
+      submitted.push(await submit(env,next.account,key,purpose));
       next.used++;total++;
     }
     return {state:submitted.length?'dispatched':'capacity',submitted,total};
