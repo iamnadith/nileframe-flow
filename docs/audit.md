@@ -22,6 +22,7 @@ npm install --prefix .runtime/pg-tools --ignore-scripts --no-audit --no-fund @em
 node tools/generate-worker.mjs
 node tools/audit-local.mjs --test-build
 node tools/audit-local.mjs --test-api
+node tools/audit-local.mjs --test-migrations
 node tools/audit-local.mjs --keep
 ~~~
 

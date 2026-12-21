@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict';
+import {readdir} from 'node:fs/promises';
+import {spawn} from 'node:child_process';
+import test from 'node:test';
+import {connect} from '../src/server/database';
+import {migrate,MigrationError} from '../scripts/migration-runner';
+
+test('build migrations tolerate inherited timeouts and contention without changing pooled session settings',async t=>{
+  assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to a disposable PostgreSQL database.');
+  const admin=connect(process.env.TEST_DATABASE_URL);
+  await admin`SET client_min_messages='warning'`;
+  const cleanup:Array<()=>Promise<void>>=[];
+  t.after(async()=>{
+    try{for(const close of cleanup)await close();}
+    finally{await admin.end();}
+  });
+  async function fixture(){
+    const schema='migration_'+crypto.randomUUID().replaceAll('-','');
+    await admin`CREATE SCHEMA ${admin(schema)}`;
+    const url=new URL(process.env.TEST_DATABASE_URL!);
+    url.searchParams.set('search_path',schema);
+    const sql=connect(url.href);
+    const other=connect(url.href);
+    cleanup.push(async()=>{
+      await Promise.all([sql.end(),other.end()]);
+      await admin`DROP SCHEMA ${admin(schema)} CASCADE`;
+    });
+    return {sql,other,url};
+  }
+  await t.test('migration succeeds under a role-like 20ms timeout and restores it on commit',async()=>{
+    const {sql}=await fixture();
+    await sql`SET statement_timeout='20ms'`;
+    await assert.rejects(sql`SELECT pg_sleep(0.1)`,{code:'57014'});
+    const applied=await migrate(sql,[{name:'test.sql',sql:'SELECT pg_sleep(0.1); CREATE TABLE migrated(id int);'}]);
+    assert.deepEqual(applied,['test.sql']);
+    assert.equal((await sql`SHOW statement_timeout`)[0].statement_timeout,'20ms');
+    assert.deepEqual(await migrate(sql,[{name:'test.sql',sql:'SELECT 1/0;'}]),[]);
+  });
+  await t.test('another build releases its advisory lock before retry commits once',async()=>{
+    const {sql,other}=await fixture();
+    let acquired!:()=>void,release!:()=>void;
+    const ready=new Promise<void>(resolve=>{acquired=resolve;});
+    const unlock=new Promise<void>(resolve=>{release=resolve;});
+    const holder=other.begin(async tx=>{await tx`SELECT pg_advisory_xact_lock(217500354)`;acquired();await unlock;});
+    await ready;
+    let retries=0;
+    try{
+      const result=await migrate(sql,[{name:'test.sql',sql:'CREATE TABLE once_only(id int);'}],{
+        retryDelayMs:20,
+        log:message=>{if(message.includes('retry')){retries++;release();}},
+      });
+      assert.deepEqual(result,['test.sql']);
+      assert.ok(retries>0);
+      await holder;
+      assert.equal((await sql`SELECT count(*)::int AS n FROM flow_migrations`)[0].n,1);
+    }finally{release();await holder;}
+  });
+  await t.test('a table lock rolls back partial changes and safely retries the entire migration',async()=>{
+    const {sql,other}=await fixture();
+    await sql`CREATE TABLE blocked(id int)`;
+    await sql`SET statement_timeout='20ms'`;
+    let acquired!:()=>void,release!:()=>void;
+    const ready=new Promise<void>(resolve=>{acquired=resolve;});
+    const unlock=new Promise<void>(resolve=>{release=resolve;});
+    const holder=other.begin(async tx=>{await tx`LOCK TABLE blocked IN ACCESS SHARE MODE`;acquired();await unlock;});
+    await ready;
+    let retried=false;
+    try{
+      await migrate(sql,[{name:'locked.sql',sql:'CREATE TABLE rolled_back_first(id int); ALTER TABLE blocked ADD COLUMN complete boolean;'}],{
+        lockTimeoutMs:30,statementTimeoutMs:1000,retryDelayMs:20,
+        log:message=>{if(message.includes('[55P03]')){retried=true;release();}},
+      });
+      assert.ok(retried);
+      await holder;
+      assert.equal((await sql`SHOW statement_timeout`)[0].statement_timeout,'20ms');
+      assert.ok(await sql`SELECT complete FROM blocked`);
+      assert.ok(await sql`SELECT * FROM rolled_back_first`);
+    }finally{release();await holder;}
+  });
+  await t.test('permanent SQL errors fail with the filename and rollback without exposing SQL',async()=>{
+    const {sql}=await fixture();
+    await assert.rejects(migrate(sql,[{name:'invalid.sql',sql:'CREATE TABLE must_rollback(id int); SELECT private_error_value FROM missing_table;'}]),error=>{
+      assert.ok(error instanceof MigrationError);
+      assert.equal(error.code,'42P01');
+      assert.match(error.message,/invalid.sql/);
+      assert.doesNotMatch(error.message,/private_error_value/);
+      return true;
+    });
+    assert.equal((await sql`SELECT to_regclass('must_rollback') AS value`)[0].value,null);
+    assert.equal((await sql`SELECT to_regclass('flow_migrations') AS value`)[0].value,null);
+  });
+  await t.test('permanent advisory contention fails within its retry budget and holds no open transaction',async()=>{
+    const {sql,other}=await fixture();
+    let acquired!:()=>void,release!:()=>void;
+    const ready=new Promise<void>(resolve=>{acquired=resolve;});
+    const unlock=new Promise<void>(resolve=>{release=resolve;});
+    const holder=other.begin(async tx=>{await tx`SELECT pg_advisory_xact_lock(217500354)`;acquired();await unlock;});
+    await ready;
+    try{
+      await assert.rejects(migrate(sql,[],{retryWindowMs:150,retryDelayMs:30}),error=>{
+        assert.ok(error instanceof MigrationError);
+        assert.equal(error.code,'migration_busy');
+        return true;
+      });
+      assert.equal((await sql`SELECT 1 AS n`)[0].n,1);
+    }finally{release();await holder;}
+  });
+  await t.test('two build processes apply all real migrations and a later build preserves sessions',async()=>{
+    const {sql,url}=await fixture();
+    async function cli(){
+      const child=spawn(process.execPath,['--import','tsx','scripts/migrate.ts'],{
+        cwd:process.cwd(),env:{...process.env,DATABASE_URL:url.href},windowsHide:true,stdio:['ignore','pipe','pipe'],
+      });
+      let log='';
+      child.stdout.on('data',chunk=>{log+=chunk;});
+      child.stderr.on('data',chunk=>{log+=chunk;});
+      const exit=await new Promise<number|null>((resolve,reject)=>{child.once('error',reject);child.once('close',resolve);});
+      assert.equal(exit,0,log);
+      assert.match(log,/schema is current/);
+    }
+    await Promise.all([cli(),cli()]);
+    const names=(await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort();
+    assert.deepEqual((await sql`SELECT name FROM flow_migrations ORDER BY name`).map(row=>row.name),names);
+    await sql`INSERT INTO sessions(hash,expires_at) VALUES('keep-session',1)`;
+    await cli();
+    assert.equal((await sql`SELECT count(*)::int AS n FROM sessions`)[0].n,1);
+  });
+});

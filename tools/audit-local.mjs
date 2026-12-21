@@ -72,10 +72,11 @@ if(process.argv.includes('--test-build')){
       assert.equal((await pg.db.query('SELECT * FROM flow_migrations')).rowCount,3);
     }
   }finally{await cleanup();}
-}else if(process.argv.includes('--test-api')){
+}else if(process.argv.includes('--test-api')||process.argv.includes('--test-migrations')){
   try{
     const pg=await database();
-    const tests=processRun('tests',process.execPath,['--import','tsx','--test','test/jobs.test.ts'],{cwd:root,env:{...process.env,TEST_DATABASE_URL:pg.url}});
+    const entry=process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
+    const tests=processRun('tests',process.execPath,['--import','tsx','--test',entry],{cwd:root,env:{...process.env,TEST_DATABASE_URL:pg.url}});
     process.exitCode=await tests.done;
     console.log(tests.auditLog);
   }finally{await cleanup();}
