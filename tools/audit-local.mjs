@@ -281,6 +281,16 @@ if(process.argv.includes('--test-build')){
     assert.equal(recovered.status,'queued');assert.equal(recovered.bytes,0);
     assert.equal(recovered.asset_id,blocked.asset_id);assert.equal(recovered.upload_id,blocked.upload_id);
   });
+  await scenario('Panel consent survives a later sign-in challenge and expired approval request',async()=>{
+    const destination=(await expect(await flowCall('/connections'),200)).panels[0];
+    assert.equal((await panel.db.query('UPDATE auth_users SET login_verification_nonce=$1 WHERE email=$2',['a-later-sign-in-challenge',email])).rowCount,1);
+    try{
+      await expect(await fetch(panelOrigin+'/api/v1/integrations/session',{headers:panelHeaders}),200);
+      assert.equal((await expect(await flowCall('/panels/'+encodeURIComponent(destination.id)+'/authorize',{}),200)).authorized,true);
+      await panel.db.query("UPDATE nileframe_project_approvals SET expires_at=now()-interval '1 day'");
+      await expect(await fetch(panelOrigin+'/api/v1/integrations/session',{headers:panelHeaders}),200);
+    }finally{await panel.db.query('UPDATE auth_users SET login_verification_nonce=NULL WHERE email=$1',[email]);}
+  });
   const accountId=randomUUID(),workerToken=secret();
   await flow.db.query('INSERT INTO accounts(id,login,token,updated_at) VALUES($1,$2,$3,$4)',[accountId,'local-sample-runner','not-a-real-github-token',Math.floor(Date.now()/1000)]);
   await flow.db.query('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES($1,$2,$3)',[hash(workerToken),accountId,Math.floor(Date.now()/1000)+3600]);
@@ -417,6 +427,21 @@ if(process.argv.includes('--test-build')){
     const assignments=await panel.db.query('SELECT id,custom_groups FROM media WHERE id=ANY($1)',[[job.media_id,trace.job.media_id]]);
     assert.deepEqual(assignments.rows.find(row=>row.id===trace.job.media_id).custom_groups,{});
     assert.deepEqual(assignments.rows.find(row=>row.id===job.media_id).custom_groups,{[directorGroup]:['Verified sample director'],[manualGroup]:['Manual selection']});
+  });
+  await scenario('Connected applications exposes consent and revocation overrides a spoofed approved URL',async()=>{
+    const inventory=await fetch(panelOrigin+'/integrations',{headers:{cookie:panelCookie}});
+    assert.equal(inventory.status,200);const html=await inventory.text();
+    assert.ok(html.includes('Connected applications'));assert.ok(html.includes(clientSettings.clientId));
+    const approval=(await panel.db.query('SELECT id FROM nileframe_project_approvals ORDER BY last_seen_at DESC LIMIT 1')).rows[0];
+    const revoked=await fetch(panelOrigin+'/integrations',{method:'POST',redirect:'manual',headers:{cookie:panelCookie,origin:panelOrigin},body:formAction(html,{request:approval.id})});
+    assert.equal(revoked.status,303);
+    const detail=await fetch(panelOrigin+'/integrations/approve?request='+approval.id+'&approved=1',{headers:{cookie:panelCookie}});
+    assert.equal(detail.status,200);const detailHtml=await detail.text();assert.ok(detailHtml.includes('Revoked'));
+    const denied=await expect(await fetch(panelOrigin+'/api/v1/integrations/session',{headers:panelHeaders}),428);
+    const requestPage=await fetch(denied.approvalUrl,{headers:{cookie:panelCookie}});
+    const reapproved=await fetch(denied.approvalUrl,{method:'POST',redirect:'manual',headers:{cookie:panelCookie,origin:panelOrigin},body:formAction(await requestPage.text(),{request:approval.id})});
+    assert.equal(reapproved.status,303);
+    await expect(await fetch(panelOrigin+'/api/v1/integrations/session',{headers:panelHeaders}),200);
   });
   await writeFile(join(folder,'audit-results.json'),JSON.stringify({at:new Date().toISOString(),results,sample:{bytes:sample.length,sha256:hash(sample)},urls:{flow:flowOrigin,dashboard:hubOrigin,mediaPanel:panelOrigin},registration:{assetId:job.asset_id,uploadId:job.upload_id,mediaId:job.media_id},limits:['Storage is an isolated Drive API fixture. GitHub runners and external metadata websites are not contacted. The default approval test omits the gallery layout.']},null,2));
   console.log('Audit results: .runtime/audit-results.json');

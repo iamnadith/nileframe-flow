@@ -78,6 +78,10 @@ Open Connections. Select Connect Nileframe and sign in at the configured Dashboa
 
 ## Recovery
 
+Media Panel application consent is separate from a browser sign-in challenge. With the companion persistent-consent update, approved scopes remain authorized until revoked, including after a later sign-in, token refresh or reconnect for the same application/account/installation. Additional scopes require approval. Manage these permissions in Media Panel under Profile → Connections → Connected applications (`/integrations`). Older unbound approvals that cannot be safely associated with the current installation require one explicit confirmation during upgrade; subsequent sign-ins do not repeat it.
+
+Flow rechecks effective access before transfers; it does not cache an approval to bypass revocation. A connected status in Media Panel is derived from stored effective consent, not an `approved=1` URL parameter. Deploy both applications to apply this behavior.
+
 Runtime database queries have an eight-second application deadline and transactions have a twenty-second deadline. A stalled connection rotates only Flow's connection pool so later requests can recover. The health endpoint checks database readiness; authentication failures show Retry. These limits do not change the separate migration timeout.
 
 Transfers show separate download and confirmed upload progress. Uploaded bytes count only storage acknowledgements, and a replacement upload attempt resets that attempt's counter. Upload completion requires a matching panel receipt; registration and processing remain separate stages until Media Panel reports readiness.

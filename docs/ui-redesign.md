@@ -13,7 +13,7 @@ The chosen direction is a compact professional console, with GitHub and Linear a
 | Connections | Dashboard authorization, destination access and existing custom-group mappings |
 | Settings | Server configuration, callbacks and administrator session controls |
 
-The shell provides deep links, browser history, mobile navigation, Ctrl/Cmd+K page navigation, a saved theme preference and a refresh action for mounted data resources. Motion is limited to short transitions and respects reduced-motion preferences. Totals come from the API; the interface does not generate illustrative activity charts or invented metrics.
+The shell provides deep links, browser history, mobile navigation, Ctrl/Cmd+K page navigation, a saved theme preference and a refresh action for mounted data resources. Dense records switch to stacked layouts below desktop widths, keeping controls and identifying fields available without horizontal table scrolling. The audit checks visible table containers as well as document width at phone, tablet and desktop sizes. Motion is limited to short transitions and respects reduced-motion preferences. Totals come from the API; the interface does not generate illustrative activity charts or invented metrics.
 
 The browser audit uses harmless synthetic records, exercises all pages at desktop/mobile sizes and records screenshots under the ignored `.runtime/console-ui` directory. Functional browser fixtures separately cover source selection, metadata snapshots, access consent, account removal, authentication recovery and custom-group conflict recovery.
 

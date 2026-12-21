@@ -11,7 +11,16 @@ const views=['overview','transfers','watchers','metadata','library','workers','c
 const names={overview:'Overview',transfers:'Transfers',watchers:'Watchers',metadata:'Metadata',library:'Library',workers:'Workers',connections:'Connections',settings:'Settings'};
 const job={id:'11111111-1111-4111-8111-111111111111',asset_id:'22222222-2222-4222-8222-222222222222',upload_id:'33333333-3333-4333-8333-333333333333',title:'Synthetic release 001',reference_code:'SAMPLE-001',source_url:'https://source.example.test/video/1',quality:'highest',panel_id:'fixture-panel',status:'queued',stage:'queued',bytes:0,total_bytes:1200,media_id:null,metadata_status:'review',error:null,updated_at:1};
 const actor={id:'fixture-actor',kind:'performer',provider:'javdb',sourceId:'actor-1',name:'Synthetic performer',aliases:['Fixture Alias'],movieCount:1,englishAvailable:true};
-const movie={referenceCode:'SAMPLE-001',title:'Synthetic release 001',assetCount:1,performers:[actor],studio:{id:'fixture-studio',kind:'studio',provider:'javdb',sourceId:'studio-1',name:'Synthetic studio',aliases:[],movieCount:1},projectData:{cast:[{name:'Synthetic performer',originalNames:['Fixture name'],aliases:[],englishAvailable:true,sources:[]}],castSummary:{count:1,englishNames:1,needsIdentityReview:false}}};
+const cast=Array.from({length:130},(_,index)=>({name:index===0?'Synthetic performer':'Synthetic credited performer '+String(index+1).padStart(3,'0'),originalNames:['Provider original identity '+String(index+1).padStart(3,'0')],aliases:['Verified alias '+String(index+1).padStart(3,'0')],englishAvailable:index%4!==0,sources:[{provider:'javdb',sourceId:'provider-source-identity-'+String(index+1).padStart(3,'0')+'-long-fixture-id',sourceUrl:'https://javdb.com/people/provider-source-identity-'+String(index+1).padStart(3,'0'),referenceCode:'SYNTHETIC-REFERENCE-'+String(index+1).padStart(3,'0')}]}));
+const studio={id:'fixture-studio',kind:'studio',provider:'javdb',sourceId:'studio-source-id-long-fixture-identity',name:'Synthetic studio',aliases:[],movieCount:20};
+const movie={referenceCode:'SAMPLE-001',title:'Synthetic release 001',assetCount:3,performers:[actor],studio,projectData:{cast,castSummary:{count:130,englishNames:97,needsIdentityReview:true}}};
+const jobs=Array.from({length:28},(_,index)=>({...job,id:'transfer-'+String(index+1).padStart(3,'0')+'-fixture-transfer-id',asset_id:'asset-'+String(index+1).padStart(3,'0')+'-fixture-asset-identity-very-long-id',upload_id:'upload-'+String(index+1).padStart(3,'0')+'-fixture-upload-identity-very-long-id',media_id:index%3===0?'media-'+String(index+1).padStart(3,'0')+'-fixture-media-identity-very-long-id':null,title:index===0?job.title:'Synthetic release with a longer display title '+String(index+1).padStart(3,'0'),reference_code:'SYNTHETIC-REFERENCE-'+String(index+1).padStart(3,'0'),status:index%6===0?'completed':index%3===0?'running':'queued',stage:index%3===0?'uploading':'queued',metadata_status:index%4===0?'synced':'review',updated_at:1766100000+index,total_bytes:1200+index*15360,uploaded_bytes:index%3===0?600+index*100:0,bytes:index*2048}));
+const watchers=Array.from({length:20},(_,index)=>({id:'watcher-'+String(index+1).padStart(3,'0')+'-fixture-watcher-id',name:(index===0?'JableTV latest':'Synthetic source monitor with long name '+String(index+1).padStart(3,'0')),provider:index%2?'MissAV':'JableTV',category:'latest',enabled:index%4!==0?1:0,baseline:1766000000-index*86400,last_scan:1766100000-index*3600,next_scan:1766200000+index*600,panel_id:'fixture-panel',interval_minutes:1440}));
+const panels=Array.from({length:12},(_,index)=>({id:index===0?'fixture-panel':'panel-'+String(index+1).padStart(3,'0')+'-fixture-destination-identity-long-id',connection_id:'fixture-connection',name:index===0?'Synthetic Media Panel':'Synthetic destination panel with a long name '+String(index+1).padStart(3,'0'),origin:'https://panel-'+String(index+1).padStart(3,'0')+'.fixture.example.test',role:index%2?'editor':'admin',enabled:index%5!==0?1:0}));
+const accounts=Array.from({length:5},(_,index)=>({id:'fixture-account-'+String(index+1).padStart(3,'0')+'-long-github-account-id',login:'fixture-runner-'+String(index+1).padStart(2,'0'),repository:'synthetic-fixture/flow-runner-'+String(index+1).padStart(2,'0'),state:'ready',enabled:index%5!==0?1:0,max_workers:Math.min(5,index+1),visibility:'public',runs:Array.from({length:4},(_,runIndex)=>({id:String(1000+index*10+runIndex),status:runIndex===0?'completed':runIndex===1?'in_progress':'queued',url:'https://github.com/synthetic-fixture/flow-runner-'+String(index+1).padStart(2,'0')+'/actions/runs/'+(1000+index*10+runIndex)})),last_error:null,checked_at:1766100000+index*60}));
+const entities=Array.from({length:16},(_,index)=>({id:'provider-identity-'+String(index+1).padStart(3,'0')+'-very-long-identity-id',kind:index%4===0?'studio':'performer',provider:index%2?'javbus':'javdb',sourceId:'source-identity-'+String(index+1).padStart(3,'0')+'-long-source-identifier',name:index===0?actor.name:'Synthetic identity with a longer display name '+String(index+1).padStart(3,'0'),aliases:['Original alias '+String(index+1).padStart(3,'0'),'Second verified provider alias'],movieCount:index+1,englishAvailable:index%4!==0}));
+const movies=Array.from({length:20},(_,index)=>({...movie,referenceCode:index===0?movie.referenceCode:'SYNTHETIC-RELEASE-'+String(index+1).padStart(3,'0'),title:index===0?movie.title:'Synthetic release with long title for responsive layout '+String(index+1).padStart(3,'0'),assetCount:index%4+1,performers:entities.slice(0,Math.min(7,index%7+1)),studio}));
+const assets=Array.from({length:8},(_,index)=>({jobId:jobs[index].id,assetId:jobs[index].asset_id,uploadId:jobs[index].upload_id,mediaId:jobs[index].media_id,panelId:'fixture-panel',status:index%2?'processing':'completed',metadataStatus:index%3?'synced':'review',title:jobs[index].title,createdAt:1766100000+index}));
 let fixture='populated',authState='authenticated';
 const errors=[];
 
@@ -26,18 +35,18 @@ async function mock(page){
     if(path==='/auth/status'&&authState==='error')return route.fulfill({status:503,json:{error:'Synthetic workspace unavailable'}});
     if(path==='/auth/status')json={initialized:authState!=='setup',authenticated:authState==='authenticated'};
     else if(path==='/settings')json={dashboard:'https://dashboard.fixture.test',callbackUrl:'https://flow.fixture.test/api/callback'};
-    else if(path==='/connections')json=has?{connections:[{id:'fixture-connection',dashboard:'https://dashboard.fixture.test',name:'Synthetic dashboard',status:'ready'}],panels:[{id:'fixture-panel',connection_id:'fixture-connection',name:'Synthetic Media Panel',origin:'https://panel.fixture.test',role:'admin',enabled:1}]}:{connections:[],panels:[]};
-    else if(path==='/overview')json=has?{counts:[{status:'queued',total:1,bytes:0,uploaded_bytes:0},{status:'completed',total:2,bytes:2048,uploaded_bytes:2048}],recent:[job],workers:[{id:'fixture-account',login:'fixture-runner',repository:'fixture/flow',state:'ready',enabled:1}],watchers:{total:1,enabled:1}}:{counts:[],recent:[],workers:[],watchers:{total:0,enabled:0}};
-    else if(path==='/jobs')json={jobs:has?[job]:[]};
-    else if(path==='/watchers')json={watchers:has?[{id:'fixture-watcher',name:'JableTV latest',provider:'JableTV',category:'latest',enabled:1,baseline:1766000000,last_scan:1766100000,next_scan:1766200000,panel_id:'fixture-panel',interval_minutes:1440}]:[]};
-    else if(path==='/github/accounts')json=has?{configured:true,retiring:0,accounts:[{id:'fixture-account',login:'fixture-runner',repository:'fixture/flow',state:'ready',enabled:1,max_workers:2,visibility:'public',runs:[{id:'42',status:'completed',url:'https://github.com/fixture/flow/actions/runs/42'}],last_error:null,checked_at:1766100000}]}:{configured:true,retiring:0,accounts:[]};
+    else if(path==='/connections')json=has?{connections:[{id:'fixture-connection',dashboard:'https://dashboard.fixture.test',name:'Synthetic dashboard connection with a long display name',status:'ready'}],panels}:{connections:[],panels:[]};
+    else if(path==='/overview')json=has?{counts:[{status:'queued',total:14,bytes:0,uploaded_bytes:0},{status:'running',total:5,bytes:2048,uploaded_bytes:2048},{status:'completed',total:9,bytes:8192,uploaded_bytes:8192}],recent:jobs.slice(0,8),workers:accounts.slice(0,4).map(account=>({id:account.id,login:account.login,repository:account.repository,state:account.state,enabled:account.enabled})),watchers:{total:watchers.length,enabled:watchers.filter(watcher=>watcher.enabled).length}}:{counts:[],recent:[],workers:[],watchers:{total:0,enabled:0}};
+    else if(path==='/jobs')json={jobs:has?jobs:[]};
+    else if(path==='/watchers')json={watchers:has?watchers:[]};
+    else if(path==='/github/accounts')json=has?{configured:true,retiring:2,accounts}:{configured:true,retiring:0,accounts:[]};
     else if(path==='/browse/runner')json={state:'offline',idleSeconds:0,canStart:true};
     else if(path==='/browse/catalog')json={workerReady:true,sites:has?[{id:'JableTV',name:'JableTV',groups:[{id:'latest',name:'Browse',targets:[{id:'latest',name:'Latest videos'}]}]}]:[]};
     else if(path==='/browse/pages'&&request.method()==='POST'){
-      const body=request.postDataJSON();json={page:{...body,id:'fixture-page',status:'ready',items:has?[{id:'video-1',url:'https://source.example.test/video/1',title:'Synthetic release 001',thumbnail:'',duration:'12:00',referenceCode:'SAMPLE-001'}]:[],hasNext:false,nextOffset:null,error:null,updatedAt:1}};
-    }else if(path==='/library')json={counts:has?{movies:1,assets:1,performers:1,entities:2}:{movies:0,assets:0,performers:0,entities:0},movies:has?[movie]:[],entities:has?[actor,movie.studio]:[],hasMore:false};
-    else if(path.startsWith('/library/movies/'))json={movie,entities:[actor,movie.studio],assets:[]};
-    else if(path.startsWith('/library/entities/'))json={entity:actor,movies:[movie],assets:[]};
+      const body=request.postDataJSON();json={page:{...body,id:'fixture-page',status:'ready',items:has?Array.from({length:28},(_,index)=>({id:'video-'+String(index+1).padStart(3,'0')+'-long-source-video-id',url:'https://source.example.test/video/'+String(index+1).padStart(3,'0'),title:index===0?'Synthetic release 001':'Synthetic source video with long title '+String(index+1).padStart(3,'0'),thumbnail:'',duration:'12:00',referenceCode:'SYNTHETIC-REFERENCE-'+String(index+1).padStart(3,'0')})):[],hasNext:false,nextOffset:null,error:null,updatedAt:1}};
+    }else if(path==='/library')json={counts:has?{movies:movies.length,assets:38,performers:entities.filter(entity=>entity.kind==='performer').length,entities:entities.length}:{movies:0,assets:0,performers:0,entities:0},movies:has?movies:[],entities:has?entities:[],hasMore:false};
+    else if(path.startsWith('/library/movies/'))json={movie,entities:[actor,studio],assets};
+    else if(path.startsWith('/library/entities/'))json={entity:actor,movies,assets};
     else if(path==='/login'||path==='/setup')return route.fulfill({status:401,json:{error:'Synthetic credentials rejected'}});
     else if(path==='/logout'||path==='/github/refresh')json={ok:true};
     else if(path.startsWith('/panels/')&&path.endsWith('/metadata-groups'))json={supported:true,revision:1,groups:[{id:'group-a',label:'Fixture group',scope:'video',source:'custom'}],mappings:{},version:1,sources:[{id:'director',label:'Director'}]};
@@ -51,14 +60,29 @@ try{
   const page=await context.newPage();await mock(page);page.setDefaultTimeout(12000);
   async function openView(view){await page.goto(origin+'/?view='+view);await page.getByRole('heading',{level:1,name:names[view],exact:true}).waitFor();}
   async function settled(view,mode){
-    if(view==='overview'){await page.getByRole('region',{name:'Workspace totals'}).waitFor();await page.getByText(mode==='populated'?'Synthetic release 001':'No transfers to show',{exact:mode!=='populated'}).first().waitFor();}
-    if(view==='transfers'){await page.getByRole('heading',{name:'Source catalog',exact:true}).waitFor();if(mode==='populated'){await page.getByRole('button',{name:'Load videos',exact:true}).click();await page.getByText('Synthetic release 001',{exact:true}).first().waitFor();}else await page.getByText('No source page loaded',{exact:true}).waitFor();}
-    if(view==='watchers')await page.getByText(mode==='populated'?'JableTV latest':'No watchers yet.',{exact:true}).waitFor();
-    if(view==='metadata')await page.getByText(mode==='populated'?'Synthetic release 001':'No transfers yet. Add a reference code to begin metadata review.',{exact:true}).waitFor();
-    if(view==='library')await page.getByText(mode==='populated'?'Synthetic release 001':'No matching library records',{exact:true}).waitFor();
-    if(view==='workers')await page.getByText(mode==='populated'?'fixture-runner':'No GitHub accounts connected.',{exact:true}).first().waitFor({state:'attached'});
-    if(view==='connections')await page.getByText(mode==='populated'?'Synthetic Media Panel':'No connected dashboard',{exact:true}).waitFor();
+    if(view==='overview'){await page.getByRole('region',{name:'Workspace totals'}).waitFor();await page.getByText(mode==='populated'?'Synthetic release 001':'No transfers to show',{exact:mode!=='populated'}).filter({visible:true}).first().waitFor();}
+    if(view==='transfers'){await page.getByRole('heading',{name:'Source catalog',exact:true}).waitFor();if(mode==='populated'){await page.getByRole('button',{name:'Load videos',exact:true}).click();await page.getByText('Synthetic release 001',{exact:true}).filter({visible:true}).first().waitFor();}else await page.getByText('No source page loaded',{exact:true}).waitFor();}
+    if(view==='watchers')await page.getByText(mode==='populated'?'JableTV latest':'No watchers yet.',{exact:true}).filter({visible:true}).waitFor();
+    if(view==='metadata')await page.getByText(mode==='populated'?'Synthetic release 001':'No transfers yet. Add a reference code to begin metadata review.',{exact:true}).filter({visible:true}).waitFor();
+    if(view==='library')await page.getByText(mode==='populated'?'Synthetic release 001':'No matching library records',{exact:true}).filter({visible:true}).waitFor();
+    if(view==='workers')await page.getByText(mode==='populated'?'fixture-runner-01':'No GitHub accounts connected.',{exact:true}).filter({visible:true}).first().waitFor();
+    if(view==='connections')await page.getByText(mode==='populated'?'Synthetic Media Panel':'No connected dashboard',{exact:true}).filter({visible:true}).waitFor();
     if(view==='settings')await page.getByText('Connectivity',{exact:true}).waitFor();
+  }
+  async function assertResponsive(view,width){
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width,`${view} must fit ${width}px without page overflow.`);
+    const overflows=await page.locator('[data-slot="table-container"]').evaluateAll(nodes=>nodes.filter(node=>node.getBoundingClientRect().width>0&&node.scrollWidth>node.clientWidth+1).map(node=>({width:node.clientWidth,scrollWidth:node.scrollWidth})));
+    assert.deepEqual(overflows,[],`${view} has horizontally scrolling table containers at ${width}px.`);
+  }
+  async function auditLibraryDetails(width){
+    await page.getByRole('button',{name:'Synthetic release 001',exact:true}).first().click();
+    let detail=page.getByRole('dialog');await detail.getByRole('heading',{name:'Release and media assets'}).waitFor();
+    await detail.locator('summary').filter({hasText:/^Full cast/}).click();await assertResponsive('library release and full cast',width);
+    await page.keyboard.press('Escape');
+    await page.getByRole('button',{name:'Synthetic performer',exact:true}).first().click();
+    detail=page.getByRole('dialog');await detail.getByRole('heading',{name:'Library identity'}).waitFor();
+    await assertResponsive('library identity and linked releases',width);
+    await page.keyboard.press('Escape');
   }
   if(process.env.FLOW_CONSOLE_INTERACTIONS_ONLY!=='1'){
   for(const mode of ['populated','empty']){
@@ -68,11 +92,14 @@ try{
       for(const view of views){
         await openView(view);
         await settled(view,mode);
-        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),viewport.width,`${view} ${mode} ${viewport.name} must not overflow.`);
+          await assertResponsive(view,viewport.width);
         await page.screenshot({path:`.runtime/console-ui/${view}-${mode}-${viewport.name}.png`,fullPage:true});
+          if(mode==='populated'&&view==='workers'&&viewport.width<1280){await page.getByRole('button',{name:/Start worker/}).last().waitFor();await page.getByRole('button',{name:/Remove fixture-runner-01/}).last().waitFor();}
+          if(mode==='populated'&&view==='library')await auditLibraryDetails(viewport.width);
       }
     }
   }
+  for(const width of [768,1024,1920]){fixture='populated';await page.setViewportSize({width,height:960});for(const view of views){await openView(view);await settled(view,'populated');await assertResponsive(view,width);if(view==='workers'&&width<1280){await page.getByRole('button',{name:/Start worker/}).last().waitFor();await page.getByRole('button',{name:/Remove fixture-runner-01/}).last().waitFor();}if(view==='library')await auditLibraryDetails(width);}}
   fixture='populated';await page.setViewportSize({width:1440,height:960});
   for(const view of views){await openView(view);await settled(view,'populated');const toggle=page.getByRole('button',{name:'Use dark theme',exact:true});if(await toggle.count())await toggle.click();await page.waitForFunction(()=>document.documentElement.classList.contains('dark'));await page.screenshot({path:`.runtime/console-ui/${view}-dark-desktop.png`,fullPage:true});}
   }

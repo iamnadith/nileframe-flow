@@ -25,7 +25,7 @@ export function usePanelAccess(){
     if(mounted.current){setChallenge(null);setChecking(false);}
     const resolve=pending.current;pending.current=null;resolve?.(value);
   }
-  async function verify(){
+  async function verify(manual=false){
     const current=active.current;if(!mounted.current||!current||checkingNow.current)return;
     const version=generation.current,controller=new AbortController();
     verification.current=controller;checkingNow.current=true;setChecking(true);
@@ -33,7 +33,7 @@ export function usePanelAccess(){
       const result=await api<Access>('/panels/'+encodeURIComponent(current.panelId)+'/authorize',{},'POST',controller.signal);
       if(!mounted.current||generation.current!==version||active.current!==current)return;
       if(result.authorized){finish(true);toast.success('Panel access confirmed. Transfers can continue.');}
-      else toast.info('Approve Flow in Media Panel, then check access again.');
+      else if(manual)toast.info('Media Panel has not confirmed access for this connection. Check its connected applications using the same panel account.');
     }catch(error){if(mounted.current&&!controller.signal.aborted&&generation.current===version)toast.error(error instanceof Error?error.message:'Panel access could not be checked.');}
     finally{if(verification.current===controller){verification.current=null;checkingNow.current=false;if(mounted.current)setChecking(false);}}
   }
@@ -73,7 +73,7 @@ export function usePanelAccess(){
     <p>Media Panel needs your approval before Flow can transfer files. Your selection and media identities are preserved.</p>
     <div className="flex flex-wrap gap-2">
       <Button variant="outline" size="sm" asChild><a href={challenge.approvalUrl} target="_blank" rel="noopener noreferrer">Open Media Panel<ExternalLink data-icon="inline-end"/></a></Button>
-      <Button type="button" variant="outline" size="sm" disabled={checking} onClick={()=>void verify()}><RefreshCw data-icon="inline-start"/>Check access</Button>
+      <Button type="button" variant="outline" size="sm" disabled={checking} onClick={()=>void verify(true)}><RefreshCw data-icon="inline-start"/>Check access</Button>
       <Button type="button" variant="ghost" size="sm" onClick={()=>finish(false)}>Cancel</Button>
     </div>
   </AlertDescription></Alert>;
