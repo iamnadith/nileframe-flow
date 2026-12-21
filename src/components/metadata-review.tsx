@@ -1,6 +1,6 @@
 'use client';
 import {useState,type FormEvent} from 'react';
-import {BookOpen,Languages,LoaderCircle,RefreshCw} from 'lucide-react';
+import {BookOpen,ExternalLink,Languages,LoaderCircle,RefreshCw} from 'lucide-react';
 import {api,type Job,useResource} from '@/lib/api';
 import {normalizeReferenceCode} from '@/lib/reference-code';
 import {Status} from './transfer-table';
@@ -8,9 +8,10 @@ import {Alert,AlertDescription,AlertTitle} from './ui/alert';
 import {Button} from './ui/button';
 import {Badge} from './ui/badge';
 import {Dialog,DialogContent,DialogDescription,DialogHeader,DialogTitle,DialogTrigger,DialogFooter} from './ui/dialog';
-import {Field,FieldGroup,FieldLabel,FieldDescription} from './ui/field';
+import {Field,FieldGroup,FieldLabel,FieldDescription,FieldSet,FieldLegend} from './ui/field';
 import {Input} from './ui/input';
 import {Textarea} from './ui/textarea';
+import {MetadataCast} from './metadata-cast';
 import {Select,SelectContent,SelectGroup,SelectItem,SelectTrigger,SelectValue} from './ui/select';
 
 type Review={
@@ -22,16 +23,16 @@ type RecordData={patch?:Record<string,unknown>;provenance?:Record<string,unknown
 type Snapshot={key:string;version:number;record:RecordData;provenance:Record<string,unknown>};
 type Presentation={language?:string;originalLanguage?:string;original?:Record<string,unknown>;untranslatedFields?:string[];translatedFields?:string[];notes?:string[]};
 const metadataLabels:Record<string,string>={title:'Title',performers:'Actors',studio:'Studio',categories:'Categories',tags:'Tags',releaseDate:'Release date',durationMinutes:'Runtime',director:'Director',series:'Series',label:'Label'};
-const fields=[['title','Title'],['studio','Studio'],['performers','Performers'],['tags','Tags'],['categories','Categories'],['contentType','Content types'],['caption','Caption'],['semanticDescription','Description']];
-const lists=['performers','tags','categories','contentType'];
+const fields=[['title','Title'],['studio','Studio'],['performers','Performers'],['tags','Tags'],['contentType','Content types'],['caption','Caption'],['semanticDescription','Description']];
+const lists=['performers','tags','contentType'];
 function parsed<T>(value:string|null|undefined,fallback:T):T{try{return value?JSON.parse(value)??fallback:fallback;}catch{return fallback;}}
 export function MetadataReview({job,onChange}:{job:Job;onChange:()=>void}){
   const [open,setOpen]=useState(false);
   return <Dialog open={open} onOpenChange={setOpen}>
     <DialogTrigger asChild><Button variant="ghost" size="sm">Review</Button></DialogTrigger>
-    <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-2xl">
-      <DialogHeader><DialogTitle>{job.reference_code||job.title}</DialogTitle><DialogDescription className="break-all">Asset {job.asset_id} / {job.media_id?'Media '+job.media_id:'Waiting for registration'}</DialogDescription></DialogHeader>
-      {open&&<Editor job={job} done={()=>{setOpen(false);onChange();}} onChange={onChange}/>}
+    <DialogContent className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
+      <DialogHeader className="border-b px-5 py-4"><DialogTitle>{job.reference_code||job.title}</DialogTitle><DialogDescription className="break-all">Asset {job.asset_id} / {job.media_id?'Media '+job.media_id:'Waiting for registration'}</DialogDescription></DialogHeader>
+      <div className="flex min-h-0 flex-col gap-4 overflow-y-auto p-5">{open&&<Editor job={job} done={()=>{setOpen(false);onChange();}} onChange={onChange}/>}</div>
     </DialogContent>
   </Dialog>;
 }
@@ -59,7 +60,7 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
   const originals=Object.entries(presentation.original??{}).filter(([,value])=>typeof value==='string'&&value||Array.isArray(value)&&value.length);
   const missing=Array.isArray(presentation.untranslatedFields)?presentation.untranslatedFields.filter(value=>typeof value==='string'):[];
   const approved=currentFields.length>0&&['approved','synced','conflict','partial'].includes(data.job.metadata_status);
-  const receipt=parsed<{ignored?:string[];applied?:string[];conflicts?:Record<string,{current?:unknown}>}>(data.job.metadata_receipt,{});
+  const receipt=parsed<{ignored?:string[];applied?:string[];conflicts?:Record<string,{current?:unknown}>;warnings?:{field?:string;source?:string;reason?:string}[]}>(data.job.metadata_receipt,{});
   const errors=parsed<{provider?:string;error?:string}[]>(data.task?.error,[]);
   const pending=data.task?.status==='queued'||data.task?.status==='running';
   async function lookup(event:FormEvent<HTMLFormElement>){
@@ -76,10 +77,16 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
     event.preventDefault();setSaving(true);setFailure('');
     const form=new FormData(event.currentTarget),patch={...record.patch};
     const provenance={...snapshot.provenance};
+    delete patch.categories;delete provenance.categories;
     for(const [key]of fields){
       const value=String(form.get(key)||'').trim();
       if(!value){delete patch[key];delete provenance[key];continue;}
-      const incoming=lists.includes(key)?value.split(',').map(value=>value.trim()).filter(Boolean):value;
+      const previousValue=patch[key];
+      const incoming=lists.includes(key)
+        ?Array.isArray(previousValue)&&value===previousValue.join(', ').trim()
+          ?previousValue
+          :value.split(',').map(value=>value.trim()).filter(Boolean)
+        :value;
       if(JSON.stringify(incoming)!==JSON.stringify(patch[key]))delete provenance[key];
       patch[key]=incoming;
     }
@@ -90,9 +97,15 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
     }catch(error){setFailure(error instanceof Error?error.message:'Metadata approval failed');}
     finally{setSaving(false);}
   }
+  function editField(key:string,label:string){
+    let value=record.patch?.[key]??(key==='title'?job.title:'');
+    if(key==='title'&&typeof value==='string'&&normalizeReferenceCode(value)===normalizeReferenceCode(data.job.reference_code))value='';
+    const props={id:'edit-'+key,name:key,defaultValue:Array.isArray(value)?value.join(', '):typeof value==='string'?value:''};
+    return <Field key={key} className={key==='title'?'sm:col-span-2':undefined}><FieldLabel htmlFor={props.id}>{label}</FieldLabel>{['caption','semanticDescription','performers','title'].includes(key)?<Textarea {...props} rows={key==='title'?2:3} maxLength={key==='performers'?128*82:key==='title'?255:1000}/>:<Input {...props} maxLength={key==='studio'?255:1000}/>}</Field>;
+  }
   return <>
-    <div className="flex flex-wrap items-center gap-2"><Status value={data.job.metadata_status}/>{data.task&&<span className="text-sm text-muted-foreground">Lookup / {data.task.status}</span>}{presentation.language==='en'&&<Badge variant="outline"><Languages data-icon="inline-start"/>English</Badge>}</div>
-    <form onSubmit={lookup}><FieldGroup><Field><FieldLabel htmlFor="metadata-reference">Reference code</FieldLabel><Input id="metadata-reference" value={code} onChange={event=>setCode(event.target.value)} maxLength={255} placeholder="ABC-001 or FC2-PPV-1234567" required/><FieldDescription>Changing the code clears earlier Flow approvals and requests fresh metadata for this exact asset.</FieldDescription></Field><Button variant="outline" disabled={saving||!code.trim()}>{pending?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<RefreshCw data-icon="inline-start"/>}{code.trim()===data.job.reference_code?'Fetch metadata':'Save code and fetch'}</Button></FieldGroup></form>
+    <div className="flex flex-wrap items-center gap-2"><Status value={data.job.metadata_status}/>{data.task&&<span className="text-xs text-muted-foreground">Lookup / {data.task.status}</span>}{presentation.language==='en'&&<Badge variant="outline"><Languages data-icon="inline-start"/>English</Badge>}<span className="ml-auto text-xs tabular-nums text-muted-foreground">Version {data.job.metadata_version}</span></div>
+    <form onSubmit={lookup} className="rounded-md border bg-muted/20 p-3"><FieldSet><FieldLegend variant="label">Metadata lookup</FieldLegend><FieldGroup className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end"><Field><FieldLabel htmlFor="metadata-reference">Reference code</FieldLabel><Input id="metadata-reference" value={code} onChange={event=>setCode(event.target.value)} maxLength={255} placeholder="ABC-001 or FC2-PPV-1234567" required/></Field><Button variant="outline" disabled={saving||!code.trim()}>{pending?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<RefreshCw data-icon="inline-start"/>}{code.trim()===data.job.reference_code?'Fetch metadata':'Save code and fetch'}</Button></FieldGroup><FieldDescription>Changing the code clears earlier Flow approvals and requests fresh metadata for this exact asset.</FieldDescription></FieldSet></form>
     {pending&&<p role="status" className="text-sm text-muted-foreground">A GitHub worker will fetch metadata for this reference code. Results appear here automatically.</p>}
     {Array.isArray(errors)&&errors.length>0&&<Alert variant={approved||active.length?'default':'destructive'}><AlertTitle>{approved||active.length?'Some providers were unavailable':'Metadata lookup needs attention'}</AlertTitle><AlertDescription>{(approved||active.length>0)&&<p>Another provider returned a matching record. These provider warnings do not remove the metadata shown below.</p>}{errors.map((error,index)=><p key={index}>{error.provider||'Provider'} / {error.error||'Lookup failed'}</p>)}</AlertDescription></Alert>}
     {data.task?.status==='no_match'&&<Alert><AlertTitle>No matching metadata found</AlertTitle><AlertDescription>Check the reference code, retry the lookup, or enter the fields manually.</AlertDescription></Alert>}
@@ -102,20 +115,40 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
     {unavailable.length>0&&<Alert><AlertTitle>Some metadata is unavailable</AlertTitle><AlertDescription>{unavailable.map(field=>metadataLabels[field]??field).join(', ')}. The checked sources have not supplied these fields.</AlertDescription></Alert>}
     {Array.isArray(presentation.notes)&&presentation.notes.length>0&&<p className="text-sm text-muted-foreground">{presentation.notes.filter(note=>typeof note==='string').map(note=>note==='edition_specific_title'?'The provider title may describe a particular product edition. Review the release before applying it.':note.replaceAll('_',' ')).join(' ')}</p>}
     {data.job.metadata_synced_version===data.job.metadata_version&&receipt.applied?.includes('referenceCode')&&['pending','review','no_match','lookup_failed'].includes(data.job.metadata_status)&&<p className="text-sm text-muted-foreground">The reference code reached Media Panel. Provider fields still require review and approval.</p>}
-    {receipt.ignored&&receipt.ignored.length>0&&<p className="text-sm">Skipped by panel settings / {receipt.ignored.join(', ')}</p>}
+    {receipt.ignored&&receipt.ignored.length>0&&<p className="text-sm">Fields not synchronized / {receipt.ignored.join(', ')}</p>}
+    {receipt.warnings?.filter(warning=>warning.reason==='invalid_group_value').map((warning,index)=><p key={index} className="text-sm text-muted-foreground">{metadataLabels[warning.source??'']??warning.source??'A source field'} could not fit its mapped group. Other eligible metadata synchronized. Edit the source value or remove that group mapping.</p>)}
     {Object.entries(receipt.conflicts||{}).map(([key,value])=><p className="text-sm text-destructive" key={key}>Panel edit preserved for {key} / {JSON.stringify(value.current)}</p>)}
     {failure&&<Alert variant="destructive"><AlertTitle>Metadata update failed</AlertTitle><AlertDescription>{failure}</AlertDescription></Alert>}
     {draft&&snapshot.version!==data.job.metadata_version&&<Alert><AlertTitle>New metadata is available</AlertTitle><AlertDescription>Your unsaved edits are preserved. Reload the current record before approving a newer version.<Button type="button" size="sm" variant="outline" onClick={()=>setDraft(null)}>Reload metadata</Button></AlertDescription></Alert>}
-    <Field><FieldLabel htmlFor="candidate">Source</FieldLabel><Select value={selected} onValueChange={value=>{setSource(value);setDraft(null);}}><SelectTrigger id="candidate" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectGroup><SelectItem value="current">Current Flow metadata</SelectItem>{active.map(value=><SelectItem key={value.id} value={value.id}>{value.provider} / {value.reference_code}{value.status==='approved'?' / approved':''}</SelectItem>)}</SelectGroup></SelectContent></Select><FieldDescription>Separate list values with commas. Blank fields leave the panel value unchanged.</FieldDescription></Field>
-    {originals.length>0&&<details className="rounded-lg border p-4"><summary className="cursor-pointer text-sm font-medium">Original provider metadata{presentation.originalLanguage?' / '+presentation.originalLanguage:''}</summary><dl className="mt-3 flex flex-col gap-3">{originals.map(([field,value])=><div key={field}><dt className="text-xs capitalize text-muted-foreground">{field}</dt><dd className="mt-1 break-words text-sm">{Array.isArray(value)?value.join(', '):String(value)}</dd></div>)}</dl></details>}
+    <ReviewFacts projectData={record.projectData} patch={record.patch}/>
+    <Field><FieldLabel htmlFor="candidate">Source</FieldLabel><Select value={selected} onValueChange={value=>{setSource(value);setDraft(null);}}><SelectTrigger id="candidate" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectGroup><SelectItem value="current">Current Flow metadata</SelectItem>{active.map(value=><SelectItem key={value.id} value={value.id}>{value.provider} / {value.reference_code}{value.status==='approved'?' / approved':''}</SelectItem>)}</SelectGroup></SelectContent></Select><FieldDescription>Blank fields leave the panel value unchanged. Source genres sync as tags; categories stay under Media Panel control.</FieldDescription></Field>
     <form key={snapshot.key} onSubmit={submit} onChange={()=>{if(!draft){setSource(selected);setDraft(snapshot);}}}>
-      <FieldGroup className="grid gap-4 sm:grid-cols-2">{fields.map(([key,label])=>{
-        let value=record.patch?.[key]??(key==='title'?job.title:'');
-        if(key==='title'&&typeof value==='string'&&normalizeReferenceCode(value)===normalizeReferenceCode(data.job.reference_code))value='';
-        const props={id:'edit-'+key,name:key,defaultValue:Array.isArray(value)?value.join(', '):typeof value==='string'?value:''};
-        return <Field key={key}><FieldLabel htmlFor={props.id}>{label}</FieldLabel>{['caption','semanticDescription'].includes(key)?<Textarea {...props} maxLength={1000}/>:<Input {...props} maxLength={key==='title'||key==='studio'?255:1000}/>}</Field>;
-      })}</FieldGroup>
-      <DialogFooter className="mt-6"><Button asChild variant="outline"><a href={'/?view=library&q='+encodeURIComponent(data.job.reference_code)}><BookOpen data-icon="inline-start"/>View in library</a></Button><Button disabled={saving||selected!=='current'&&!match||snapshot.version!==data.job.metadata_version}>{saving&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}Approve for sync</Button></DialogFooter>
+      <FieldGroup>
+        <FieldSet><FieldLegend variant="label">Release details</FieldLegend><FieldGroup className="grid gap-4 sm:grid-cols-2">{fields.filter(([key])=>['title','studio','contentType'].includes(key)).map(([key,label])=>editField(key,label))}</FieldGroup></FieldSet>
+        <FieldSet className="border-t pt-4"><FieldLegend variant="label">Cast and tags</FieldLegend><FieldDescription>Separate list values with commas. Every credited performer remains available in the full cast below.</FieldDescription><FieldGroup>{fields.filter(([key])=>['performers','tags'].includes(key)).map(([key,label])=>editField(key,label))}</FieldGroup></FieldSet>
+        <FieldSet className="border-t pt-4"><FieldLegend variant="label">Source text</FieldLegend><FieldGroup>{fields.filter(([key])=>['caption','semanticDescription'].includes(key)).map(([key,label])=>editField(key,label))}</FieldGroup></FieldSet>
+      </FieldGroup>
+      <DialogFooter className="mt-5 border-t pt-4"><Button asChild variant="outline"><a href={'/?view=library&q='+encodeURIComponent(data.job.reference_code)}><BookOpen data-icon="inline-start"/>View in library</a></Button><Button disabled={saving||selected!=='current'&&!match||snapshot.version!==data.job.metadata_version}>{saving&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}Approve for sync</Button></DialogFooter>
     </form>
+    <MetadataCast projectData={record.projectData}/>
+    {originals.length>0&&<details className="rounded-md border p-3"><summary className="cursor-pointer text-xs font-medium">Original provider metadata{presentation.originalLanguage?' / '+presentation.originalLanguage:''}</summary><dl className="mt-3 flex flex-col gap-3">{originals.map(([field,value])=><div key={field}><dt className="text-xs capitalize text-muted-foreground">{field}</dt><dd className="mt-1 break-words text-sm">{Array.isArray(value)?value.join(', '):String(value)}</dd></div>)}</dl></details>}
+    <FieldSources provenance={snapshot.provenance}/>
   </>;
+}
+
+function ReviewFacts({projectData,patch}:{projectData?:Record<string,unknown>;patch?:Record<string,unknown>}){
+  const project=projectData??{};
+  const facts=[['Director',project.director],['Series',project.series],['Label',project.label],['Release date',project.releaseDate],['Runtime',project.durationMinutes??project.duration??project.runtime],['Studio',patch?.studio??project.studio]];
+  return <section className="flex flex-col gap-2" aria-label="Source release facts"><h3 className="text-xs font-medium text-muted-foreground">Source release facts</h3><dl className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-md border p-3 sm:grid-cols-3">{facts.map(([label,value])=>{const supplied=typeof value==='string'&&!!value||typeof value==='number';return <div key={String(label)} className="min-w-0"><dt className="text-xs text-muted-foreground">{String(label)}</dt><dd className="mt-1 break-words text-sm">{supplied?String(value):<span className="text-muted-foreground">Unavailable</span>}{label==='Runtime'&&typeof value==='number'?' minutes':''}</dd></div>;})}</dl></section>;
+}
+
+function FieldSources({provenance}:{provenance:Record<string,unknown>}){
+  const entries=Object.entries(provenance).filter(([,value])=>value!==null&&typeof value==='object'&&!Array.isArray(value));
+  if(!entries.length)return null;
+  return <details className="rounded-md border p-3"><summary className="cursor-pointer text-xs font-medium">Field provenance ({entries.length})</summary><dl className="mt-3 flex flex-col gap-3">{entries.map(([field,value])=>{
+    const proof=value as Record<string,unknown>;
+    let href:string|undefined;
+    try{const url=new URL(typeof proof.sourceUrl==='string'?proof.sourceUrl:'');if(url.protocol==='https:'&&!url.username&&!url.password)href=url.href;}catch{}
+    return <div key={field} className="grid min-w-0 gap-1 text-xs sm:grid-cols-[8rem_minmax(0,1fr)]"><dt className="font-medium">{metadataLabels[field]??field}</dt><dd className="min-w-0 break-words text-muted-foreground">{href?<a href={href} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" className="inline-flex items-center gap-1 text-primary hover:underline [&_svg]:size-3">{typeof proof.provider==='string'?proof.provider:'Provider source'}<ExternalLink aria-hidden="true"/></a>:typeof proof.provider==='string'?proof.provider:'Source record'}{typeof proof.sourceId==='string'&&<span className="mt-1 block break-all font-mono">{proof.sourceId}</span>}{typeof proof.fetchedAt==='string'&&<span className="mt-1 block">Fetched {proof.fetchedAt}</span>}</dd></div>;
+  })}</dl></details>;
 }

@@ -22,7 +22,8 @@ async function handle(request:Request) {
   const path=new URL(request.url).pathname;
   const workChanged=request.method==='POST'&&/^\/api\/(browse\/(pages|transfers|runner)|panels\/[^/]+\/authorize|jobs(?:\/[^/]+\/(?:control|reference-code|metadata(?:\/(?:approve|enrich))?))?|watchers\/[^/]+\/control|uploads\/[^/]+\/completion|github\/accounts\/[^/]+\/(control|provision))$/.test(path);
   const accountRemoved=request.method==='DELETE'&&/^\/api\/github\/accounts\/[^/]+$/.test(path);
-  if(response.ok&&(workChanged||accountRemoved)){
+  const groupsChanged=request.method==='PUT'&&/^\/api\/panels\/[^/]+\/metadata-groups$/.test(path);
+  if(response.ok&&(workChanged||accountRemoved||groupsChanged)){
     after(async()=>{
       try{await maintain(env);await pool(env,'auto');await indexPendingMetadata(env,5);}
       catch{console.warn('Worker pool check deferred. See Workers for account status.');}

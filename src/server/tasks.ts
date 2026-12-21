@@ -7,9 +7,11 @@ import { destination } from './connections';
 import { boundedJson, digest, now, random, externalJson } from './security';
 import type { ContextEnv } from './types';
 import {indexMetadata} from './metadata-library';
+import {mappedGroups,assertGroupMapping,customGroupAssignmentsInput} from './panel-groups';
 
 const list=z.array(z.string().trim().min(1).max(80)).max(24);
-export const editorialPatch=z.object({title:z.string().trim().min(1).max(255).optional(),referenceCode:z.string().trim().max(255).optional(),caption:z.string().max(1000).optional(),semanticDescription:z.string().max(1000).optional(),tags:list.optional(),categories:list.optional(),studio:z.string().max(255).optional(),performers:list.optional(),contentType:list.optional(),hidden:z.boolean().optional(),excludeFromFeeds:z.boolean().optional()}).strict();
+const performers=z.array(z.string().trim().min(1).max(80)).max(128);
+export const editorialPatch=z.object({title:z.string().trim().min(1).max(255).optional(),referenceCode:z.string().trim().max(255).optional(),caption:z.string().max(1000).optional(),semanticDescription:z.string().max(1000).optional(),tags:list.optional(),categories:list.optional(),studio:z.string().max(255).optional(),performers:performers.optional(),contentType:list.optional(),hidden:z.boolean().optional(),excludeFromFeeds:z.boolean().optional(),customGroups:customGroupAssignmentsInput.optional()}).strict();
 const provenance=z.record(z.string().max(100),z.object({provider:z.string().max(100),referenceCode:z.string().max(255),sourceUrl:z.string().url().max(2048).optional(),fetchedAt:z.string().datetime()}));
 const candidate=z.object({provider:z.string().min(1).max(100),referenceCode:z.string().min(1).max(255),patch:editorialPatch,provenance,projectData:z.record(z.string().max(100),z.unknown()).default({})});
 const normalized=normalizeReferenceCode;
@@ -17,7 +19,7 @@ function verifiedCandidate(value:z.infer<typeof candidate>,referenceCode:string)
   const provider=value.provider.trim().toLowerCase();
   const providers:Record<string,string[]>={javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
   const presentation=value.projectData.presentation as {language?:string;formatVersion?:number;untranslatedFields?:unknown}|undefined;
-  if(presentation?.language!=='en'||![2,3].includes(presentation.formatVersion??0))return false;
+  if(presentation?.language!=='en'||![2,3,4].includes(presentation.formatVersion??0))return false;
   // Proper names retain their verified native spelling when no authoritative
   // Romanized alias exists. Narrative and taxonomy fields still use English.
   const english={...value.patch};delete english.performers;delete english.studio;
@@ -46,11 +48,18 @@ function preserveVerifiedEnglish(incoming:z.infer<typeof candidate>,saved:string
   if(!parsed.success||!verifiedCandidate(parsed.data,referenceCode))return incoming;
   const prior=parsed.data,display=prior.projectData.presentation as Record<string,unknown>;
   const nextDisplay=incoming.projectData.presentation as Record<string,unknown>;
+  // Old finite runners can finish after an installation upgrade. Their legacy
+  // record must not replace a verified full-cast record from the newer pipeline.
+  if(Number(display.formatVersion)>=4&&Number(nextDisplay.formatVersion)<4)return prior;
+  const currentFullCast=Number(nextDisplay.formatVersion)>=4&&Array.isArray(incoming.projectData.cast)&&incoming.projectData.cast.length>0;
   const missing=new Set(Array.isArray(nextDisplay.untranslatedFields)?nextDisplay.untranslatedFields:[]);
   const priorMissing=new Set(Array.isArray(display.untranslatedFields)?display.untranslatedFields:[]);
   const patch:Record<string,unknown>={...incoming.patch},proof={...incoming.provenance},kept=new Set<string>();
   for(const [field,value] of Object.entries(prior.patch)){
     if(field==='referenceCode'||field==='title'&&typeof value==='string'&&normalized(value)===normalized(referenceCode))continue;
+    // A complete cast can contain names whose English spelling is unavailable.
+    // An older English subset must not replace those additional verified actors.
+    if(field==='performers'&&(currentFullCast||Array.isArray(value)&&Array.isArray(patch[field])&&patch[field].length>value.length))continue;
     if(patch[field]===undefined||missing.has(field)&&!priorMissing.has(field)){
       patch[field]=value;proof[field]=prior.provenance[field];
       if(priorMissing.has(field))missing.add(field);else missing.delete(field);
@@ -80,7 +89,7 @@ function preserveVerifiedEnglish(incoming:z.infer<typeof candidate>,saved:string
     }
   }
   return candidate.parse({...incoming,provider:'multi-source',patch,provenance:proof,projectData:{...prior.projectData,...incoming.projectData,
-    ...(summary?{completeness:summary}:{}),entities:[...entities.values()].slice(0,200),presentation:{...nextDisplay,untranslatedFields:[...missing],
+    ...(summary?{completeness:summary}:{}),entities:[...entities.values()].slice(0,1024),presentation:{...nextDisplay,untranslatedFields:[...missing],
       notes:(Array.isArray(nextDisplay.notes)?nextDisplay.notes:[]).filter(note=>typeof note==='string'&&(!kept.has('title')||!/(?:English.*title.*unavailable|retains the original source video title)/i.test(note)))}}});
 }
 export const metadataRoutes=new Hono<ContextEnv>();
@@ -135,7 +144,7 @@ workerTasks.post('/metadata/claim',async c=>{
   return c.json({task:{id:task.id,jobId:task.job_id,referenceCode:job!.reference_code,sourceTitle:job!.title,claimToken:token}});
 });
 workerTasks.post('/metadata/:id/result',async c=>{
-  const input=z.object({claimToken:z.string().length(43),candidates:z.array(candidate).max(10),errors:z.array(z.object({provider:z.string().max(100),error:z.string().max(200)})).max(10).default([])}).parse(await boundedJson(c.req.raw,128000));
+  const input=z.object({claimToken:z.string().length(43),candidates:z.array(candidate).max(10),errors:z.array(z.object({provider:z.string().max(100),error:z.string().max(200)})).max(10).default([])}).parse(await boundedJson(c.req.raw,1_000_000));
   const task=await c.env.DB.prepare("SELECT t.job_id,t.attempts,j.reference_code,j.metadata FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND t.status='running' AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?")
     .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;metadata:string}>();
   if(!task)throw new HTTPException(409,{message:'The metadata claim expired.'});
@@ -183,31 +192,83 @@ workerTasks.post('/metadata/:id/result',async c=>{
 });
 // A runner may wake synchronization, but cannot supply editorial fields or
 // certify an acknowledgement. Both come from Flow and Media Panel directly.
+function canonicalMetadata(value:unknown):string{
+  if(Array.isArray(value))return '['+value.map(canonicalMetadata).join(',')+']';
+  if(value&&typeof value==='object')return '{'+Object.entries(value).filter(([,item])=>item!==undefined).sort(([a],[b])=>a<b?-1:a>b?1:0)
+    .map(([key,item])=>JSON.stringify(key)+':'+canonicalMetadata(item)).join(',')+'}';
+  return JSON.stringify(value)??'null';
+}
 workerTasks.post('/jobs/:id/sync-metadata',async c=>{
   const input=z.object({claimToken:z.string().length(43),generation:z.number().int().positive()}).strict().parse(await boundedJson(c.req.raw));
   const job=await requireClaim(c.env,c.req.param('id'),c.get('account'),input.claimToken,input.generation);
   if(!job.media_id||job.status!=='running'||job.metadata_revision===null)throw new HTTPException(409,{message:'Registration must be confirmed first.'});
   if(job.metadata_synced_version===job.metadata_version)return c.json({synced:true});
   const metadata=JSON.parse(job.metadata);
-  const patch=editorialPatch.parse({...metadata.patch,...(job.reference_code?{referenceCode:job.reference_code}:{})});
+  // Flow synchronizes source genres as tags. Keep category evidence in the
+  // stored/project metadata, but never author Media Panel categories, including
+  // when replaying an approval saved before this policy existed.
+  const outboundPatch={...metadata.patch},outboundProvenance={...metadata.provenance};
+  delete outboundPatch.categories;delete outboundProvenance.categories;delete outboundPatch.customGroups;
+  const groups=await mappedGroups(c.env,job,metadata);
+  const patch=editorialPatch.parse({...outboundPatch,...(job.reference_code?{referenceCode:job.reference_code}:{}),...(groups.customGroups?{customGroups:groups.customGroups}:{})});
   if(!Object.keys(patch).length&&!job.metadata_version)return c.json({synced:false});
   const panel=await destination(c.env,job.panel_id);
-  const requestId=metadata.requestId??job.asset_id;
+  const warnings=groups.warnings??[];
+  const projectData:Record<string,unknown>={...metadata.projectData};
+  if(warnings.length)projectData.groupMappingWarnings=warnings;else delete projectData.groupMappingWarnings;
+  const authored={patch,provenance:outboundProvenance,projectData,...(groups.groupCatalogRevision!==undefined?{groupCatalogRevision:groups.groupCatalogRevision}:{})};
+  async function currentMetadata(){
+    const current=await requireClaim(c.env,job.id,c.get('account'),input.claimToken,input.generation);
+    if(current.status!=='running')throw new HTTPException(409,{message:'This job has a stop request.'});
+    if(current.metadata_version!==job.metadata_version||current.reference_code!==job.reference_code)
+      throw new HTTPException(503,{message:'Newer metadata is available. Retry this asset with its current approved version.'});
+    if(groups.mappingVersion!==undefined){
+      try{await assertGroupMapping(c.env,job.panel_id,groups.mappingVersion);}
+      catch(error){
+        if(error instanceof HTTPException&&error.status===409)
+          throw new HTTPException(503,{message:'Metadata group mappings changed. Retry this asset with the current configuration.'});
+        throw error;
+      }
+    }
+    return current;
+  }
+  let requestId=metadata.requestId??job.asset_id,baseRevision=job.metadata_revision;
+  if(Object.hasOwn(metadata.patch??{},'categories')||Object.hasOwn(metadata.provenance??{},'categories')||Object.hasOwn(metadata.patch??{},'customGroups')||groups.mappingVersion!==undefined){
+    // The panel may already have applied the old category-bearing payload and
+    // lost its response. A changed payload needs its own stable idempotency ID.
+    const hash=await digest(canonicalMetadata({assetId:job.asset_id,savedRequestId:requestId,policy:'tags-only-v1',authored,mappingVersion:groups.mappingVersion}));
+    requestId=hash.slice(0,8)+'-'+hash.slice(8,12)+'-8'+hash.slice(13,16)+'-'+((parseInt(hash[16],16)&3)|8).toString(16)+hash.slice(17,20)+'-'+hash.slice(20,32);
+    const current=await externalJson(panel.url+'/api/v1/integrations/uploads/'+job.upload_id,{headers:{
+      authorization:'Bearer '+panel.token,'X-Nileframe-Installation':panel.installationId,'X-Nileframe-Generation':String(job.generation)}});
+    if(current.status!=='registered'||current.assetId!==job.asset_id||current.uploadId!==job.upload_id||current.workId!==job.id||
+       current.mediaId!==job.media_id||current.generation!==job.generation||current.installationId!==panel.installationId||
+       current.declaredSha256!==job.sha256||current.objectKey!==job.object_key||!Number.isSafeInteger(current.metadataRevision)||current.metadataRevision<job.metadata_revision)
+      throw new HTTPException(409,{message:'The current metadata revision does not match this exact registered asset.'});
+    baseRevision=current.metadataRevision;
+  }
+  await currentMetadata();
   const response=await externalJson(panel.url+'/api/v1/integrations/uploads/'+job.upload_id+'/metadata',{
     method:'PATCH',headers:{authorization:'Bearer '+panel.token,'X-Nileframe-Installation':panel.installationId,
       'X-Nileframe-Generation':String(job.generation),'Content-Type':'application/json'},
-    body:JSON.stringify({requestId,revision:job.metadata_revision,patch,provenance:metadata.provenance??{},projectData:metadata.projectData??{}})
+    body:JSON.stringify({requestId,revision:baseRevision,...authored})
   });
-  const receipt=z.object({assetId:z.uuid(),uploadId:z.uuid(),mediaId:z.string(),revision:z.number().int().positive(),
+  const acknowledgement=z.object({assetId:z.uuid(),uploadId:z.uuid(),mediaId:z.string(),revision:z.number().int().positive(),
     applied:z.array(z.string()),ignored:z.array(z.string()),conflicts:z.record(z.string(),z.unknown())}).passthrough().parse(response);
-  if(job.asset_id!==receipt.assetId||job.upload_id!==receipt.uploadId||job.media_id!==receipt.mediaId||
-    receipt.revision<job.metadata_revision||receipt.revision>job.metadata_revision+1)
+  if(job.asset_id!==acknowledgement.assetId||job.upload_id!==acknowledgement.uploadId||job.media_id!==acknowledgement.mediaId||
+    acknowledgement.revision<baseRevision||acknowledgement.revision>baseRevision+1)
     throw new HTTPException(409,{message:'The metadata acknowledgement does not match this registration.'});
+  const receipt=warnings.length?{...acknowledgement,ignored:[...new Set([...acknowledgement.ignored,...warnings.map(warning=>warning.field)])],
+    warnings:[...(Array.isArray(acknowledgement.warnings)?acknowledgement.warnings:[]),...warnings]}:acknowledgement;
   const status=Object.keys(receipt.conflicts).length?'conflict':receipt.ignored.length?'partial':'synced';
   const referenceOnly=job.metadata_version===0||metadata.referenceOnly===true;
-  const changed=await c.env.DB.prepare("UPDATE jobs SET metadata_receipt=?,metadata_revision=?,metadata_synced_version=?,metadata_status=CASE WHEN ?=1 AND ?='synced' THEN metadata_status ELSE ? END WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND metadata_synced_version<? AND metadata_revision<=? AND metadata_version=? AND reference_code=?")
-    .bind(JSON.stringify(receipt),receipt.revision,job.metadata_version,Number(referenceOnly),status,status,job.id,job.generation,job.claim_hash,now(),job.metadata_version,receipt.revision,job.metadata_version,job.reference_code).run();
-  if(!changed.meta.changes)throw new HTTPException(409,{message:'Stale metadata receipt.'});
+  await currentMetadata();
+  const changed=await c.env.DB.prepare("UPDATE jobs SET metadata_receipt=?,metadata_revision=?,metadata_synced_version=?,metadata_status=CASE WHEN ?=1 AND ?='synced' THEN metadata_status ELSE ? END WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND metadata_synced_version<? AND metadata_revision<=? AND metadata_version=? AND reference_code=? AND (?::bigint IS NULL OR coalesce((SELECT version FROM panel_group_mappings WHERE panel_id=jobs.panel_id),0)=?)")
+    .bind(JSON.stringify(receipt),receipt.revision,job.metadata_version,Number(referenceOnly),status,status,job.id,job.generation,job.claim_hash,now(),job.metadata_version,receipt.revision,job.metadata_version,job.reference_code,groups.mappingVersion??null,groups.mappingVersion??null).run();
+  if(!changed.meta.changes){
+    const current=await currentMetadata();
+    if(current.metadata_synced_version===job.metadata_version)return c.json({synced:true});
+    throw new HTTPException(409,{message:'Stale metadata receipt.'});
+  }
   await appendEvent(c.env,job.id,'metadata_synced',{requestId,version:job.metadata_version,...receipt},'sync:'+job.id+':'+job.metadata_version);
   return c.json({status,revision:receipt.revision});
 });

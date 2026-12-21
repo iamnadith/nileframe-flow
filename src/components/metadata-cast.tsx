@@ -1,0 +1,58 @@
+﻿import {ExternalLink} from 'lucide-react';
+import {Badge} from './ui/badge';
+import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from './ui/table';
+
+type CastSource={provider:string;sourceId?:string;sourceUrl?:string;referenceCode?:string;fetchedAt?:string};
+type CastMember={name:string;originalNames:string[];aliases:string[];englishAvailable:boolean;sources:CastSource[];nameProvenance?:CastSource};
+const providerHosts:Record<string,string>={r18dev:'r18.dev',libredmm:'libredmm.com',javtrailers:'javtrailers.com',javlibrary:'javlibrary.com',javdb:'javdb.com',javbus:'javbus.com'};
+const record=(value:unknown):Record<string,unknown>|null=>value!==null&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:null;
+const string=(value:unknown):string|null=>typeof value==='string'&&value.trim()?value.trim():null;
+const strings=(value:unknown):string[]=>Array.isArray(value)?value.map(string).filter((item):item is string=>item!==null):[];
+function source(value:unknown):CastSource|null{
+  const item=record(value),provider=string(item?.provider)?.toLowerCase();
+  if(!provider||!providerHosts[provider])return null;
+  return {provider,sourceId:string(item?.sourceId)??undefined,sourceUrl:string(item?.sourceUrl)??undefined,referenceCode:string(item?.referenceCode)??undefined,fetchedAt:string(item?.fetchedAt)??undefined};
+}
+function trustedUrl(item:CastSource):string|null{
+  if(!item.sourceUrl)return null;
+  try{const url=new URL(item.sourceUrl),allowed=providerHosts[item.provider];return url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&(url.hostname===allowed||url.hostname==='www.'+allowed)?url.toString():null;}catch{return null;}
+}
+function members(value:unknown):CastMember[]{
+  if(!Array.isArray(value))return [];
+  return value.slice(0,1024).flatMap(item=>{
+    const row=record(item),name=string(row?.name);
+    if(!row||!name)return [];
+    const sources=Array.isArray(row.sources)?row.sources.map(source).filter((entry):entry is CastSource=>entry!==null):[];
+    return [{name,originalNames:strings(row.originalNames),aliases:strings(row.aliases),englishAvailable:row.englishAvailable===true,sources,nameProvenance:source(row.nameProvenance)??undefined}];
+  });
+}
+function link(item:CastSource,label:string){
+  const href=trustedUrl(item);
+  return href?<a className="inline-flex max-w-full items-center gap-1 break-all text-primary underline-offset-4 hover:underline [&_svg]:size-3" href={href} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">{label}<ExternalLink aria-hidden="true"/></a>:null;
+}
+
+export function MetadataCast({projectData}:{projectData?:Record<string,unknown>}){
+  const project=record(projectData),cast=members(project?.cast);
+  if(!cast.length)return null;
+  const summary=record(project?.castSummary),needsReview=summary?.needsIdentityReview===true||cast.length>128;
+  const cleanup=record(project?.titleCleanup),originalTitle=string(cleanup?.originalTitle),removedNames=strings(cleanup?.removedNames),method=string(cleanup?.method);
+  const englishCount=cast.filter(person=>person.englishAvailable).length;
+  return <section className="flex min-w-0 flex-col gap-2" aria-label="Cast">
+    <details className="min-w-0 rounded-md border">
+      <summary className="cursor-pointer px-3 py-3 text-sm font-medium">Full cast <span className="font-normal text-muted-foreground">({cast.length})</span><span className="ml-3 text-xs font-normal text-muted-foreground">{englishCount} English / {cast.length-englishCount} original</span></summary>
+      <div className="min-w-0 border-t">
+        {needsReview&&<p className="border-b bg-muted/30 px-3 py-2 text-xs text-muted-foreground">Some performer identities may need review{cast.length>128?'; this title has more than 128 credited performers':''}.</p>}
+        <Table><TableHeader><TableRow><TableHead>Performer</TableHead><TableHead>Name status</TableHead><TableHead>Sources</TableHead></TableRow></TableHeader><TableBody>{cast.map((person,index)=>{
+          const originals=[...person.originalNames,...person.aliases];
+          const nameSource=person.nameProvenance?link(person.nameProvenance,'Name source'):null;
+          return <TableRow key={index}>
+            <TableCell className="min-w-36 max-w-72 whitespace-normal align-top"><p className="break-words font-medium">{person.name}</p>{originals.length>0&&<details className="mt-1"><summary className="cursor-pointer text-xs text-muted-foreground">Original names and aliases</summary><p className="mt-2 break-words text-xs text-muted-foreground">{originals.join(', ')}</p></details>}</TableCell>
+            <TableCell className="align-top">{person.englishAvailable?<Badge variant="secondary">Verified English</Badge>:<span className="text-xs text-muted-foreground">English name pending</span>}</TableCell>
+            <TableCell className="min-w-36 max-w-60 whitespace-normal align-top"><div className="flex flex-col items-start gap-2 text-xs">{person.sources.map((item,sourceIndex)=><div key={sourceIndex} className="min-w-0 max-w-full">{link(item,item.provider)??<span className="text-muted-foreground">{item.provider}</span>}{item.sourceId&&<p className="mt-0.5 break-all font-mono text-muted-foreground">{item.sourceId}</p>}{item.referenceCode&&<p className="mt-0.5 text-muted-foreground">{item.referenceCode}</p>}</div>)}{nameSource}{!person.sources.length&&!nameSource&&<span className="text-muted-foreground">No source identity supplied</span>}</div></TableCell>
+          </TableRow>;
+        })}</TableBody></Table>
+      </div>
+    </details>
+    {originalTitle&&removedNames.length>0&&<p className="break-words text-xs text-muted-foreground">Title cleanup removed {removedNames.join(', ')} from &ldquo;{originalTitle}&rdquo;{method?' ('+method.replaceAll('_',' ')+')':''}.</p>}
+  </section>;
+}

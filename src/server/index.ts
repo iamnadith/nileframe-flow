@@ -14,6 +14,7 @@ import {metadataLibraryRoutes} from './metadata-library';
 import {maintain} from './maintenance';
 import {DatabaseTimeoutError} from './database';
 import {browseRuntimeRoutes} from './browse-runtime';
+import {panelGroupRoutes} from './panel-groups';
 export {maintain} from './maintenance';
 
 const app=new Hono<ContextEnv>();
@@ -37,11 +38,12 @@ app.use('/api/*',async(c,next)=>{
 app.route('/api',operator);
 app.get('/api/health',async c=>{
   await c.env.DB.prepare('SELECT 1 AS ready').first();
-  return c.json({name:'Nileframe Flow',version:1,release:'worker-pool-2',status:'ok',database:'ready'});
+  return c.json({name:'Nileframe Flow',version:1,release:'metadata-v4',status:'ok',database:'ready'});
 });
 app.route('/api/github',githubRoutes);
 app.route('/api',browseRoutes);
 app.route('/api',browseRuntimeRoutes);
+app.route('/api',panelGroupRoutes);
 app.route('/api',metadataRoutes);
 app.route('/api',metadataLibraryRoutes);
 app.route('/api',uploadRoutes);

@@ -10,14 +10,14 @@ import {usePanelAccess} from './panel-access';
 import {Alert,AlertDescription,AlertTitle} from './ui/alert';
 import {Badge} from './ui/badge';
 import {Button} from './ui/button';
-import {Card,CardAction,CardContent,CardDescription,CardFooter,CardHeader,CardTitle} from './ui/card';
 import {Checkbox} from './ui/checkbox';
 import {Empty,EmptyContent,EmptyDescription,EmptyHeader,EmptyMedia,EmptyTitle} from './ui/empty';
 import {Field,FieldGroup,FieldLabel} from './ui/field';
-import {Input} from './ui/input';
+import {InputGroup,InputGroupAddon,InputGroupButton,InputGroupInput} from './ui/input-group';
 import {Select,SelectContent,SelectGroup,SelectItem,SelectLabel,SelectTrigger,SelectValue} from './ui/select';
 import {Skeleton} from './ui/skeleton';
 import {Tabs,TabsContent,TabsList,TabsTrigger} from './ui/tabs';
+import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from './ui/table';
 
 type SourceSite={id:string;name:string;groups:{id:string;name:string;targets:{id:string;name:string}[]}[]};
 type Criteria={provider:string;category:string;page:number;offset:number;query:string};
@@ -52,9 +52,9 @@ function BrowsingWorker(){
     }catch(error){if(!request.signal.aborted)setFailure(error instanceof Error?error.message:'The browsing worker could not be started.');}
     finally{if(controller.current===request){controller.current=null;if(!request.signal.aborted)setBusy(false);}}
   }
-  return <section aria-label="Browsing worker" className="mb-5 flex flex-col gap-3">
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <div className="flex flex-col gap-1.5"><div className="flex flex-wrap items-center gap-2"><span className="text-sm font-medium">Browsing worker</span><Badge variant={state==='running'?'secondary':'outline'} aria-live="polite">{state==='starting'&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}{state==='running'?'Running':state==='starting'?'Starting':state==='offline'?'Offline':'Checking runner'}</Badge></div>{status&&<p role="status" className="text-xs text-muted-foreground">{message}</p>}<p className="text-xs text-muted-foreground">One worker keeps browsing responsive. It stops after 1 hour without browsing. New browsing activity extends the session.</p></div>
+  return <section aria-label="Browsing worker" className="flex flex-col gap-3 rounded-md border bg-background px-3 py-3">
+    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex min-w-0 flex-1 flex-col gap-1.5"><div className="flex flex-wrap items-center gap-2"><Workflow className="size-4 text-muted-foreground"/><span className="text-sm font-medium">Browsing worker</span><Badge variant={state==='running'?'secondary':'outline'} aria-live="polite">{state==='starting'&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}{state==='running'?'Running':state==='starting'?'Starting':state==='offline'?'Offline':'Checking runner'}</Badge>{status&&<span role="status" className="text-xs text-muted-foreground">{message}</span>}</div><p className="text-xs text-muted-foreground">One worker · stops after 1 hour without browsing. New browsing activity extends the session.</p></div>
       <div className="flex flex-wrap gap-2">{runUrl&&<Button asChild variant="ghost" size="sm"><a href={runUrl} target="_blank" rel="noopener noreferrer">View runner<ArrowUpRight data-icon="inline-end"/></a></Button>}<Button type="button" variant="outline" size="sm" disabled={busy||!!runner.error||!status?.canStart||state!=='offline'} onClick={()=>void start()}>{state==='starting'?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<Play data-icon="inline-start"/>}{state==='starting'?'Starting browsing worker':state==='running'?'Browsing worker active':'Start browsing worker'}</Button></div>
     </div>
     {(runner.error||failure)&&<Alert variant="destructive"><AlertTitle>Browsing worker unavailable</AlertTitle><AlertDescription><p>{failure||runner.error?.message} Cached videos and your current selection are preserved.</p><Button type="button" variant="outline" size="sm" onClick={()=>{setFailure('');runner.refresh();}}><RefreshCw data-icon="inline-start"/>Retry runner status</Button></AlertDescription></Alert>}
@@ -63,29 +63,35 @@ function BrowsingWorker(){
 
 function Poster({video,selected,onToggle,disabled}:{video:SourceVideo;selected:boolean;onToggle:()=>void;disabled:boolean}){
   const [failed,setFailed]=useState('');
-  return <button type="button" aria-label={'Toggle selection for '+video.title} aria-pressed={selected} disabled={disabled} onClick={onToggle} className="group relative flex aspect-video w-full items-center justify-center overflow-hidden bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
+  return <button type="button" aria-label={'Toggle selection for '+video.title} aria-pressed={selected} disabled={disabled} onClick={onToggle} className={cn('group relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-sm border bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',selected&&'ring-2 ring-primary/40')}>
     {video.thumbnail&&failed!==video.thumbnail?
       // External posters load directly in the browser, without a server image proxy.
       // eslint-disable-next-line @next/next/no-img-element
-      <img src={video.thumbnail} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={()=>setFailed(video.thumbnail)} className="size-full object-cover transition-transform duration-300 motion-safe:group-hover:scale-105"/>:
-      <span className="flex flex-col items-center gap-3 text-muted-foreground"><Film className="size-7"/><span className="text-[10px] uppercase tracking-widest">{video.referenceCode||'Video preview'}</span></span>}
-    {video.duration&&<Badge variant="secondary" className="absolute right-3 bottom-3"><Clock3 data-icon="inline-start"/>{video.duration}</Badge>}
-    {selected&&<Badge className="absolute top-3 left-3"><CheckCheck data-icon="inline-start"/>Selected</Badge>}
+      <img src={video.thumbnail} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={()=>setFailed(video.thumbnail)} className="size-full object-cover transition-opacity duration-150 motion-safe:group-hover:opacity-80"/>:
+      <Film className="size-5 text-muted-foreground"/>}
+    {selected&&<Badge className="absolute right-1 bottom-1"><CheckCheck data-icon="inline-start"/><span className="sr-only">Selected</span></Badge>}
   </button>;
 }
 
-export function TransfersView({panels,jobs,onTrace,onChange,onWorkers}:{onWorkers:()=>void;panels:Panel[];jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void}){
-  const [tab,setTab]=useState('browse');
-  const [filter,setFilter]=useState('');
-  return <Tabs value={tab} onValueChange={setTab} className="min-w-0 gap-5">
-    <TabsList aria-label="Transfers view">
+export function TransfersView({panels,jobs,onTrace,onChange,onWorkers,initialTab}:{onWorkers:()=>void;panels:Panel[];jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void;initialTab?:'browse'|'queue'}){
+  const [tab,setTab]=useState<string>(initialTab??'browse');
+  const [filter,setFilter]=useState(''),[status,setStatus]=useState('all');
+  function group(job:Job){return job.status==='completed'?'completed':job.status==='cancelled'?'cancelled':job.error||['failed','blocked'].includes(job.status)?'attention':job.status==='paused'?'paused':job.status==='running'||job.stage!=='queued'?'active':'queued';}
+  const groups=[{id:'active',label:'Active'},{id:'queued',label:'Queued'},{id:'attention',label:'Needs attention'},{id:'paused',label:'Paused'},{id:'completed',label:'Completed'},{id:'cancelled',label:'Cancelled'}];
+  const filtered=jobs.filter(job=>(status==='all'||group(job)===status)&&[job.title,job.reference_code,job.media_id,job.id,job.asset_id,job.upload_id].some(value=>value?.toLowerCase().includes(filter.trim().toLowerCase())));
+  return <Tabs value={tab} onValueChange={setTab} className="min-w-0 gap-4">
+    <TabsList aria-label="Transfers view" variant="line">
       <TabsTrigger value="browse"><Globe2 data-icon="inline-start"/>Browse sites</TabsTrigger>
       <TabsTrigger value="queue"><Layers3 data-icon="inline-start"/>Transfer queue<Badge variant="secondary">{jobs.length}</Badge></TabsTrigger>
     </TabsList>
     <TabsContent value="browse" forceMount className="data-[state=inactive]:hidden"><SiteBrowser onWorkers={onWorkers} panels={panels} onQueued={()=>{onChange();setTab('queue');}}/></TabsContent>
-    <TabsContent value="queue" className="flex flex-col gap-4">
-      <Field className="max-w-md"><FieldLabel htmlFor="transfer-search" className="sr-only">Search transfers</FieldLabel><Input id="transfer-search" placeholder="Search title, reference code, or media ID" value={filter} onChange={event=>setFilter(event.target.value)}/></Field>
-      <TransferTable jobs={jobs.filter(job=>[job.title,job.reference_code,job.media_id,job.id].some(value=>value?.toLowerCase().includes(filter.toLowerCase())))} onTrace={onTrace} onChange={onChange} title="All transfers"/>
+    <TabsContent value="queue" className="flex min-w-0 flex-col gap-4">
+      <dl className="grid grid-cols-3 overflow-hidden rounded-md border bg-background sm:grid-cols-6">{groups.map(item=><div key={item.id} className="flex flex-col gap-1 border-r border-b px-3 py-3 last:border-r-0 sm:border-b-0"><dt className="text-xs text-muted-foreground">{item.label}</dt><dd className="text-lg font-semibold tabular-nums">{jobs.filter(job=>group(job)===item.id).length}</dd></div>)}</dl>
+      <FieldGroup className="grid items-end gap-3 sm:grid-cols-[minmax(0,1fr)_190px]">
+        <Field><FieldLabel htmlFor="transfer-search" className="sr-only">Search transfers</FieldLabel><InputGroup><InputGroupAddon><Search/></InputGroupAddon><InputGroupInput id="transfer-search" placeholder="Search title, reference, asset or media ID" value={filter} onChange={event=>setFilter(event.target.value)}/>{filter&&<InputGroupAddon align="inline-end"><InputGroupButton aria-label="Clear transfer search" onClick={()=>setFilter('')}><X/></InputGroupButton></InputGroupAddon>}</InputGroup></Field>
+        <Field><FieldLabel htmlFor="transfer-status" className="sr-only">Filter transfer status</FieldLabel><Select value={status} onValueChange={setStatus}><SelectTrigger id="transfer-status" aria-label="Filter transfer status" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectGroup><SelectItem value="all">All statuses</SelectItem>{groups.map(item=><SelectItem key={item.id} value={item.id}>{item.label}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
+      </FieldGroup>
+      <TransferTable jobs={filtered} onTrace={onTrace} onChange={onChange} title="All transfers" extra={<span className="text-xs text-muted-foreground">{filtered.length} of {jobs.length} shown</span>}/>
     </TabsContent>
   </Tabs>;
 }
@@ -124,7 +130,7 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
   const allOnPage=visible.length>0&&selectedOnPage===visible.length;
   const selectedSources=new Set(selections.map(value=>value.provider)).size;
   const validPanel=panels.some(panel=>panel.id===panelId);
-  const queryLabel=criteria.query?'Search results for “'+criteria.query+'”':criteria.category==='latest'?'Latest videos':site?.groups.flatMap(group=>group.targets).find(target=>target.id===criteria.category)?.name??'Category videos';
+  const queryLabel=criteria.query?'Search results for "'+criteria.query+'"':criteria.category==='latest'?'Latest videos':site?.groups.flatMap(group=>group.targets).find(target=>target.id===criteria.category)?.name??'Category videos';
 
   async function load(next:Criteria,refresh=false){
     const version=++sequence.current;
@@ -213,94 +219,50 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
     finally{setTransferring(false);}
   }
 
-  return <div className="flex min-w-0 flex-col gap-5">{access.notice}
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2"><Globe2 className="size-4"/>Explore your sources</CardTitle>
-        <CardDescription>Choose a site, browse its videos, and send your selection to a Media Panel. Older videos are available through pagination.</CardDescription>
-        <CardAction><Badge variant="outline">{catalog.data?.sites.length??5} sites</Badge></CardAction>
-      </CardHeader>
-      <CardContent>
-        <BrowsingWorker/>
-        <form onSubmit={search}>
-          <FieldGroup className="grid items-end gap-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_minmax(0,1.5fr)_auto]">
-            <Field><FieldLabel htmlFor="source-site">Site</FieldLabel>
-              <Select value={criteria.provider} onValueChange={chooseSite} disabled={!catalog.data}>
-                <SelectTrigger id="source-site" aria-label="Site" className="w-full"><SelectValue placeholder="Choose a site"/></SelectTrigger>
-                <SelectContent><SelectGroup>{catalog.data?.sites.map(value=><SelectItem key={value.id} value={value.id}>{value.name}</SelectItem>)}</SelectGroup></SelectContent>
-              </Select>
-            </Field>
-            <Field><FieldLabel htmlFor="source-category">Category</FieldLabel>
-              <Select value={criteria.category} onValueChange={chooseCategory} disabled={!site}>
-                <SelectTrigger id="source-category" aria-label="Category" className="w-full"><SelectValue placeholder="Choose a category"/></SelectTrigger>
-                <SelectContent position="popper">
-                  {!site?.groups.some(group=>group.targets.some(target=>target.id==='latest'))&&<SelectGroup><SelectLabel>Browse</SelectLabel><SelectItem value="latest">Latest videos</SelectItem></SelectGroup>}
-                  {site?.groups.map(group=><SelectGroup key={group.id}><SelectLabel>{group.name}</SelectLabel>{group.targets.map(target=><SelectItem key={target.id} value={target.id}>{target.name}</SelectItem>)}</SelectGroup>)}
-                </SelectContent>
-              </Select>
-            </Field>
-            <Field><FieldLabel htmlFor="site-search">Search videos</FieldLabel><Input id="site-search" placeholder="Title or reference code" value={draft} maxLength={120} onChange={event=>setDraft(event.target.value)}/></Field>
-            <Button type="submit" disabled={!catalog.data}><Search data-icon="inline-start"/>Search</Button>
-          </FieldGroup>
-        </form>
-      </CardContent>
-      <CardFooter className="flex-wrap justify-between gap-3">
-        <p className="text-xs text-muted-foreground">Listings are loaded by your connected GitHub worker.</p>
-        <Button variant="outline" disabled={!catalog.data||pending} onClick={()=>void load(criteria,!!current)}>
-          {pending?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<RefreshCw data-icon="inline-start"/>}{current?'Refresh videos':'Load videos'}
-        </Button>
-      </CardFooter>
-    </Card>
+  return <div className="flex min-w-0 flex-col gap-3">{access.notice}
+    <BrowsingWorker/>
+    <section aria-label="Source catalog" className="min-w-0 overflow-hidden rounded-md border bg-background">
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b px-3 py-2.5"><div className="flex min-w-0 items-center gap-2"><Globe2 className="size-4 shrink-0 text-muted-foreground"/><h2 className="text-sm font-medium">Source catalog</h2><Badge variant="outline">{catalog.data?.sites.length??0} {catalog.data?.sites.length===1?'site':'sites'}</Badge></div><Button size="sm" variant="outline" disabled={!catalog.data||pending} onClick={()=>void load(criteria,!!current)}>{pending?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<RefreshCw data-icon="inline-start"/>}{current?'Refresh videos':'Load videos'}</Button></header>
+      <form onSubmit={search} className="p-3">
+        <FieldGroup className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[160px_200px_minmax(0,1fr)_auto]">
+          <Field><FieldLabel htmlFor="source-site">Site</FieldLabel><Select value={criteria.provider} onValueChange={chooseSite} disabled={!catalog.data}><SelectTrigger id="source-site" aria-label="Site" className="w-full"><SelectValue placeholder="Choose a site"/></SelectTrigger><SelectContent><SelectGroup>{catalog.data?.sites.map(value=><SelectItem key={value.id} value={value.id}>{value.name}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
+          <Field><FieldLabel htmlFor="source-category">Category</FieldLabel><Select value={criteria.category} onValueChange={chooseCategory} disabled={!site}><SelectTrigger id="source-category" aria-label="Category" className="w-full"><SelectValue placeholder="Choose a category"/></SelectTrigger><SelectContent position="popper">{!site?.groups.some(group=>group.targets.some(target=>target.id==='latest'))&&<SelectGroup><SelectLabel>Browse</SelectLabel><SelectItem value="latest">Latest videos</SelectItem></SelectGroup>}{site?.groups.map(group=><SelectGroup key={group.id}><SelectLabel>{group.name}</SelectLabel>{group.targets.map(target=><SelectItem key={target.id} value={target.id}>{target.name}</SelectItem>)}</SelectGroup>)}</SelectContent></Select></Field>
+          <Field><FieldLabel htmlFor="site-search">Search videos</FieldLabel><InputGroup><InputGroupAddon><Search/></InputGroupAddon><InputGroupInput id="site-search" placeholder="Title or reference code" value={draft} maxLength={120} onChange={event=>setDraft(event.target.value)}/>{draft&&<InputGroupAddon align="inline-end"><InputGroupButton aria-label="Clear video search" onClick={()=>setDraft('')}><X/></InputGroupButton></InputGroupAddon>}</InputGroup></Field>
+          <Button type="submit" variant="outline" disabled={!catalog.data}><Search data-icon="inline-start"/>Search</Button>
+        </FieldGroup>
+      </form>
+    </section>
 
     {catalog.error&&<Alert variant="destructive"><AlertTitle>Sources could not be refreshed</AlertTitle><AlertDescription>{catalog.error.message}<Button size="sm" variant="outline" onClick={catalog.refresh}>Retry sources</Button></AlertDescription></Alert>}
-    {catalog.data&&!catalog.data.workerReady&&<Alert><Workflow/><AlertTitle>Connect a worker to load new pages</AlertTitle><AlertDescription>Open Workers to connect and sync a GitHub account. Cached pages and your current selection stay available.<Button size="sm" variant="outline" onClick={onWorkers}>Open Workers<ArrowUpRight data-icon="inline-end"/></Button></AlertDescription></Alert>}
+    {catalog.data&&!catalog.data.workerReady&&<Alert><Workflow/><AlertTitle>Connect a worker to load new pages</AlertTitle><AlertDescription>Cached pages and your selection stay available.<Button size="sm" variant="outline" onClick={onWorkers}>Open Workers<ArrowUpRight data-icon="inline-end"/></Button></AlertDescription></Alert>}
     {loadError&&<Alert variant="destructive"><AlertTitle>Site refresh interrupted</AlertTitle><AlertDescription>{loadError} Your current selection has been kept.<Button size="sm" variant="outline" disabled={pending} onClick={()=>void load(criteria,true)}>Retry page</Button></AlertDescription></Alert>}
-    {pending&&<Alert aria-live="polite"><LoaderCircle className="animate-spin"/><AlertTitle>{request?.status==='running'?'Loading site videos':'Waiting for a worker'}</AlertTitle><AlertDescription>{current?'Refreshing this page. Your current videos and selection stay available.':'Your GitHub worker will fetch this page. The list will appear here automatically.'}</AlertDescription></Alert>}
+    {pending&&<Alert aria-live="polite"><LoaderCircle className="animate-spin"/><AlertTitle>{request?.status==='running'?'Loading site videos':'Waiting for a worker'}</AlertTitle><AlertDescription>{current?'Refreshing this page. Your current videos and selection stay available.':'Your GitHub worker is fetching this page. Videos will appear automatically.'}</AlertDescription></Alert>}
 
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <div className="flex items-center gap-3"><span className="grid size-9 place-items-center rounded-lg border bg-muted/40"><Film className="size-4"/></span><div><h2 className="font-medium">{site?.name??criteria.provider}<span className="text-muted-foreground"> / {queryLabel}</span></h2><p className="text-xs text-muted-foreground">{current?current.items.length+' videos on this page':'Pick a source to start browsing'}</p></div></div>
-      <Badge variant="outline">Page {criteria.page}{criteria.offset>0?' · more videos':''}</Badge>
-    </div>
+    <section aria-label="Source videos" className="min-w-0 overflow-hidden rounded-md border bg-background">
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2.5"><div className="flex min-w-0 flex-wrap items-center gap-2"><h2 className="text-sm font-medium">{site?.name??criteria.provider}</h2><span className="text-xs text-muted-foreground">/ {queryLabel}</span></div><span className="text-xs tabular-nums text-muted-foreground">{current?current.items.length+(current.items.length===1?' video':' videos'):'No page loaded'} · Page {criteria.page}{criteria.offset>0?' · more videos':''}</span></header>
+      {current&&visible.length>0&&<div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2"><Field orientation="horizontal" className="w-fit"><Checkbox id="select-page" aria-label="Select all on page" checked={allOnPage?true:selectedOnPage?'indeterminate':false} disabled={transferring||pending} onCheckedChange={checked=>togglePage(checked===true)}/><FieldLabel htmlFor="select-page">Select all on page</FieldLabel></Field><span className="text-xs text-muted-foreground">{selectedOnPage} of {visible.length} selected</span></div>}
+      {!current&&pending?<div className="flex flex-col gap-0">{[1,2,3,4,5].map(index=><div key={index} className="flex items-center gap-3 border-b p-3 last:border-b-0"><Skeleton className="size-4"/><Skeleton className="hidden h-12 w-20 rounded-sm sm:block"/><div className="flex flex-1 flex-col gap-2"><Skeleton className="h-3 w-3/4"/><Skeleton className="h-3 w-24"/></div></div>)}</div>:visible.length>0?<Table>
+        <TableHeader><TableRow><TableHead className="w-10 pl-3"><span className="sr-only">Select video</span></TableHead><TableHead className="hidden w-24 sm:table-cell"><span className="sr-only">Preview</span></TableHead><TableHead>Video</TableHead><TableHead className="hidden w-24 md:table-cell">Duration</TableHead><TableHead className="w-12 pr-3 text-right"><span className="sr-only">Source</span></TableHead></TableRow></TableHeader>
+        <TableBody>{visible.map(video=><TableRow key={video.id} data-video-id={video.id} data-state={selected[video.id]?'selected':undefined}>
+          <TableCell className="pl-3"><Checkbox id={'source-video-'+video.id} aria-label={'Select '+video.title} checked={!!selected[video.id]} disabled={transferring||pending||!selected[video.id]&&selections.length>=selectionLimit} onCheckedChange={checked=>toggle(video,checked===true)}/></TableCell>
+          <TableCell className="hidden sm:table-cell"><div className="w-20"><Poster video={video} selected={!!selected[video.id]} onToggle={()=>toggle(video,!selected[video.id])} disabled={transferring||pending||!selected[video.id]&&selections.length>=selectionLimit}/></div></TableCell>
+          <TableCell className="w-full min-w-32 max-w-96 whitespace-normal py-2.5"><div className="flex min-w-0 flex-col gap-1.5"><label htmlFor={'source-video-'+video.id} className="line-clamp-2 cursor-pointer break-words font-medium leading-relaxed">{video.title}</label><div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"><code>{video.referenceCode||'No reference code'}</code><span>·</span><span>{criteria.provider}</span>{video.duration&&<span className="inline-flex items-center gap-1 md:hidden"><Clock3 className="size-3"/>{video.duration}</span>}</div></div></TableCell>
+          <TableCell className="hidden md:table-cell"><span className="text-xs tabular-nums text-muted-foreground">{video.duration||'—'}</span></TableCell>
+          <TableCell className="pr-3 text-right"><Button variant="ghost" size="icon-sm" asChild><a href={video.url} target="_blank" rel="noreferrer" aria-label={'Open source for '+video.title}><ArrowUpRight/></a></Button></TableCell>
+        </TableRow>)}</TableBody>
+      </Table>:<Empty><EmptyHeader><EmptyMedia variant="icon"><Film/></EmptyMedia><EmptyTitle>{current?'No videos on this page':'No source page loaded'}</EmptyTitle><EmptyDescription>{current?'Try another category, search, or return to the previous page.':'Choose a site and load its videos to select a transfer.'}</EmptyDescription></EmptyHeader><EmptyContent><Button variant="outline" disabled={!catalog.data||pending} onClick={()=>void load(criteria)}><Search data-icon="inline-start"/>{current?'Reload page':'Browse this site'}</Button></EmptyContent></Empty>}
+      <footer className="flex items-center justify-between gap-2 border-t px-3 py-2"><Button size="sm" variant="ghost" disabled={!history.length||pending} onClick={previousPage}><ArrowLeft data-icon="inline-start"/>Previous page</Button><span className="text-xs tabular-nums text-muted-foreground">{criteria.page}{criteria.offset>0?' · '+(criteria.offset+1)+' onward':''}</span><Button size="sm" variant="ghost" disabled={!current||!current.hasNext&&current.nextOffset===null||pending} onClick={nextPage}>Next page<ArrowRight data-icon="inline-end"/></Button></footer>
+    </section>
 
-    {current&&visible.length>0&&<div className="flex flex-wrap items-center justify-between gap-3">
-      <Field orientation="horizontal" className="w-fit"><Checkbox id="select-page" aria-label="Select all on page" checked={allOnPage?true:selectedOnPage?'indeterminate':false} disabled={transferring||pending} onCheckedChange={checked=>togglePage(checked===true)}/><FieldLabel htmlFor="select-page">Select all on page</FieldLabel></Field>
-      <span className="text-xs text-muted-foreground">{selectedOnPage} of {visible.length} selected on this page</span>
-    </div>}
-
-    {!current&&pending?<div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">{[1,2,3,4,5,6].map(index=><Card key={index} className="overflow-hidden"><Skeleton className="aspect-video w-full rounded-none"/><CardHeader><Skeleton className="h-4 w-20"/><Skeleton className="h-5 w-4/5"/></CardHeader><CardContent><Skeleton className="h-3 w-1/3"/></CardContent></Card>)}</div>:
-      visible.length>0?<div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">{visible.map(video=><article key={video.id} data-video-id={video.id}>
-        <Card className={cn('h-full overflow-hidden',selected[video.id]&&'ring-2 ring-primary/40')}>
-          <CardContent className="px-0"><Poster video={video} selected={!!selected[video.id]} onToggle={()=>toggle(video,!selected[video.id])} disabled={transferring||pending||!selected[video.id]&&selections.length>=selectionLimit}/></CardContent>
-          <CardHeader className="min-w-0">
-            <CardDescription>{video.referenceCode||criteria.provider}</CardDescription>
-            <CardTitle className="min-w-0"><label htmlFor={'source-video-'+video.id} className="line-clamp-2 cursor-pointer break-words">{video.title}</label></CardTitle>
-            <CardAction><Checkbox id={'source-video-'+video.id} aria-label={'Select '+video.title} checked={!!selected[video.id]} disabled={transferring||pending||!selected[video.id]&&selections.length>=selectionLimit} onCheckedChange={checked=>toggle(video,checked===true)}/></CardAction>
-          </CardHeader>
-          <CardFooter className="mt-auto justify-between gap-2"><span className="text-xs text-muted-foreground">{criteria.provider}</span><Button variant="ghost" size="sm" asChild><a href={video.url} target="_blank" rel="noreferrer" aria-label={'Open source for '+video.title}>Source<ArrowUpRight data-icon="inline-end"/></a></Button></CardFooter>
-        </Card>
-      </article>)}</div>:
-      <Card><CardContent><Empty><EmptyHeader><EmptyMedia variant="icon"><Film/></EmptyMedia><EmptyTitle>{current?'No videos on this page':'Find your next transfer'}</EmptyTitle><EmptyDescription>{current?'Try another category, search, or return to the previous page.':'Choose a site and load its videos. Select individual videos or a whole page before transferring.'}</EmptyDescription></EmptyHeader><EmptyContent><Button variant="outline" disabled={!catalog.data||pending} onClick={()=>void load(criteria)}><Search data-icon="inline-start"/>{current?'Reload page':'Browse this site'}</Button></EmptyContent></Empty></CardContent></Card>}
-
-    <div className="flex items-center justify-between gap-3">
-      <Button variant="outline" disabled={!history.length||pending} onClick={previousPage}><ArrowLeft data-icon="inline-start"/>Previous page</Button>
-      <p className="text-xs tabular-nums text-muted-foreground">Page {criteria.page}{criteria.offset>0?' · '+(criteria.offset+1)+' onward':''}</p>
-      <Button variant="outline" disabled={!current||!current.hasNext&&current.nextOffset===null||pending} onClick={nextPage}>Next page<ArrowRight data-icon="inline-end"/></Button>
-    </div>
-
-    <Card className="overflow-hidden">
-      <CardHeader>
-        <CardTitle className="flex flex-wrap items-center gap-2"><span aria-live="polite">{selections.length} selected</span>{selectedSources>1&&<Badge variant="secondary">{selectedSources} sites</Badge>}</CardTitle>
-        <CardDescription>Selections stay with you across sites and pages. Transfer up to 50 videos at a time.</CardDescription>
-        {selections.length>0&&<CardAction><Button variant="ghost" size="sm" disabled={transferring} onClick={()=>{setSelected({});setTransferError('');}}><X data-icon="inline-start"/>Clear selection</Button></CardAction>}
-      </CardHeader>
-      <CardContent>
-        <FieldGroup className="grid gap-4 sm:grid-cols-2">
-          <Field><FieldLabel htmlFor="browse-destination">Destination panel</FieldLabel><Select value={panelId} disabled={transferring||!panels.length} onValueChange={setPanelId}><SelectTrigger id="browse-destination" aria-label="Destination panel" className="w-full"><SelectValue placeholder="Choose a Media Panel"/></SelectTrigger><SelectContent><SelectGroup>{panels.map(panel=><SelectItem key={panel.id} value={panel.id}>{panel.name}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
-          <Field><FieldLabel htmlFor="browse-quality">Quality</FieldLabel><Select value={quality} disabled={transferring} onValueChange={value=>setQuality(value as Quality)}><SelectTrigger id="browse-quality" aria-label="Quality" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectGroup>{qualities.map(value=><SelectItem key={value.value} value={value.value}>{value.label}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
-        </FieldGroup>
-      </CardContent>
-      <CardFooter className="flex-wrap justify-between gap-3"><p className="max-w-md text-xs text-muted-foreground">{!panels.length?'Connect and authorize a Media Panel in Connections to choose a destination.':'Each selected video keeps its own source, reference code, and transfer record.'}</p><Button disabled={!selections.length||!validPanel||transferring} onClick={transfer}>{transferring?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<ArrowDownToLine data-icon="inline-start"/>}{transferring?'Queuing transfers':'Transfer selected'}</Button></CardFooter>
-    </Card>
+    <section aria-label="Transfer selection" className={cn('overflow-hidden rounded-md border bg-background shadow-sm',selections.length>0&&'xl:sticky xl:bottom-3')}>
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2.5"><div className="flex flex-wrap items-center gap-2"><CheckCheck className="size-4 text-muted-foreground"/><h2 className="text-sm font-medium" aria-live="polite">{selections.length} selected</h2>{selectedSources>1&&<Badge variant="secondary">{selectedSources} sites</Badge>}<span className="text-xs text-muted-foreground">/ {selectionLimit} maximum</span></div>{selections.length>0&&<Button variant="ghost" size="sm" disabled={transferring} onClick={()=>{setSelected({});setTransferError('');}}><X data-icon="inline-start"/>Clear selection</Button>}</header>
+      {selections.length>0&&<div aria-label="Selected videos" className="flex flex-wrap gap-1.5 border-b px-3 py-2">{selections.slice(0,3).map(value=><Badge key={value.videoId} variant="outline"><span className="max-w-40 truncate">{value.title}</span><button type="button" aria-label={'Remove '+value.title+' from selection'} disabled={transferring} onClick={()=>setSelected(previous=>{const next={...previous};delete next[value.videoId];return next;})} className="ml-1 rounded-sm p-0.5 outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"><X className="size-3"/></button></Badge>)}{selections.length>3&&<Badge variant="secondary">+{selections.length-3} more</Badge>}</div>}
+      <div className="p-3"><FieldGroup className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_200px_auto]">
+        <Field><FieldLabel htmlFor="browse-destination">Destination panel</FieldLabel><Select value={panelId} disabled={transferring||!panels.length} onValueChange={setPanelId}><SelectTrigger id="browse-destination" aria-label="Destination panel" className="w-full"><SelectValue placeholder="Choose a Media Panel"/></SelectTrigger><SelectContent><SelectGroup>{panels.map(panel=><SelectItem key={panel.id} value={panel.id}>{panel.name}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
+        <Field><FieldLabel htmlFor="browse-quality">Quality</FieldLabel><Select value={quality} disabled={transferring} onValueChange={value=>setQuality(value as Quality)}><SelectTrigger id="browse-quality" aria-label="Quality" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectGroup>{qualities.map(value=><SelectItem key={value.value} value={value.value}>{value.label}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
+        <Button className="sm:col-span-2 xl:col-span-1" disabled={!selections.length||!validPanel||transferring} onClick={transfer}>{transferring?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<ArrowDownToLine data-icon="inline-start"/>}{transferring?'Queuing transfers':'Transfer selected'}</Button>
+      </FieldGroup>{!panels.length&&<p className="mt-2 text-xs text-muted-foreground">Connect and authorize a Media Panel in Connections to choose a destination.</p>}</div>
+    </section>
     {transferError&&<Alert variant="destructive"><AlertTitle>Transfer was not queued</AlertTitle><AlertDescription>{transferError} Your selection has been kept. Retry using Transfer selected.</AlertDescription></Alert>}
   </div>;
 }

@@ -73,7 +73,7 @@ if(process.argv.includes('--test-build')){
       assert.equal((await pg.db.query('SELECT * FROM flow_migrations')).rowCount,migrationCount);
     }
   }finally{await cleanup();}
-}else if(['--test-site-browser','--test-metadata-ui','--test-panel-access-ui','--test-browse-runner-ui','--test-auth-recovery-ui'].some(flag=>process.argv.includes(flag))){
+}else if(['--test-site-browser','--test-metadata-ui','--test-console-ui','--test-group-mappings-ui','--test-panel-access-ui','--test-browse-runner-ui','--test-auth-recovery-ui'].some(flag=>process.argv.includes(flag))){
   try{
     const pg=await database(),flowPort=await port(),flowOrigin='http://127.0.0.1:'+flowPort;
     const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:pg.url}});
@@ -86,8 +86,8 @@ if(process.argv.includes('--test-build')){
     await pg.db.query("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('fixture-panel',$1,'Fixture Media Panel','https://panel.example.test',$2,'admin')",[connectionId,randomUUID()]);
     const server=processRun('flow',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,NODE_ENV:'production',DATABASE_URL:pg.url,PUBLIC_ORIGIN:flowOrigin,SETUP_KEY:key,ENCRYPTION_KEY:randomBytes(32).toString('hex'),ALLOW_LOOPBACK:'true',GITHUB_CLIENT_ID:'',GITHUB_CLIENT_SECRET:'',NILEFRAME_DASHBOARD_URL:''}});
     await waitHttp(flowOrigin+'/api/health',server);
-    const metadataUi=process.argv.includes('--test-metadata-ui'),panelAccessUi=process.argv.includes('--test-panel-access-ui');
-    const script=metadataUi?'metadata-ui':panelAccessUi?'panel-access-ui':process.argv.includes('--test-browse-runner-ui')?'browse-runner-ui':process.argv.includes('--test-auth-recovery-ui')?'auth-recovery-ui':'site-browser';
+    const metadataUi=process.argv.includes('--test-metadata-ui'),consoleUi=process.argv.includes('--test-console-ui'),groupMappingsUi=process.argv.includes('--test-group-mappings-ui'),panelAccessUi=process.argv.includes('--test-panel-access-ui');
+    const script=metadataUi?'metadata-ui':consoleUi?'console-ui':groupMappingsUi?'group-mappings-ui':panelAccessUi?'panel-access-ui':process.argv.includes('--test-browse-runner-ui')?'browse-runner-ui':process.argv.includes('--test-auth-recovery-ui')?'auth-recovery-ui':'site-browser';
     const check=processRun(script,process.execPath,['tools/audit-'+script+'.mjs'],{cwd:root,env:{...process.env,FLOW_TEST_URL:flowOrigin,FLOW_TEST_SETUP_KEY:key,FLOW_TEST_WORKER_TOKEN:token}});
     const code=await check.done;
     console.log(check.auditLog);
@@ -117,10 +117,10 @@ if(process.argv.includes('--test-build')){
     assert.deepEqual(row,{state:'removed',token:'',enabled:'0'});
     assert.equal((await pg.db.query('SELECT * FROM worker_credentials WHERE account_id=$1',[fixtureId])).rowCount,0);
   }finally{await cleanup();}
-}else if(['--test-api','--test-migrations','--test-library','--test-pool','--test-database','--test-progress','--test-metadata-sync'].some(flag=>process.argv.includes(flag))){
+}else if(['--test-api','--test-migrations','--test-library','--test-pool','--test-database','--test-progress','--test-metadata-sync','--test-panel-groups'].some(flag=>process.argv.includes(flag))){
   try{
     const pg=await database();
-    const entry=process.argv.includes('--test-metadata-sync')?'test/metadata-sync.test.ts':process.argv.includes('--test-progress')?'test/transfer-progress.test.ts':process.argv.includes('--test-database')?'test/database-recovery.test.ts':process.argv.includes('--test-pool')?'test/github-pool.test.ts':process.argv.includes('--test-library')?'test/metadata-library.test.ts':process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
+    const entry=process.argv.includes('--test-panel-groups')?'test/panel-groups.test.ts':process.argv.includes('--test-metadata-sync')?'test/metadata-sync.test.ts':process.argv.includes('--test-progress')?'test/transfer-progress.test.ts':process.argv.includes('--test-database')?'test/database-recovery.test.ts':process.argv.includes('--test-pool')?'test/github-pool.test.ts':process.argv.includes('--test-library')?'test/metadata-library.test.ts':process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
     const tests=processRun('tests',process.execPath,['--import','tsx','--test',entry],{cwd:root,env:{...process.env,TEST_DATABASE_URL:pg.url}});
     process.exitCode=await tests.done;
     console.log(tests.auditLog);
@@ -241,11 +241,12 @@ if(process.argv.includes('--test-build')){
   await mkdir(fixtureRoute,{recursive:true});
   await writeFile(join(fixtureRoute,'route.ts'), `import {ensureAuthTables} from '@/auth/users';
     import {syncAccessMembership} from '@/access/sync';
+    import {getGroupCatalog} from '@/groups/server';
     export async function POST(){return Response.json({status:await syncAccessMembership()});}
     import {ensureWebSessionTables} from '@/auth/web-sessions';
-    export async function GET(){await ensureAuthTables();await ensureWebSessionTables();return Response.json({ready:true});}`);
+    export async function GET(){await ensureAuthTables();await ensureWebSessionTables();return Response.json({ready:true,groupCatalog:await getGroupCatalog()});}`);
   const panelProcess=processRun('panel',process.execPath,[panelRequire.resolve('next/dist/bin/next'),'dev','--webpack','--hostname','127.0.0.1','--port',String(panelPort)],{cwd:panelRoot,env:panelEnvironment});
-  console.log('Waiting for sample Media Panel');await expect(await waitHttp(panelOrigin+'/api/fixture-ready',panelProcess),200);console.log('Panel schema ready');
+  console.log('Waiting for sample Media Panel');const panelFixture=await expect(await waitHttp(panelOrigin+'/api/fixture-ready',panelProcess),200);console.log('Panel schema ready');
   // The isolated fixture initializes the normal local account schema. The fixture account
   // is an active verified local superadmin; no production account is touched.
   await panel.db.query(`INSERT INTO auth_users(id,name,email,role,status,email_verified) VALUES($1,'Sample administrator',$2,'superadmin','active',true)`,[localId,email]);
@@ -305,13 +306,16 @@ if(process.argv.includes('--test-build')){
     const workerCall=(path,data)=>fetch(flowOrigin+'/api/worker'+path,{method:'POST',headers:{authorization:'Bearer '+workerToken,'Content-Type':'application/json'},body:JSON.stringify(data)});
     const {task}=await expect(await workerCall('/metadata/claim',{}),200);
     assert.equal(task.jobId,job.id);
-    const patch={referenceCode:'SAMPLE-001',title:'Verified sample title',studio:'Verified sample studio',performers:['Verified sample performer'],tags:['sample']};
+    const credits=Array.from({length:128},(_,index)=>index===0?'Verified sample performer':index===127?'例示出演者':'Verified sample performer '+(index+1));
+    const patch={referenceCode:'SAMPLE-001',title:'Verified sample title',studio:'Verified sample studio',performers:credits,tags:['sample'],caption:'Verified source caption.',semanticDescription:'Verified source description.'};
     const provenance=Object.fromEntries(Object.keys(patch).map(field=>[field,{provider:'javtrailers',referenceCode:'SAMPLE-001',sourceUrl:'https://javtrailers.com/video/fixture00001',fetchedAt:new Date().toISOString()}]));
-    const result=await expect(await workerCall('/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[{provider:'javtrailers',referenceCode:'SAMPLE-001',patch,provenance,projectData:{presentation:{language:'en',formatVersion:3,original:{title:'Original fixture title'}},releaseDate:'2026-12-20',englishTitleSource:'source-published',titleTranslationStatus:'not-declared',
+    const result=await expect(await workerCall('/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[{provider:'javtrailers',referenceCode:'SAMPLE-001',patch,provenance,projectData:{presentation:{language:'en',formatVersion:4,original:{title:'Original fixture title'},untranslatedFields:['performers']},releaseDate:'2026-12-20',director:'Verified sample director',englishTitleSource:'source-published',titleTranslationStatus:'not-declared',
       performerLookups:[{provider:'javtrailers',sourceId:'fixture-actor',name:'Verified sample performer',originalName:'Original performer',sourceUrl:'https://javtrailers.com/casts/fixture-actor',status:'verified',fetchedAt:new Date().toISOString()}],
-      entities:[{kind:'performer',provider:'javtrailers',sourceId:'fixture-actor',name:'Verified sample performer',sourceUrl:'https://javtrailers.com/casts/fixture-actor'}]}}]}),200);
+      cast:credits.map(name=>({name,originalNames:[],aliases:[],sources:[provenance.performers]})),castSummary:{count:credits.length,englishNames:127,needsIdentityReview:false},
+      entities:credits.map((name,index)=>({kind:'performer',provider:'javtrailers',sourceId:index===0?'fixture-actor':'fixture-actor-'+(index+1),name,sourceUrl:'https://javtrailers.com/casts/'+(index===0?'fixture-actor':'fixture-actor-'+(index+1))}))}}]}),200);
     assert.equal(result.autoApproved,true);
     const before=puts;
+    await panel.db.query('UPDATE media SET categories=$2 WHERE id=$1',[job.media_id,['Panel category']]);
     await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);
     await runWorker();
     const trace=await expect(await flowCall('/jobs/'+job.id),200);
@@ -319,8 +323,9 @@ if(process.argv.includes('--test-build')){
     assert.equal(trace.job.metadata_status,'synced');
     const media=(await panel.db.query('SELECT title,studio,reference_code FROM media WHERE id=$1',[job.media_id])).rows[0];
     assert.deepEqual(media,{title:'Verified sample title',studio:'Verified sample studio',reference_code:'SAMPLE-001'});
-    const cast=(await panel.db.query('SELECT performers,tags FROM media WHERE id=$1',[job.media_id])).rows[0];
-    assert.deepEqual(cast.performers,['Verified sample performer']);assert.deepEqual(cast.tags,['sample']);
+    const cast=(await panel.db.query('SELECT performers,tags,categories,caption,semantic_description FROM media WHERE id=$1',[job.media_id])).rows[0];
+    assert.deepEqual(cast.performers,credits);assert.deepEqual(cast.tags,['sample']);assert.deepEqual(cast.categories,['Panel category']);
+    assert.equal(cast.caption,patch.caption);assert.equal(cast.semantic_description,patch.semanticDescription);
     const linked=await expect(await flowCall('/library/movies/SAMPLE-001'),200);
     assert.equal(linked.assets.length,1);assert.equal(linked.assets[0].assetId,job.asset_id);
     assert.equal(linked.assets[0].uploadId,job.upload_id);assert.equal(linked.assets[0].mediaId,job.media_id);
@@ -330,16 +335,55 @@ if(process.argv.includes('--test-build')){
     assert.equal(panelProject.project_data.entities[0].sourceId,'fixture-actor');
     assert.equal(panelProject.project_data.performerLookups[0].status,'verified');
     assert.equal(panelProject.project_data.titleTranslationStatus,'not-declared');
+    assert.equal(panelProject.project_data.cast.length,128);assert.equal(panelProject.project_data.cast[127].name,credits[127]);
     assert.equal(linked.movie.projectData.performerLookups[0].name,'Verified sample performer');
 
   });
-  await scenario('Flow metadata targets its media ID and preserves manual panel edits',async()=>{
-    await expect(await flowCall('/jobs/'+job.id+'/metadata/approve',{patch:{title:'Approved sample title',referenceCode:'SAMPLE-001',studio:'Sample studio',performers:['Sample performer'],tags:['sample'],categories:['Documentary']},provenance:{},projectData:{releaseDate:'2026-12-20'}}),200);
+  const directorGroup='custom-fixture-director',manualGroup='custom-fixture-manual';
+  await scenario('Existing panel groups map metadata to the exact media and preserve manual assignments',async()=>{
+    const fixtures=[
+      {id:directorGroup,slug:'fixture-director',label:'Fixture directors',scope:'video',enabled:true,removed:false},
+      {id:manualGroup,slug:'fixture-manual',label:'Fixture manual selection',scope:'both',enabled:true,removed:false},
+      {id:'custom-fixture-photo',slug:'fixture-photo',label:'Fixture photo only',scope:'photo',enabled:true,removed:false},
+      {id:'custom-fixture-disabled',slug:'fixture-disabled',label:'Fixture disabled',scope:'video',enabled:false,removed:false},
+      {id:'custom-fixture-removed',slug:'fixture-removed',label:'Fixture removed',scope:'video',enabled:false,removed:true},
+    ].map(group=>({...group,source:'custom'}));
+    await panel.db.query('UPDATE media_group_configuration SET groups=$1::jsonb,revision=revision+1 WHERE id=TRUE',[JSON.stringify([...panelFixture.groupCatalog.groups,...fixtures])]);
+    await panel.db.query('UPDATE media SET custom_groups=$2::jsonb WHERE id=$1',[job.media_id,JSON.stringify({[manualGroup]:['Manual selection']})]);
+    await waitHttp(panelOrigin+'/api/v1/integrations/groups');
+    const path='/panels/'+encodeURIComponent(selected.id)+'/metadata-groups';
+    const catalog=await expect(await flowCall(path),200);
+    assert.equal(catalog.supported,true);assert.equal(catalog.revision,panelFixture.groupCatalog.revision+1);
+    assert.deepEqual(catalog.groups.map(group=>group.id).sort(),[directorGroup,manualGroup].sort());
+    assert.deepEqual(catalog.mappings,{});assert.equal(catalog.version,0);
+    assert.ok(catalog.sources.some(source=>source.id==='director'));
+    const before=(await flow.db.query('SELECT asset_id,upload_id,media_id,generation,stage,metadata_version FROM jobs WHERE id=$1',[job.id])).rows[0],beforePuts=puts;
+    const saved=await expect(await flowCall(path,{revision:catalog.revision,expectedVersion:catalog.version,mappings:{director:directorGroup}},'PUT'),200);
+    assert.equal(saved.version,1);assert.equal(saved.affectedJobs,1);
+    const configured=await expect(await flowCall(path),200);
+    assert.deepEqual(configured.mappings,{director:directorGroup});assert.equal(configured.version,saved.version);
     await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);await runWorker();
+    const after=(await flow.db.query('SELECT asset_id,upload_id,media_id,generation,stage,metadata_version,metadata_status FROM jobs WHERE id=$1',[job.id])).rows[0];
+    for(const key of ['asset_id','upload_id','media_id','stage'])assert.equal(after[key],before[key]);
+    assert.ok(Number(after.generation)>=Number(before.generation));assert.equal(Number(after.metadata_version),Number(before.metadata_version)+1);
+    assert.equal(after.metadata_status,'synced');assert.equal(puts,beforePuts);
+    const media=(await panel.db.query('SELECT custom_groups,categories FROM media WHERE id=$1',[job.media_id])).rows[0];
+    assert.deepEqual(media.custom_groups,{[directorGroup]:['Verified sample director'],[manualGroup]:['Manual selection']});
+    assert.deepEqual(media.categories,['Panel category']);
+    const receipt=await expect(await fetch(panelOrigin+'/api/v1/integrations/uploads/'+job.upload_id,{headers:panelHeaders}),200);
+    assert.equal(receipt.assetId,job.asset_id);assert.equal(receipt.mediaId,job.media_id);
+    const unchanged=(await panel.db.query('SELECT revision,groups FROM media_group_configuration WHERE id=TRUE')).rows[0];
+    assert.equal(unchanged.revision,catalog.revision);assert.equal(unchanged.groups.filter(group=>group.source==='custom').length,fixtures.length);
+  });
+  await scenario('Flow metadata targets its media ID and preserves manual panel edits',async()=>{
+    await expect(await flowCall('/jobs/'+job.id+'/metadata/approve',{patch:{title:'Approved sample title',referenceCode:'SAMPLE-001',studio:'Sample studio',performers:['Sample performer'],tags:['sample'],categories:['Documentary']},provenance:{},projectData:{releaseDate:'2026-12-20',original:{categories:['Original source category']}}}),200);
+    await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);await runWorker();
+    assert.deepEqual((await panel.db.query('SELECT categories FROM media WHERE id=$1',[job.media_id])).rows[0].categories,['Panel category']);
+    assert.deepEqual((await panel.db.query('SELECT project_data FROM nileframe_project_assets WHERE asset_id=$1',[job.asset_id])).rows[0].project_data.original.categories,['Original source category']);
     await panel.db.query("UPDATE media SET title='Manual panel title' WHERE id=$1",[job.media_id]);
     await expect(await flowCall('/jobs/'+job.id+'/metadata/approve',{patch:{title:'Another provider title',studio:'Updated sample studio'},provenance:{},projectData:{}}),200);
     await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);await runWorker();
-    const row=(await panel.db.query('SELECT title,studio,reference_code,transcode_status FROM media WHERE id=$1',[job.media_id])).rows[0];assert.equal(row.title,'Manual panel title');assert.equal(row.studio,'Updated sample studio');assert.equal(row.reference_code,'SAMPLE-001');
+    const row=(await panel.db.query('SELECT title,studio,reference_code,transcode_status,categories FROM media WHERE id=$1',[job.media_id])).rows[0];assert.equal(row.title,'Manual panel title');assert.equal(row.studio,'Updated sample studio');assert.equal(row.reference_code,'SAMPLE-001');assert.deepEqual(row.categories,['Panel category']);
     const trace=await expect(await flowCall('/jobs/'+job.id),200);assert.equal(trace.job.metadata_status,'conflict');
   });
   await scenario('Dedicated Media Panel processor handles the registered video and Flow mirrors readiness',async()=>{
@@ -370,6 +414,9 @@ if(process.argv.includes('--test-build')){
     assert.equal(hash(objects.get(trace.job.object_key)),hash(sample));
     const rows=await panel.db.query('SELECT title,reference_code FROM media WHERE id=$1',[trace.job.media_id]);
     assert.equal(rows.rows[0].title,file.title);assert.ok(!rows.rows[0].reference_code);
+    const assignments=await panel.db.query('SELECT id,custom_groups FROM media WHERE id=ANY($1)',[[job.media_id,trace.job.media_id]]);
+    assert.deepEqual(assignments.rows.find(row=>row.id===trace.job.media_id).custom_groups,{});
+    assert.deepEqual(assignments.rows.find(row=>row.id===job.media_id).custom_groups,{[directorGroup]:['Verified sample director'],[manualGroup]:['Manual selection']});
   });
   await writeFile(join(folder,'audit-results.json'),JSON.stringify({at:new Date().toISOString(),results,sample:{bytes:sample.length,sha256:hash(sample)},urls:{flow:flowOrigin,dashboard:hubOrigin,mediaPanel:panelOrigin},registration:{assetId:job.asset_id,uploadId:job.upload_id,mediaId:job.media_id},limits:['Storage is an isolated Drive API fixture. GitHub runners and external metadata websites are not contacted. The default approval test omits the gallery layout.']},null,2));
   console.log('Audit results: .runtime/audit-results.json');

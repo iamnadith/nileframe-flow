@@ -80,15 +80,15 @@ try{
   assert.equal(jobCalls[0].panelId,panel.id);
   console.log('Concurrent focus checks do not duplicate verification, and stale consent responses cannot resume a canceled submission.');
 
-  await page.getByRole('button',{name:'Transfers',exact:true}).click();
+  await page.getByRole('link',{name:'Transfers',exact:true}).click();
   await page.getByRole('button',{name:'Load videos',exact:true}).click();
   await page.getByRole('checkbox',{name:'Select Safe fixture item',exact:true}).click();
   const initialStarted=deferred(),initialRelease=deferred();
   authorize=async()=>{initialStarted.resolve();await initialRelease.promise;return {authorized:true,recoveredJobs:0};};
   await page.getByRole('button',{name:'Transfer selected',exact:true}).click();
   await initialStarted.promise;
-  await page.getByRole('button',{name:'Library',exact:true}).click();
-  await page.getByText('One connected library',{exact:true}).waitFor();
+  await page.getByRole('link',{name:'Library',exact:true}).click();
+  await page.getByText('Metadata library',{exact:true}).waitFor();
   initialRelease.resolve();
   await page.waitForTimeout(500);
   assert.deepEqual(browseCalls,[],'An authorize response after browser unmount must never queue a transfer.');

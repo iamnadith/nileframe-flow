@@ -1,65 +1,147 @@
 'use client';
-import { toast } from 'sonner';
+
+import {useEffect,useState,useSyncExternalStore,type CSSProperties,type MouseEvent} from 'react';
 import Link from 'next/link';
-import { useState,useSyncExternalStore } from 'react';
-import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, CheckCheck, CloudUpload, Download, Fingerprint, GitBranch, GitFork as Github, Layers3, LayoutDashboard, LibraryBig, Link2, Radio, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Workflow } from 'lucide-react';
-import { api, type Job, type Panel, type Watcher, useResource } from '@/lib/api';
-import { Alert, AlertDescription, AlertTitle } from './ui/alert';
-import { Badge } from './ui/badge';
-import { Button } from './ui/button';
-import { Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from './ui/card';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
-import { Separator } from './ui/separator';
-import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarTrigger } from './ui/sidebar';
-import { Skeleton } from './ui/skeleton';
-import { Blank, Status, TransferTable, TraceView, size } from './transfer-table';
-import { ConnectionsView, MetadataView, NewTransfer, SettingsView, WatchersView, WorkersView } from './flow-views';
+import {toast} from 'sonner';
+import {Activity,ArrowDownToLine,ArrowRight,ArrowUpRight,Check,ChevronRight,Database,Fingerprint,GitBranch,Layers3,LayoutDashboard,LibraryBig,Link2,LogOut,Moon,Radio,RefreshCw,Search,Settings2,Sun,Workflow} from 'lucide-react';
+import {api,type Job,type Panel,type Watcher,useResource} from '@/lib/api';
+import {Alert,AlertDescription,AlertTitle} from './ui/alert';
+import {Badge} from './ui/badge';
+import {Button} from './ui/button';
+import {Card,CardAction,CardContent,CardDescription,CardFooter,CardHeader,CardTitle} from './ui/card';
+import {CommandDialog,CommandEmpty,CommandGroup,CommandInput,CommandItem,CommandList,CommandSeparator,CommandShortcut} from './ui/command';
+import {Dialog,DialogContent,DialogDescription,DialogHeader,DialogTitle} from './ui/dialog';
+import {Separator} from './ui/separator';
+import {Sidebar,SidebarContent,SidebarFooter,SidebarGroup,SidebarGroupContent,SidebarGroupLabel,SidebarHeader,SidebarInset,SidebarMenu,SidebarMenuButton,SidebarMenuItem,SidebarProvider,SidebarTrigger,useSidebar} from './ui/sidebar';
+import {Skeleton} from './ui/skeleton';
+import {Blank,Status,TransferTable,TraceView,size} from './transfer-table';
+import {ConnectionsView,MetadataView,NewTransfer,SettingsView,WatchersView,WorkersView} from './flow-views';
 import {TransfersView} from './site-browser';
 import {MetadataLibrary} from './metadata-library';
 
-const navigation=[{id:'overview',label:'Overview',icon:LayoutDashboard},{id:'transfers',label:'Transfers',icon:ArrowDownToLine},{id:'watchers',label:'Watchers',icon:Radio},{id:'metadata',label:'Metadata',icon:Fingerprint},{id:'library',label:'Library',icon:LibraryBig},{id:'workers',label:'Workers',icon:GitBranch},{id:'connections',label:'Connections',icon:Link2}];
-const subscribeLocation=()=>()=>{};
-const initialView=()=>{const value=new URLSearchParams(window.location.search).get('view');return navigation.some(item=>item.id===value)||value==='settings'?value!:'overview';};
+const navigation=[
+  {id:'overview',label:'Overview',icon:LayoutDashboard,section:'Workspace'},
+  {id:'transfers',label:'Transfers',icon:ArrowDownToLine,section:'Workspace'},
+  {id:'watchers',label:'Watchers',icon:Radio,section:'Workspace'},
+  {id:'metadata',label:'Metadata',icon:Fingerprint,section:'Library'},
+  {id:'library',label:'Library',icon:LibraryBig,section:'Library'},
+  {id:'workers',label:'Workers',icon:GitBranch,section:'Infrastructure'},
+  {id:'connections',label:'Connections',icon:Link2,section:'Infrastructure'},
+  {id:'settings',label:'Settings',icon:Settings2,section:'Infrastructure'},
+];
+const descriptions:Record<string,string>={
+  overview:'Queue activity, runner capacity, and connected destinations.',
+  transfers:'Select source videos and monitor download, upload, and processing.',
+  watchers:'Manage discovery schedules and choose when automation runs.',
+  metadata:'Review source records and synchronize approved fields.',
+  library:'Search releases, people, studios, and their registered media.',
+  workers:'Connect GitHub accounts and manage runner capacity.',
+  connections:'Manage Dashboard authorization and Media Panel access.',
+  settings:'Workspace configuration and administrator access.',
+};
+function subscribeLocation(callback:()=>void){
+  window.addEventListener('popstate',callback);window.addEventListener('flow-navigation',callback);
+  return()=>{window.removeEventListener('popstate',callback);window.removeEventListener('flow-navigation',callback);};
+}
+const locationQuery=()=>window.location.search;
+function subscribeTheme(callback:()=>void){window.addEventListener('flow-theme',callback);window.addEventListener('storage',callback);return()=>{window.removeEventListener('flow-theme',callback);window.removeEventListener('storage',callback);};}
+const currentTheme=()=>{try{return localStorage.getItem('flow-theme')==='dark';}catch{return false;}};
 type Overview={counts:{status:string;total:number;bytes:number;uploaded_bytes:number}[];recent:Job[];workers:{id:string;login:string;repository:string|null;state:string;enabled:number}[];watchers:{total:number;enabled:number}};
 export type Connections={connections:{id:string;dashboard:string;name:string;status:string}[];panels:Panel[]};
+
 export function FlowDashboard(){
-  const requestedView=useSyncExternalStore(subscribeLocation,initialView,()=>'overview');
-  const [selectedView,setView]=useState<string|null>(null),[trace,setTrace]=useState<string|null>(null);
-  const view=selectedView??requestedView;
+  return <SidebarProvider style={{'--sidebar-width':'14rem'} as CSSProperties}><Workspace/></SidebarProvider>;
+}
+
+function Workspace(){
+  const query=useSyncExternalStore(subscribeLocation,locationQuery,()=>'');
+  const requestedView=new URLSearchParams(query).get('view');
+  const view=navigation.some(item=>item.id===requestedView)?requestedView!:'overview';
+  const transferTab=new URLSearchParams(query).get('tab')==='queue'?'queue':'browse';
+  const {setOpenMobile}=useSidebar();
+  const [trace,setTrace]=useState<string|null>(null),[searchOpen,setSearchOpen]=useState(false);
+  const dark=useSyncExternalStore(subscribeTheme,currentTheme,()=>false);
+  useEffect(()=>{
+    document.documentElement.classList.toggle('dark',dark);
+  },[dark]);
+  useEffect(()=>{
+    const key=(event:KeyboardEvent)=>{if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='k'){event.preventDefault();setSearchOpen(open=>!open);}};
+    window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);
+  },[]);
   const overview=useResource<Overview>('/overview',view==='overview');
   const connections=useResource<Connections>('/connections',true,15000);
   const jobs=useResource<{jobs:Job[]}>('/jobs',['overview','transfers','metadata'].includes(view));
   const watchers=useResource<{watchers:Watcher[]}>('/watchers',view==='watchers');
   const issues=[view==='overview'&&overview.error,['connections','watchers','overview','transfers'].includes(view)&&connections.error,
     ['overview','transfers','metadata'].includes(view)&&jobs.error,view==='watchers'&&watchers.error].filter(Boolean);
-  const panels=connections.data?.panels.filter(p=>p.enabled)??[];
-  const total=(states:string[])=>overview.data?.counts.filter(c=>states.includes(c.status)).reduce((sum,c)=>sum+c.total,0)??0;
-  const refresh=()=>{overview.refresh();jobs.refresh();connections.refresh();watchers.refresh();};
-  const description:Record<string,string>={overview:'Discover, transfer, and deliver. Every file has a story you can follow.',transfers:'Browse your sites, select videos, and follow every transfer to its final media record.',watchers:'Start on your terms. Discover new releases from today onward.',library:'English metadata, linked actors, studios, series and tags. Trace every release to its exact media records.',metadata:'Accurate reference codes. Clear provenance. Your edits stay yours.',workers:'Runner capacity across your connected GitHub accounts.',connections:'One Nileframe identity, connected to your selected panels.',settings:'Your installation and its universal connectivity.'};
-  return <SidebarProvider>
-    <Sidebar variant="inset" className="flow-sidebar"><SidebarHeader className="p-5"><Link href="/" onClick={()=>setView('overview')} className="flex items-center gap-3"><span className="grid size-9 place-items-center rounded-xl bg-sidebar-primary text-sidebar-primary-foreground"><Workflow className="size-5" /></span><span className="flex flex-col"><strong className="text-base tracking-tight">nileframe<span className="text-sidebar-foreground/50"> / flow</span></strong><span className="text-[10px] tracking-[0.2em] text-sidebar-foreground/50">MEDIA OPERATIONS</span></span></Link></SidebarHeader>
-      <SidebarContent><SidebarGroup><SidebarGroupLabel>Workspace</SidebarGroupLabel><SidebarGroupContent><SidebarMenu>{navigation.map(item=><SidebarMenuItem key={item.id}><SidebarMenuButton isActive={view===item.id} onClick={()=>setView(item.id)} tooltip={item.label}><item.icon /><span>{item.label}</span>{item.id==='transfers'&&total(['running','queued'])>0&&<Badge variant="secondary" className="ml-auto">{total(['running','queued'])}</Badge>}</SidebarMenuButton></SidebarMenuItem>)}</SidebarMenu></SidebarGroupContent></SidebarGroup></SidebarContent>
-      <SidebarFooter className="p-4"><div className="flex flex-col gap-3 rounded-xl border border-sidebar-border p-4"><ShieldCheck className="size-5 text-sidebar-foreground/60" /><p className="text-xs leading-relaxed text-sidebar-foreground/70">Your infrastructure.<br/>One connected media workflow.</p><Badge className="border-sidebar-border text-sidebar-foreground" variant="outline">Self hosted</Badge></div><SidebarMenu><SidebarMenuItem><SidebarMenuButton onClick={()=>setView('settings')} isActive={view==='settings'}><Settings2 /><span>Settings</span></SidebarMenuButton></SidebarMenuItem></SidebarMenu><span className="px-2 pb-1 text-[10px] text-sidebar-foreground/40">NILEFRAME FLOW / 0.1</span></SidebarFooter>
+  const panels=connections.data?.panels.filter(panel=>panel.enabled)??[];
+  const total=(states:string[])=>overview.data?.counts.filter(count=>states.includes(count.status)).reduce((sum,count)=>sum+Number(count.total),0)??0;
+  const refresh=()=>{overview.refresh();jobs.refresh();connections.refresh();watchers.refresh();window.dispatchEvent(new Event('flow-refresh'));};
+  function navigate(next:string,tab?:string){
+    const url=new URL(location.href);url.search='';url.searchParams.set('view',next);if(tab)url.searchParams.set('tab',tab);history.pushState(null,'',url);window.dispatchEvent(new Event('flow-navigation'));
+    setSearchOpen(false);setOpenMobile(false);window.scrollTo({top:0});
+  }
+  function follow(event:MouseEvent<HTMLAnchorElement>,next:string){if(!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey&&event.button===0){event.preventDefault();navigate(next);}}
+  const current=navigation.find(item=>item.id===view)!;
+  const queued=total(['queued']),running=total(['running','processing']),attention=total(['failed','blocked']),completed=total(['completed']);
+  return <>
+    <Sidebar className="flow-sidebar" collapsible="icon">
+      <SidebarHeader className="gap-4 p-3">
+        <Link href="/?view=overview" onClick={event=>follow(event,'overview')} className="flex min-h-9 items-center gap-2.5 rounded-md px-2 outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          <span className="grid size-7 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground"><Workflow className="size-4"/></span>
+          <span className="flex min-w-0 flex-1 items-center gap-1.5 group-data-[collapsible=icon]:hidden"><strong className="text-sm font-semibold tracking-tight">Nileframe</strong><span className="text-sm text-muted-foreground">Flow</span></span>
+        </Link>
+        <Button variant="outline" size="sm" className="justify-start gap-2 group-data-[collapsible=icon]:hidden" onClick={()=>setSearchOpen(true)}><Search data-icon="inline-start"/>Quick navigation<kbd className="ml-auto font-mono text-[10px] text-muted-foreground">Ctrl K</kbd></Button>
+      </SidebarHeader>
+      <SidebarContent className="gap-1">
+        {['Workspace','Library','Infrastructure'].map(section=><SidebarGroup key={section} className="px-3 py-2"><SidebarGroupLabel>{section}</SidebarGroupLabel><SidebarGroupContent><SidebarMenu>
+          {navigation.filter(item=>item.section===section).map(item=><SidebarMenuItem key={item.id}><SidebarMenuButton asChild isActive={view===item.id} tooltip={item.label}>
+            <Link href={'/?view='+item.id} onClick={event=>follow(event,item.id)} aria-current={view===item.id?'page':undefined}><item.icon/><span>{item.label}</span>{item.id==='transfers'&&queued+running>0&&<span className="ml-auto font-mono text-xs tabular-nums text-muted-foreground">{queued+running}</span>}</Link>
+          </SidebarMenuButton></SidebarMenuItem>)}
+        </SidebarMenu></SidebarGroupContent></SidebarGroup>)}
+      </SidebarContent>
+      <SidebarFooter className="gap-2 p-3">
+        <Separator/>
+        <div className="flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground group-data-[collapsible=icon]:hidden"><Database className="size-3"/>Self-hosted workspace<span className="ml-auto font-mono text-[10px]">v0.1</span></div>
+        <SidebarMenu><SidebarMenuItem><SidebarMenuButton onClick={async()=>{try{await api('/logout',{});location.replace('/');}catch{toast.error('Sign-out failed. Please retry.');}}} tooltip="Sign out"><LogOut/><span>Sign out</span></SidebarMenuButton></SidebarMenuItem></SidebarMenu>
+      </SidebarFooter>
     </Sidebar>
-    <SidebarInset><header className="flex h-16 items-center justify-between gap-4 border-b px-5 md:px-8"><div className="flex items-center gap-3"><SidebarTrigger /><Separator orientation="vertical" className="h-4" /><span className="text-sm text-muted-foreground">Workspace</span><span className="text-muted-foreground/40">/</span><span className="text-sm font-medium">{navigation.find(n=>n.id===view)?.label??'Settings'}</span></div><div className="flex items-center gap-3"><span className="hidden text-xs text-muted-foreground sm:block">{issues.length?'Retrying':'Signed in'}</span><Button variant="ghost" size="icon" aria-label="Refresh workspace" onClick={refresh}><RefreshCw /></Button><Button size="sm" variant="outline" onClick={async()=>{try{await api('/logout',{});location.replace('/');}catch{toast.error('Sign-out failed. Please retry.');}}}>Sign out</Button></div></header>
-      <div className="mx-auto flex w-full max-w-[1500px] flex-col gap-7 p-5 md:p-8 lg:p-10"><div className="flex flex-wrap items-end justify-between gap-4"><div className="flex flex-col gap-2"><p className="text-[10px] font-semibold tracking-[0.22em] text-muted-foreground">YOUR MEDIA, IN MOTION</p><h1 className="text-3xl font-semibold tracking-tight">{view==='overview'?'Everything in flow.':navigation.find(n=>n.id===view)?.label??'Settings'}</h1><p className="max-w-xl text-sm text-muted-foreground">{description[view]}</p></div><NewTransfer panels={panels} onCreated={refresh} /></div>
-        {issues.length>0&&<Alert variant="destructive"><AlertTitle>Refresh interrupted</AlertTitle><AlertDescription>{issues.map(issue=>issue&&issue.message).join(' ')} Retrying automatically.<Button variant="outline" size="sm" onClick={refresh}>Retry now</Button></AlertDescription></Alert>}
-        {view==='overview'&&!overview.data&&!overview.error&&<div className="grid gap-4 sm:grid-cols-3">{[1,2,3].map(i=><Skeleton key={i} className="h-32 rounded-xl" />)}</div>}
+    <SidebarInset className="min-w-0">
+      <header className="flow-topbar sticky top-0 flex h-13 shrink-0 items-center justify-between gap-3 border-b bg-background/95 px-4 backdrop-blur-sm md:px-6">
+        <div className="flex min-w-0 items-center gap-2"><SidebarTrigger/><Separator orientation="vertical" className="mx-1 h-4"/><span className="hidden text-xs text-muted-foreground sm:inline">Workspace</span><ChevronRight className="hidden size-3 text-muted-foreground sm:block"/><span className="truncate text-xs font-medium">{current.label}</span></div>
+        <div className="flex shrink-0 items-center gap-1.5"><span className="mr-2 hidden items-center gap-1.5 text-[11px] text-muted-foreground sm:flex"><RefreshCw className="size-3"/>{issues.length?'Updates delayed':'Auto refresh'}</span><Button variant="ghost" size="icon-sm" aria-label="Refresh workspace" onClick={refresh}><RefreshCw/></Button><Button variant="ghost" size="icon-sm" aria-label={dark?'Use light theme':'Use dark theme'} onClick={()=>{try{localStorage.setItem('flow-theme',dark?'light':'dark');window.dispatchEvent(new Event('flow-theme'));}catch{toast.error('Your browser could not save the theme preference.');}}}>{dark?<Sun/>:<Moon/>}</Button></div>
+      </header>
+      <main id="main-content" className="mx-auto flex w-full max-w-[1700px] flex-1 flex-col gap-5 p-4 md:p-6 lg:p-7">
+        <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-col gap-1"><h1 className="text-xl font-semibold tracking-tight">{current.label}</h1><p className="text-xs leading-relaxed text-muted-foreground">{descriptions[view]}</p></div><NewTransfer panels={panels} onCreated={()=>{refresh();navigate('transfers','queue');}}/></div>
+        {issues.length>0&&<Alert variant="destructive"><AlertTitle>Workspace updates interrupted</AlertTitle><AlertDescription><p>{[...new Set(issues.map(issue=>issue&&issue.message))].join(' ')} Retrying automatically.</p><Button variant="outline" size="sm" onClick={refresh}>Retry now</Button></AlertDescription></Alert>}
+        <div key={view} className="flow-page flex min-w-0 flex-1 flex-col gap-5">
+          {view==='overview'&&!overview.data&&!overview.error&&<><Skeleton className="h-25"/><Skeleton className="h-80"/></>}
           {view==='overview'&&overview.data&&<>
-            <section className="flow-intro flex flex-col gap-7 rounded-2xl p-6 md:p-8 lg:flex-row lg:items-center lg:justify-between"><div className="flex max-w-sm flex-col gap-4"><Badge variant="outline" className="w-fit"><Sparkles data-icon="inline-start" />Connected by Nileframe</Badge><h2 className="text-2xl font-medium leading-tight tracking-tight">From the first discovery<br/>to the final frame.</h2><p className="text-sm leading-relaxed text-muted-foreground">Workers move your files. Media Panel registers and processes them. Flow keeps the whole journey connected.</p><Button variant="outline" className="w-fit" onClick={()=>setView('connections')}>Manage connections<ArrowUpRight data-icon="inline-end" /></Button></div><div className="flex flex-1 flex-wrap items-center justify-center gap-2 lg:max-w-xl">{[{icon:Search,label:'Discover',sub:'Watch & queue'},{icon:Download,label:'Transfer',sub:'GitHub runners'},{icon:CloudUpload,label:'Deliver',sub:'Media Panel'}].map((step,i)=><div key={step.label} className="contents"><div className="flow-node flex w-32 flex-col items-center gap-3 rounded-2xl border bg-card p-5" style={{animationDelay:`${i*90}ms`}}><span className="grid size-10 place-items-center rounded-xl bg-secondary"><step.icon className="size-5" /></span><div className="text-center"><p className="text-sm font-medium">{step.label}</p><p className="mt-1 text-[10px] text-muted-foreground">{step.sub}</p></div></div>{i<2&&<ArrowRight className="size-4 shrink-0 text-muted-foreground/40" />}</div>)}</div></section>
-            <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{[{label:'In progress',value:total(['running','processing']),note:`${total(['queued'])} waiting in queue`,icon:Activity},{label:'Delivered',value:total(['completed']),note:'Registered and processed',icon:CheckCheck},{label:'Uploaded',value:size(overview.data.counts.reduce((sum,c)=>sum+(c.uploaded_bytes||0),0)),note:'Confirmed bytes sent to storage',icon:CloudUpload},{label:'Watching',value:overview.data.watchers.enabled??0,note:`${overview.data.watchers.total} configured sources`,icon:Radio}].map(stat=><Card key={stat.label}><CardHeader><CardDescription>{stat.label}</CardDescription><CardAction><stat.icon className="size-4 text-muted-foreground" /></CardAction><CardTitle>{stat.value}</CardTitle></CardHeader><CardFooter><p className="text-xs text-muted-foreground">{stat.note}</p></CardFooter></Card>)}</section>
-            <TransferTable jobs={overview.data.recent} onTrace={setTrace} onChange={refresh} title="Recent activity" extra={<Button variant="ghost" size="sm" onClick={()=>setView('transfers')}>View all<ArrowRight data-icon="inline-end" /></Button>} />
-            <div className="grid gap-5 lg:grid-cols-2"><Card><CardHeader><CardTitle>Runner network</CardTitle><CardDescription>Compute that follows your queue.</CardDescription><CardAction><GitBranch className="size-4 text-muted-foreground" /></CardAction></CardHeader><CardContent>{overview.data.workers.length?overview.data.workers.map(w=><div key={w.id} className="flex items-center justify-between gap-3 py-3"><span className="flex items-center gap-3"><Github className="size-4" /><span className="text-sm">{w.login}</span></span><Status value={w.state} /></div>):<Blank title="Ready for your first runner" description="Connect GitHub to provision a dedicated worker repository." icon={Github} />}</CardContent><CardFooter><Button variant="outline" size="sm" onClick={()=>setView('workers')}>Manage workers<ArrowUpRight data-icon="inline-end" /></Button></CardFooter></Card><Card><CardHeader><CardTitle>Connected destinations</CardTitle><CardDescription>Media stays with the panel you choose.</CardDescription><CardAction><Layers3 className="size-4 text-muted-foreground" /></CardAction></CardHeader><CardContent>{panels.length?panels.map(p=><div key={p.id} className="flex items-center justify-between gap-3 py-3"><div><p className="text-sm font-medium">{p.name}</p><p className="text-xs text-muted-foreground">{new URL(p.origin).host}</p></div><Badge variant="outline">{p.role}</Badge></div>):<Blank title="Connect your Nileframe account" description="Dashboard discovers the panels you can access." icon={Link2} />}</CardContent><CardFooter><Button variant="outline" size="sm" onClick={()=>setView('connections')}>Manage connections<ArrowUpRight data-icon="inline-end" /></Button></CardFooter></Card></div>
+            <section aria-label="Workspace totals" className="grid grid-cols-2 divide-x divide-y rounded-lg border bg-card md:grid-cols-4 md:divide-y-0">
+              {[{label:'Active transfers',value:running,note:queued+' queued',icon:Activity},{label:'Completed',value:completed,note:'Registered and processed',icon:Check},{label:'Uploaded',value:size(overview.data.counts.reduce((sum,count)=>sum+Number(count.uploaded_bytes||0),0)),note:'Confirmed storage bytes',icon:Database},{label:'Needs attention',value:attention,note:'Failed or blocked transfers',icon:Fingerprint}].map(metric=><div key={metric.label} className="flex min-w-0 flex-col gap-2 p-4"><div className="flex items-center justify-between gap-2 text-xs text-muted-foreground"><span>{metric.label}</span><metric.icon className="size-3.5"/></div><p className="text-2xl font-semibold tracking-tight tabular-nums">{metric.value}</p><p className="text-[11px] text-muted-foreground">{metric.note}</p></div>)}
+            </section>
+            <div className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1fr)_300px]">
+              <div className="flex min-w-0 flex-col gap-5"><TransferTable jobs={overview.data.recent} onTrace={setTrace} onChange={refresh} title="Recent transfers" extra={<Button variant="ghost" size="sm" onClick={()=>navigate('transfers','queue')}>View all<ArrowRight data-icon="inline-end"/></Button>}/>
+                <Card size="sm"><CardHeader><CardTitle>Automation</CardTitle><CardDescription>Discovery is controlled by your watcher settings.</CardDescription><CardAction><Radio className="size-4 text-muted-foreground"/></CardAction></CardHeader><CardContent className="flex flex-wrap items-center justify-between gap-4"><div className="flex items-baseline gap-2"><span className="text-2xl font-semibold tabular-nums">{overview.data.watchers.enabled}</span><span className="text-xs text-muted-foreground">enabled / {overview.data.watchers.total} configured</span></div><Button variant="outline" size="sm" onClick={()=>navigate('watchers')}>Manage watchers<ArrowRight data-icon="inline-end"/></Button></CardContent></Card>
+              </div>
+              <aside className="flex min-w-0 flex-col gap-5">
+                <Card size="sm"><CardHeader><CardTitle>Runner accounts</CardTitle><CardDescription>{overview.data.workers.filter(worker=>worker.enabled).length} enabled / {overview.data.workers.length} connected</CardDescription><CardAction><GitBranch className="size-4 text-muted-foreground"/></CardAction></CardHeader><CardContent className="flex flex-col gap-3">{overview.data.workers.length?overview.data.workers.map(worker=><div key={worker.id} className="flex min-w-0 items-center justify-between gap-2"><div className="min-w-0"><p className="truncate text-xs font-medium">{worker.login}</p><p className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">{worker.repository??'Repository not provisioned'}</p></div><Status value={worker.enabled?worker.state:'disabled'}/></div>):<Blank title="No worker accounts" description="Connect GitHub to run transfers." icon={GitBranch}/>}</CardContent><CardFooter><Button variant="ghost" size="sm" onClick={()=>navigate('workers')}>Manage workers<ArrowUpRight data-icon="inline-end"/></Button></CardFooter></Card>
+                <Card size="sm"><CardHeader><CardTitle>Destinations</CardTitle><CardDescription>{panels.length} available panels</CardDescription><CardAction><Layers3 className="size-4 text-muted-foreground"/></CardAction></CardHeader><CardContent className="flex flex-col gap-3">{panels.length?panels.map(panel=><div key={panel.id} className="flex min-w-0 items-center justify-between gap-2"><div className="min-w-0"><p className="truncate text-xs font-medium">{panel.name}</p><p className="mt-0.5 truncate text-[10px] text-muted-foreground">{new URL(panel.origin).host}</p></div><Badge variant="outline">{panel.role}</Badge></div>):<Blank title="No destinations" description="Connect Nileframe to choose a panel." icon={Link2}/>}</CardContent><CardFooter><Button variant="ghost" size="sm" onClick={()=>navigate('connections')}>Manage connections<ArrowUpRight data-icon="inline-end"/></Button></CardFooter></Card>
+              </aside>
+            </div>
           </>}
-          {view==='transfers'&&<TransfersView onWorkers={()=>setView('workers')} panels={panels} jobs={jobs.data?.jobs??[]} onTrace={setTrace} onChange={refresh} />}
-          {view==='watchers'&&<WatchersView watchers={watchers.data?.watchers??[]} panels={panels} onChange={refresh} />}
-          {view==='connections'&&<ConnectionsView data={connections.data} onChange={refresh} />}
-          {view==='workers'&&<WorkersView onChange={refresh} />}
-          {view==='metadata'&&<MetadataView jobs={jobs.data?.jobs??[]} onTrace={setTrace} onChange={refresh} />}
-          {view==='library'&&<MetadataLibrary onTrace={setTrace}/>}{view==='settings'&&<SettingsView />}
-        <footer className="flex flex-wrap items-center justify-between gap-3 border-t pt-5 text-[10px] text-muted-foreground"><span>NILEFRAME FLOW</span><span className="flex items-center gap-1.5"><Fingerprint className="size-3" />Traceable from source to destination.</span></footer>
-      </div>
+          {view==='transfers'&&<TransfersView key={transferTab} initialTab={transferTab} onWorkers={()=>navigate('workers')} panels={panels} jobs={jobs.data?.jobs??[]} onTrace={setTrace} onChange={refresh}/>}
+          {view==='watchers'&&<WatchersView watchers={watchers.data?.watchers??[]} panels={panels} onChange={refresh}/>}
+          {view==='connections'&&<ConnectionsView data={connections.data} onChange={refresh}/>}
+          {view==='workers'&&<WorkersView onChange={refresh}/>}
+          {view==='metadata'&&<MetadataView jobs={jobs.data?.jobs??[]} onTrace={setTrace} onChange={refresh}/>}
+          {view==='library'&&<MetadataLibrary onTrace={setTrace}/>}
+          {view==='settings'&&<SettingsView/>}
+        </div>
+        <footer className="mt-1 flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-[10px] text-muted-foreground"><span>Nileframe Flow<span className="mx-2 text-border">/</span>Media operations</span><span>Transfers run on GitHub Actions</span></footer>
+      </main>
     </SidebarInset>
-    <Dialog open={!!trace} onOpenChange={open=>!open&&setTrace(null)}><DialogContent className="max-h-[85svh] overflow-y-auto sm:max-w-2xl"><DialogHeader><DialogTitle>Media journey</DialogTitle><DialogDescription>Persistent identities and receipts for this exact asset.</DialogDescription></DialogHeader>{trace&&<TraceView id={trace} />}</DialogContent></Dialog>
-  </SidebarProvider>;
+    <CommandDialog open={searchOpen} onOpenChange={setSearchOpen} title="Quick navigation" description="Jump to a workspace page."><CommandInput placeholder="Go to a page…"/><CommandList><CommandEmpty>No pages found.</CommandEmpty>{['Workspace','Library','Infrastructure'].map(section=><CommandGroup key={section} heading={section}>{navigation.filter(item=>item.section===section).map(item=><CommandItem key={item.id} value={item.label} onSelect={()=>navigate(item.id)}><item.icon/><span>{item.label}</span>{item.id===view&&<CommandShortcut>Current</CommandShortcut>}</CommandItem>)}</CommandGroup>)}<CommandSeparator/><CommandGroup heading="Actions"><CommandItem onSelect={()=>{refresh();setSearchOpen(false);}}><RefreshCw/>Refresh workspace</CommandItem></CommandGroup></CommandList></CommandDialog>
+    <Dialog open={!!trace} onOpenChange={open=>!open&&setTrace(null)}><DialogContent className="max-h-[90svh] overflow-y-auto sm:max-w-3xl"><DialogHeader><DialogTitle>Transfer details</DialogTitle><DialogDescription>Source activity, registration identity, and processing receipts.</DialogDescription></DialogHeader>{trace&&<TraceView id={trace}/>}</DialogContent></Dialog>
+  </>;
 }

@@ -26,6 +26,7 @@ import uuid
 import unicodedata
 
 STAGES = ['queued', 'downloading', 'downloaded', 'uploading', 'uploaded', 'registering', 'registered', 'processing', 'completed']
+METADATA_PROVIDERS = frozenset({'r18dev','libredmm','javtrailers','javlibrary','javdb','javbus'})
 _libredmm_request_lock=threading.Lock()
 _libredmm_last_request=None
 
@@ -149,7 +150,7 @@ def javbus_metadata(code, html=None, source_url=None):
     title = soup.select_one('h3')
     if not title:
         raise ValueError('The provider returned no title')
-    performers = list(dict.fromkeys(bounded_text(e.get_text(' ', strip=True), 80) for e in soup.select('.star-name a, a.avatar-box span') if e.get_text(' ', strip=True)))[:24]
+    performers = list(dict.fromkeys(bounded_text(e.get_text(' ', strip=True), 80) for e in soup.select('.star-name a, a.avatar-box span') if e.get_text(' ', strip=True)))
     tags = list(dict.fromkeys(bounded_text(e.get_text(' ', strip=True), 80) for e in info.select('.genre a') if e.get_text(' ', strip=True)))[:24]
     studio = next((fields[k] for k in ['製作商', '制作商', 'studio'] if fields.get(k)), '')
     patch = {'referenceCode': returned, 'title': bounded_text(title.get_text(' ', strip=True), 255)}
@@ -213,7 +214,7 @@ def javdb_metadata(code, html=None, source_url=None):
     for name, labels in [('performers', ('演員', '演员', 'actors', 'actor(s)')), ('tags', ('類別', '类别', 'tags'))]:
         value = field(*labels)
         if value:
-            names = list(dict.fromkeys(bounded_text(a.get_text(' ', strip=True), 80) for a in value.select('a') if a.get_text(' ', strip=True)))[:24]
+            names = list(dict.fromkeys(bounded_text(a.get_text(' ', strip=True), 80) for a in value.select('a') if a.get_text(' ', strip=True)))[:1024 if name=='performers' else 24]
             if names:
                 patch[name] = names
     if patch.get('tags'):patch['categories']=patch['tags'].copy()
@@ -225,7 +226,7 @@ def javdb_metadata(code, html=None, source_url=None):
                         ('series',('系列','series')),('tag',('類別','类别','tags')),('director',('導演','导演','director'))]:
         value=field(*labels)
         if value:
-            for anchor in value.select('a[href]')[:24]:
+            for anchor in value.select('a[href]')[:1024 if kind=='performer' else 24]:
                 address=urllib.parse.urljoin(source_url,anchor['href'])
                 parsed=urllib.parse.urlsplit(address)
                 facet=kind=='tag' and parsed.path=='/tags' and bool(parsed.query) and all(re.fullmatch(r'c\d+',key) for key,value in urllib.parse.parse_qsl(parsed.query))
@@ -317,14 +318,15 @@ def javlibrary_metadata(code, html=None, source_url=None):
         return display
     cast=soup.select('#video_cast .cast') or soup.select('#video_cast .star')
     names=[]
-    for member in cast[:24]:
+    if len(cast)>1024:raise ValueError('Invalid performer credits')
+    for member in cast:
         anchor=member.select_one('.star a, a[href]')
         if not anchor:continue
         name=anchor.get_text(' ',strip=True)
         aliases=[alias.get_text(' ',strip=True).strip('() ') for alias in member.select('.alias')]
         original['performers'].append(name)
         names.append(bounded_text(entity('performer',anchor,name,aliases) or name,80))
-    if names:patch['performers']=list(dict.fromkeys(names))[:24]
+    if names:patch['performers']=list(dict.fromkeys(names))
     genres=[]
     for anchor in soup.select('#video_genres .genre a')[:24]:
         name=anchor.get_text(' ',strip=True)
@@ -369,6 +371,25 @@ def english_alias(value):
     return ''
 
 
+def source_text(value, limit=1000):
+    if not isinstance(value,str):return ''
+    from bs4 import BeautifulSoup
+    soup=BeautifulSoup(value,'html.parser')
+    for element in soup.select('script,style'):element.decompose()
+    return bounded_text(re.sub(r'\s+',' ',soup.get_text(' ',strip=True)).strip(),limit)
+
+
+def descriptive_fields(patch, project, record):
+    for target,keys in [('semanticDescription',['description_en','english_description','description','synopsis']),('caption',['caption_en','caption'])]:
+        for key in keys:
+            value=source_text(record.get(key))
+            if not value:continue
+            project.setdefault('original',{}).setdefault(target,value)
+            if record.get(key+'_is_machine_translation') is True or not latin_text(value):continue
+            patch[target]=value
+            break
+
+
 def r18dev_metadata(code, lookup=None, detail=None):
     if not re.fullmatch(r'[A-Za-z0-9_-]{2,80}',code):
         raise ValueError('This code format needs a configured metadata provider')
@@ -394,7 +415,8 @@ def r18dev_metadata(code, lookup=None, detail=None):
     for kind,records in [('performer',(detail.get('actresses') or [])+(detail.get('actors') or [])),
                          ('director',detail.get('directors') or []),('tag',detail.get('categories') or [])]:
         english=[]
-        for entity in records[:64]:
+        if kind=='performer' and len(records)>1024:raise ValueError('Invalid performer credits')
+        for entity in records[:1024 if kind=='performer' else 64]:
             if not isinstance(entity,dict):continue
             name=str(entity.get('name_romaji') or entity.get('name_en') or '')
             source_name=str(entity.get('name_kanji') or entity.get('name_ja') or name)
@@ -410,7 +432,7 @@ def r18dev_metadata(code, lookup=None, detail=None):
                     entry['imageUrl']=image
                 entities.append(entry)
         if english and kind in {'performer','tag'}:
-            patch['performers' if kind=='performer' else 'tags']=list(dict.fromkeys(english))[:24]
+            patch['performers' if kind=='performer' else 'tags']=list(dict.fromkeys(english))[:1024 if kind=='performer' else 24]
             if kind=='tag':patch['categories']=patch['tags'].copy()
     for kind,prefix in [('studio','maker'),('series','series'),('label','label')]:
         identity=detail.get(prefix+'_id');name=detail.get(prefix+'_name_en');source_name=detail.get(prefix+'_name_ja')
@@ -422,6 +444,7 @@ def r18dev_metadata(code, lookup=None, detail=None):
         if detail.get(prefix+'_name_en') or detail.get(prefix+'_name_ja'):project[kind]=detail.get(prefix+'_name_en') or detail[prefix+'_name_ja']
     directors=[entity['name'] for entity in entities if entity['kind']=='director']
     if directors:project['director']=', '.join(directors)
+    descriptive_fields(patch,project,detail)
     provenance={key:{'provider':'r18dev','referenceCode':str(detail['dvd_id']),'sourceUrl':source,
                      'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')} for key in patch}
     project['fieldProvenance']={key:provenance['referenceCode'].copy() for key in ['releaseDate','durationMinutes','director','series','label'] if project.get(key)}
@@ -486,8 +509,9 @@ def libredmm_metadata(code,payload=None):
     for kind,key in [('performer','actresses'),('studio','makers'),('label','labels'),('series','series'),('director','directors'),('tag','genres')]:
         records=movie.get(key) or []
         if not isinstance(records,list):raise ValueError('The provider did not return a recognized metadata page')
+        if kind=='performer' and len(records)>1024:raise ValueError('Invalid performer credits')
         names=[]
-        for entry in records[:64]:
+        for entry in records[:1024 if kind=='performer' else 64]:
             if not isinstance(entry,dict) or not isinstance(entry.get('name'),str) or not entry['name'].strip():continue
             name=bounded_text(entry['name'].strip(),255);names.append(name)
             identity=entry.get('id')
@@ -495,7 +519,7 @@ def libredmm_metadata(code,payload=None):
                 project['entities'].append({'kind':kind,'provider':'libredmm','sourceId':str(identity),'name':name,
                                             'originalName':name,'aliases':[],'sourceUrl':source})
         names=list(dict.fromkeys(names))
-        if kind=='performer' and names:patch['performers']=[bounded_text(name,80) for name in names][:24];original['performers']=names
+        if kind=='performer' and names:patch['performers']=[bounded_text(name,80) for name in names];original['performers']=names
         elif kind=='studio' and names:patch['studio']=names[0];original['studio']=names[0]
         elif kind=='tag' and names:
             patch['categories']=[bounded_text(name,80) for name in names][:24];patch['tags']=patch['categories'].copy()
@@ -507,6 +531,7 @@ def libredmm_metadata(code,payload=None):
         except ValueError:pass
     duration=movie.get('runtime_minutes')
     if type(duration) is int and 1<=duration<=10000:project['durationMinutes']=duration
+    descriptive_fields(patch,project,movie)
     evidence={'provider':'libredmm','referenceCode':requested,'sourceUrl':source,
               'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
     project['fieldProvenance']={key:evidence.copy() for key in ['releaseDate','durationMinutes','director','series','label','contentId'] if project.get(key)}
@@ -585,9 +610,9 @@ def javtrailers_metadata(code, identity, soup=None, *, fetch_profiles=True):
     data={'referenceCode':requested,'contentId':content,'original':original,'entities':entities,'performerLookups':lookups,
           'englishTitleSource':'source-published','titleTranslationStatus':'not-declared',
           'identityProof':{'provider':'libredmm','sourceUrl':identity['provenance']['referenceCode']['sourceUrl'],'productUrl':product_url,'contentId':content}}
-    if latin_text(movie.get('title')) and movie['title'].upper()!=requested and not physical_edition_title(movie['title']):patch['title']=bounded_text(movie['title'],255)
+    if isinstance(movie.get('title'),str) and movie['title'].strip() and movie['title'].upper()!=requested and not physical_edition_title(movie['title']):patch['title']=bounded_text(movie['title'],255)
     casts=movie.get('casts') or []
-    if not isinstance(casts,list) or len(casts)>64:raise ValueError('Invalid performer credits')
+    if not isinstance(casts,list) or len(casts)>1024:raise ValueError('Invalid performer credits')
     names=[]
     for index,credit in enumerate(casts):
         if not isinstance(credit,dict):continue
@@ -602,8 +627,9 @@ def javtrailers_metadata(code, identity, soup=None, *, fetch_profiles=True):
         if latin_text(name):names.append(bounded_text(name,80))
         if isinstance(credit.get('_id'),str) and re.fullmatch(r'[a-f0-9]{24}',credit['_id']):
             entities.append({'kind':'performer','provider':'javtrailers','sourceId':credit['_id'],'name':name if latin_text(name) else native,
-                             'originalName':native,'aliases':[native] if latin_text(name) else [],'sourceUrl':actor_source})
-    if names:patch['performers']=list(dict.fromkeys(names))[:24]
+                             'originalName':native,'aliases':[native] if latin_text(name) else [],'sourceUrl':actor_source,
+                             **({'externalIds':{'dmm':credit['link']}} if isinstance(credit.get('link'),str) and re.fullmatch(r'\d{1,20}',credit['link']) else {})})
+    if names:patch['performers']=list(dict.fromkeys(names))
     for kind,key in [('studio','studio'),('series','series'),('tag','categories')]:
         records=movie.get(key) or [];records=records if isinstance(records,list) else [records];values=[];originals=[]
         for record in records[:64]:
@@ -627,13 +653,94 @@ def javtrailers_metadata(code, identity, soup=None, *, fetch_profiles=True):
         if isinstance(movie.get('jpDirector'),str):original['director']=movie['jpDirector']
     date=movie.get('releaseDate')
     if isinstance(date,str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}(?:T.*)?',date) and parse_date(date) is not None:data['releaseDate']=date[:10]
+    descriptive_fields(patch,data,movie)
     evidence={'provider':'javtrailers','referenceCode':requested,'sourceUrl':source,'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
     data['fieldProvenance']={key:evidence.copy() for key in ['releaseDate','durationMinutes','director','series','contentId'] if key in data}
     return {'provider':'javtrailers','referenceCode':requested,'patch':patch,'provenance':{key:evidence.copy() for key in patch},'projectData':data}
 
 
+def complete_cast(candidates, entities, ambiguous_names):
+    """Union verified credits without making English availability membership."""
+    def name_key(value):return re.sub(r'\s+','',unicodedata.normalize('NFKC',value)).casefold()
+    def dmm_id(entity):
+        value=(entity.get('externalIds') or {}).get('dmm')
+        if not value and entity.get('provider') in {'r18dev','libredmm'}:value=entity.get('sourceId')
+        return str(int(value)) if isinstance(value,str) and re.fullmatch(r'[0-9]{1,20}',value) and int(value)>0 else None
+    performers=[entity for entity in entities.values() if entity.get('kind')=='performer']
+    native_ids={}
+    for entity in performers:
+        native=entity.get('originalName') or entity['name'];identity=dmm_id(entity)
+        if identity:native_ids.setdefault(name_key(native),set()).add(identity)
+    ambiguous={name_key(value) for value in ambiguous_names}
+    ambiguous.update(native for native,ids in native_ids.items() if len(ids)>1)
+    proofs={candidate['provider']:candidate.get('provenance',{}).get('performers') or candidate.get('provenance',{}).get('referenceCode') for candidate in candidates}
+    people={};own_names={}
+    def add(key, name, native, aliases, provider, identity=None, entity=None):
+        if not isinstance(name,str) or not name.strip():return
+        name=bounded_text(name.strip(),80)
+        person=people.setdefault(key,{'name':name,'originalNames':[],'aliases':[],'sources':[]})
+        if latin_text(name) and not latin_text(person['name']):person['name']=name
+        for value in [native,*aliases,name]:
+            if isinstance(value,str) and value.strip() and value not in person['aliases']:person['aliases'].append(value)
+        if isinstance(native,str) and native and native not in person['originalNames']:person['originalNames'].append(native)
+        proof=proofs.get(provider) or {}
+        source={'provider':provider,**({'sourceId':identity} if identity else {}),**{field:proof[field] for field in ['referenceCode','sourceUrl','fetchedAt'] if field in proof}}
+        if source not in person['sources']:person['sources'].append(source)
+        if entity and name==person['name'] and isinstance(entity.get('nameProvenance'),dict):person['nameProvenance']=entity['nameProvenance']
+        for value in [native,*aliases,name]:
+            if isinstance(value,str):own_names.setdefault(provider,set()).add(name_key(value))
+    for entity in performers:
+        native=entity.get('originalName') or entity['name'];native_key=name_key(native);identity=dmm_id(entity)
+        if identity:key=('dmm',identity)
+        elif native_key not in ambiguous and len(native_ids.get(native_key,()))==1:key=('dmm',next(iter(native_ids[native_key])))
+        elif native_key not in ambiguous:key=('native',native_key)
+        else:key=('source',entity['provider'],entity['sourceId'])
+        add(key,entity['name'],native,entity.get('aliases',[]),entity['provider'],entity['sourceId'],entity)
+    for candidate in candidates:
+        provider=candidate['provider'];raw=candidate.get('patch',{}).get('performers',[])
+        if not isinstance(raw,list) or not proofs.get(provider):continue
+        for value in raw:
+            if not isinstance(value,str) or not value.strip() or name_key(value) in own_names.get(provider,set()):continue
+            name=english_alias(value) or value;normalized=name_key(name)
+            matches=[key for key,person in people.items() if any(name_key(alias)==normalized for alias in person['aliases'])]
+            key=matches[0] if len(matches)==1 else ('credit',provider,normalized)
+            add(key,name,value,[],provider)
+    cast=list(people.values())
+    for person in cast:person['englishAvailable']=latin_text(person['name'])
+    return cast,bool(ambiguous)
+
+
+def clean_cast_title(title, cast):
+    """Remove full credited names; never infer first names or translate text."""
+    if not isinstance(title,str):return '',[]
+    cleaned=unicodedata.normalize('NFKC',title);removed=[]
+    names={name for person in cast for name in [person['name'],*person.get('originalNames',[]),*person.get('aliases',[])] if isinstance(name,str) and len(name.strip())>=3}
+    for name in sorted(names,key=len,reverse=True):
+        normalized=unicodedata.normalize('NFKC',name).strip()
+        if latin_text(normalized) and len(normalized.split())<2:
+            # A stage mononym can be a common word. Remove only a whole credit
+            # at a separated edge or in its own brackets, never narrative text.
+            escaped=re.escape(normalized)
+            patterns=[r'(?i)^\s*'+escaped+r'\s*[-|/;:,]\s*',r'(?i)\s*[-|/;:,]\s*'+escaped+r'\s*$',r'(?i)[\[(]\s*'+escaped+r'\s*[\])]']
+            count=0
+            for pattern in patterns:
+                cleaned,found=re.subn(pattern,' ',cleaned);count+=found
+            if count:removed.append(name)
+            continue
+        escaped=r'\s+'.join(re.escape(part) for part in normalized.split())
+        pattern=r'(?<!\w)'+escaped+r"(?:['\u2019]s)?(?!\w)" if latin_text(normalized) else re.escape(normalized)
+        cleaned,count=re.subn(pattern,' ',cleaned,flags=re.I)
+        if count:removed.append(name)
+    if removed:
+        cleaned=re.sub(r'[\[(]\s*[\])]', ' ',cleaned)
+        cleaned=re.sub(r'\s*([|/;,])(?:\s*[|/;,])+\s*',' ',cleaned)
+        cleaned=re.sub(r'\s+',' ',cleaned).strip(' \t\r\n-|/;,:()[]')
+    return bounded_text(cleaned,255),removed
+
+
 def english_metadata(code,candidates,source_title=None):
     patch={};provenance={};entities={};original={};originals={};provider_data={};extras={};extra_proof={};untranslated=set();translated=set();notes=[];partial_lists=set()
+    title_candidates=[]
     profile_names={};profile_candidates={};profile_lookups=[];max_cast_count=0;credited_identities={}
     for candidate in candidates:
         for entity in candidate.get('projectData',{}).get('entities',[]):
@@ -663,27 +770,27 @@ def english_metadata(code,candidates,source_title=None):
         originals[candidate['provider']]=source_original
         max_cast_count=max(max_cast_count,len(source_original.get('performers',[])))
         for key,value in source_original.items():
-            if key=='performers' and isinstance(value,list):original[key]=list(dict.fromkeys([*original.get(key,[]),*value]))[:64]
+            if key=='performers' and isinstance(value,list):original[key]=list(dict.fromkeys([*original.get(key,[]),*value]))[:1024]
             elif value and not original.get(key):original[key]=value
         for entry in data.get('entities',[]):
             key=(entry['kind'],entry['provider'],entry['sourceId'])
             entities.setdefault(key,entry)
         for field,value in raw.items():
             is_list=field in {'performers','tags','categories','contentType'}
-            if (field in patch and (not is_list or field not in partial_lists) and field not in untranslated) or field not in candidate.get('provenance',{}):continue
+            if (field!='performers' and field in patch and (not is_list or field not in partial_lists) and field not in untranslated) or field not in candidate.get('provenance',{}):continue
             complete=True
             if field=='referenceCode':new=code.upper()
             elif field=='title':
                 if data.get('englishTitleVerified') is False:continue
-                if not latin_text(value) or str(value).strip().upper()==code.upper() or physical_edition_title(value):continue
-                new=bounded_text(value,255)
+                if isinstance(value,str):title_candidates.append((candidate,value))
+                continue
             elif field=='studio':
                 new=bounded_text(english_alias(value) or value,255)
                 complete=latin_text(new)
                 if field in patch and not complete:continue
             elif is_list:
                 if not isinstance(value,list):continue
-                new=list(dict.fromkeys(bounded_text((profile_names.get(v) if isinstance(v,str) and field=='performers' else None) or english_alias(v) or (v if field=='performers' else ''),80) for v in value if english_alias(v) or field=='performers' and isinstance(v,str) and v.strip()))[:24]
+                new=list(dict.fromkeys(bounded_text((profile_names.get(v) if isinstance(v,str) and field=='performers' else None) or english_alias(v) or (v if field=='performers' else ''),80) for v in value if english_alias(v) or field=='performers' and isinstance(v,str) and v.strip()))[:128 if field=='performers' else 24]
                 source_items=source_original.get(field)
                 expected_count=len(source_items) if isinstance(source_items,list) else len(value)
                 complete=len(new)>=expected_count and len(new)>=len(value) and all(latin_text(v) for v in new)
@@ -692,6 +799,9 @@ def english_metadata(code,candidates,source_title=None):
                     if field!='performers':continue
                     previous_english=sum(map(latin_text,patch[field]));next_english=sum(map(latin_text,new))
                     if next_english<previous_english or len(new)==len(patch[field]) and next_english<=previous_english:continue
+            elif field in {'semanticDescription','caption'}:
+                new=source_text(value)
+                if not latin_text(new):continue
             else:continue
             if new:
                 patch[field]=new;provenance[field]=candidate['provenance'][field]
@@ -705,14 +815,6 @@ def english_metadata(code,candidates,source_title=None):
     for field,value in original.items():
         if value and field not in patch:untranslated.add(field)
     untranslated.update(partial_lists)
-    if 'title' not in patch:
-        untranslated.add('title');notes.append('English title unavailable')
-        notes.append('A verified English provider title is unavailable. Media Panel retains the original source video title.')
-    else:
-        title_provider=provenance['title']['provider']
-        title_source=next((candidate.get('projectData',{}) for candidate in candidates if candidate['provider']==title_provider),{})
-        extras['englishTitleSource']=title_source.get('englishTitleSource','provider-english')
-        extras['titleTranslationStatus']=title_source.get('titleTranslationStatus','declared-non-machine' if title_source.get('englishTitleVerified') is True else 'not-declared')
     if len(patch.get('performers',[]))<max_cast_count:
         untranslated.add('performers');partial_lists.add('performers')
     if ambiguous_profiles:
@@ -724,15 +826,41 @@ def english_metadata(code,candidates,source_title=None):
             lookup=next(item for item in profile_lookups if item.get('status')=='verified' and item.get('originalName')==(entity.get('originalName') or entity.get('name')) and item.get('name')==name)
             proof={key:lookup[key] for key in ['provider','sourceId','sourceUrl','fetchedAt'] if key in lookup}
             entities[identity]={**entity,'name':name,'nameProvenance':proof,'aliases':list(dict.fromkeys([*entity.get('aliases',[]),entity['name'],entity.get('originalName','')]))[:30]}
+    cast,cast_ambiguous=complete_cast(candidates,entities,ambiguous_profiles)
+    if cast:
+        extras['cast']=cast
+        extras['castSummary']={'count':len(cast),'englishNames':sum(person['englishAvailable'] for person in cast),'needsIdentityReview':cast_ambiguous}
+        if len(cast)<=128 and not cast_ambiguous:
+            patch['performers']=[person['name'] for person in cast]
+            contributor=max((candidate for candidate in candidates if candidate.get('provenance',{}).get('performers')),key=lambda item:len(item.get('patch',{}).get('performers',[])),default=None)
+            if contributor:provenance['performers']=contributor['provenance']['performers']
+            if all(person['englishAvailable'] for person in cast):untranslated.discard('performers');partial_lists.discard('performers')
+            else:untranslated.add('performers');partial_lists.add('performers')
+        else:
+            patch.pop('performers',None);provenance.pop('performers',None);untranslated.add('performers')
+            notes.append('Full cast credits are retained. Review cast identity or the panel performer limit before synchronization.')
+    for candidate,source in title_candidates:
+        title,removed=clean_cast_title(source,cast)
+        if not latin_text(title) or title.upper()==code.upper() or physical_edition_title(source):continue
+        patch['title']=title;provenance['title']=candidate['provenance']['title'];untranslated.discard('title')
+        if removed:extras['titleCleanup']={'originalTitle':source,'removedNames':removed,'method':'verified-cast-names'}
+        title_source=candidate.get('projectData',{})
+        extras['englishTitleSource']=title_source.get('englishTitleSource','provider-english')
+        extras['titleTranslationStatus']=title_source.get('titleTranslationStatus','declared-non-machine' if title_source.get('englishTitleVerified') is True else 'not-declared')
+        break
+    if 'title' not in patch:
+        untranslated.add('title');notes.append('English title unavailable')
+        notes.append('A verified English provider title is unavailable. Media Panel retains the original source video title.')
     if profile_lookups:extras['performerLookups']=profile_lookups[:100]
     for field in ['director','series','label']:
         if extras.get(field):
             if latin_text(extras[field]):untranslated.discard(field)
             else:untranslated.add(field)
-    fields=['title','performers','studio','categories','tags','releaseDate','durationMinutes','director','series','label']
+    patch.pop('categories',None);provenance.pop('categories',None);untranslated.discard('categories');translated.discard('categories');partial_lists.discard('categories')
+    fields=['title','performers','studio','tags','releaseDate','durationMinutes','director','series','label',*[field for field in ['semanticDescription','caption'] if patch.get(field) or original.get(field)]]
     missing=[];available=[];english=[];partial=[]
     for field in fields:
-        value=patch.get(field) if field in {'title','performers','studio','categories','tags'} else extras.get(field)
+        value=patch.get(field) if field in {'title','performers','studio','tags','semanticDescription','caption'} else extras.get(field)
         present=bool(value)
         if present:available.append(field)
         else:missing.append(field)
@@ -745,10 +873,12 @@ def english_metadata(code,candidates,source_title=None):
         notes.append('The provider title may describe a physical edition. Review the release identity.')
     text=' '.join(str(v) for v in original.values())
     language='mixed' if re.search(r'[\u3040-\u30ff\u3400-\u9fff]',text) and re.search(r'[A-Za-z]{3}',text) else 'ja' if re.search(r'[\u3040-\u30ff]',text) else 'zh' if re.search(r'[\u3400-\u9fff]',text) else 'en'
-    presentation={'language':'en','formatVersion':3,'originalLanguage':language,'original':original,
+    presentation={'language':'en','formatVersion':4,'originalLanguage':language,'original':original,
                   'untranslatedFields':sorted(untranslated),'translatedFields':sorted(translated),'notes':notes}
+    indexed_entities=sorted(entities.values(),key=lambda entity:entity['kind']!='performer')
+    if len(indexed_entities)>1024:notes.append('Some non-cast provider entities exceeded the index limit. All source records remain available.')
     return {'provider':'multi-source','referenceCode':code.upper(),'patch':patch,'provenance':provenance,
-            'projectData':{**extras,**({'sourceTitle':bounded_text(source_title,255)} if isinstance(source_title,str) and source_title.strip() else {}),'fieldProvenance':extra_proof,'original':original,'originals':originals,'providerData':provider_data,'presentation':presentation,'entities':list(entities.values()),
+            'projectData':{**extras,**({'sourceTitle':bounded_text(source_title,255)} if isinstance(source_title,str) and source_title.strip() else {}),'fieldProvenance':extra_proof,'original':original,'originals':originals,'providerData':provider_data,'presentation':presentation,'entities':indexed_entities[:1024],
                            'completeness':{'availableFields':available,'missingFields':missing,'englishFields':english,'partialEnglishFields':partial}}}
 
 
@@ -777,7 +907,7 @@ _FLOW_DIAGNOSTICS = {
 
 
 def provider_warning(provider, code, error):
-    safe_provider=provider if provider in {'r18dev','libredmm','javlibrary','javdb','javbus'} else 'provider'
+    safe_provider=provider if provider in METADATA_PROVIDERS else 'provider'
     safe_code=code.upper() if isinstance(code,str) and re.fullmatch(r'[A-Za-z0-9_-]{2,80}',code) else 'unknown'
     detail='HTTP '+str(error.code) if isinstance(error,urllib.error.HTTPError) else type(error).__name__
     print('Flow metadata provider warning provider='+safe_provider+' reference='+safe_code+' '+detail+'; checking other sources.',file=sys.stderr,flush=True)
@@ -786,10 +916,13 @@ def provider_warning(provider, code, error):
 def metadata_summary(code, candidates, receipt):
     safe_code=code.upper() if isinstance(code,str) and re.fullmatch(r'[A-Za-z0-9_-]{2,80}',code) else 'unknown'
     current=candidates[0] if len(candidates)==1 else {}
-    allowed={'title','performers','studio','categories','tags','releaseDate','durationMinutes','director','series','label','referenceCode'}
-    fields=sorted(key for key in current.get('patch',{}) if key in allowed)
-    providers=sorted({source.get('provider') for source in current.get('provenance',{}).values() if isinstance(source,dict) and source.get('provider') in {'r18dev','libredmm','javlibrary','javdb','javbus'}})
+    allowed={'title','performers','studio','tags','releaseDate','durationMinutes','director','series','label','referenceCode','caption','semanticDescription'}
     data=current.get('projectData',{})
+    fields=sorted(({key for key in current.get('patch',{}) if key in allowed})|{key for key in allowed if data.get(key)})
+    evidence=[*current.get('provenance',{}).values(),*data.get('fieldProvenance',{}).values(),
+              *(value for value in data.get('performerLookups',[]) if isinstance(value,dict) and value.get('status')=='verified'),
+              *(value.get('nameProvenance') for value in data.get('entities',[]) if isinstance(value,dict))]
+    providers=sorted({source.get('provider') for source in evidence if isinstance(source,dict) and source.get('provider') in METADATA_PROVIDERS})
     missing=[str(field) for field in data.get('completeness',{}).get('missingFields',[]) if field in allowed]
     missing_english=[str(field) for field in data.get('presentation',{}).get('untranslatedFields',[]) if field in allowed]
     state='approved' if isinstance(receipt,dict) and receipt.get('autoApproved') is True else 'review' if candidates else 'unavailable'

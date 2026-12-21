@@ -209,6 +209,25 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     detail=await get('/library/movies/FIELDS-001');assert.equal(detail.movie.projectData.durationMinutes,123);
     assert.equal(detail.assets[0].jobId,entry.id);assert.equal(detail.assets[0].assetId,entry.asset);assert.equal(detail.assets[0].uploadId,entry.upload);
   });
+  await t.test('full cast, individual language gaps and safe name evidence survive the library projection',async()=>{
+    const source={provider:'javdb',referenceCode:'CAST-001',sourceUrl:'https://javdb.com/v/cast-fixture',fetchedAt:'2026-12-21T00:00:00Z'};
+    const cast=Array.from({length:128},(_,index)=>({name:index===127?'\u4f50\u85e4\u592a\u90ce':'Actor Number '+index,originalNames:['Original '+index],aliases:['Alias '+index],englishAvailable:true,
+      sources:[{...source,sourceId:'cast-'+index}],...(index===0?{nameProvenance:{provider:'javtrailers',sourceId:'profile-zero',sourceUrl:'https://javtrailers.com/casts/profile-zero',fetchedAt:source.fetchedAt}}:{})}));
+    const entry=await job('CAST-001',{automatic:true,patch:{title:'A sample film',referenceCode:'CAST-001',performers:cast.map(person=>person.name),tags:['Documentary'],caption:'Source caption.',semanticDescription:'Source description.'},projectData:{
+      cast,castSummary:{count:1,englishNames:128,needsIdentityReview:false},titleCleanup:{originalTitle:'A sample film - Actor Number 0',removedNames:['Actor Number 0'],method:'verified-cast-names'},
+      presentation:{language:'en',formatVersion:4,original:{performers:cast.map(person=>person.originalNames[0])}},
+      entities:cast.map((person,index)=>({kind:'performer',provider:'javdb',sourceId:'cast-'+index,name:person.name,originalName:person.originalNames[0],aliases:person.aliases,sourceUrl:source.sourceUrl})),
+    }});
+    await indexMetadata(env,entry.id);
+    const detail=await get('/library/movies/CAST-001'),project=detail.movie.projectData;
+    assert.equal(project.cast.length,128);assert.equal(project.castSummary.count,128);assert.equal(project.castSummary.englishNames,127);
+    assert.equal(project.cast[127].englishAvailable,false);assert.equal(project.cast[127].sources[0].sourceId,'cast-127');
+    assert.equal(project.cast[0].nameProvenance.sourceUrl,'https://javtrailers.com/casts/profile-zero');
+    assert.equal(project.presentation.original.performers.length,128);
+    assert.equal(project.titleCleanup.originalTitle,'A sample film - Actor Number 0');
+    assert.equal(detail.entities.filter((entity:any)=>entity.kind==='performer').length,128);
+    assert.equal(detail.movie.patch.caption,'Source caption.');assert.equal(detail.movie.patch.semanticDescription,'Source description.');
+  });
   await t.test('legacy code titles repair to factual source data without treating a product bundle as the video title',async()=>{
     const actual='\u539f\u984c\u306e\u6620\u753b';
     const entry=await job('TITLE-001',{patch:{title:'TITLE-001'},projectData:{presentation:{language:'en',formatVersion:2,untranslatedFields:['title'],original:{title:actual}}}});

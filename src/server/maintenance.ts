@@ -14,7 +14,7 @@ export async function maintain(env: Env) {
       AND ((t.next_retry_at>0 AND t.next_retry_at<=?) OR (t.next_retry_at=0 AND t.status='review'))
       AND (t.status IN ('lookup_failed','no_match') OR (t.status='review'
         AND (j.metadata_version=0 OR j.metadata::jsonb->>'referenceOnly'='true' OR j.metadata::jsonb->>'automatic'='true')
-        AND coalesce(j.metadata::jsonb#>>'{projectData,presentation,formatVersion}','') NOT IN ('2','3'))
+        AND coalesce(j.metadata::jsonb#>>'{projectData,presentation,formatVersion}','') NOT IN ('2','3','4'))
       OR (t.status='approved' AND j.metadata::jsonb->>'automatic'='true'
         AND CASE WHEN jsonb_typeof(j.metadata::jsonb#>'{projectData,presentation,untranslatedFields}')='array'
           THEN jsonb_array_length(j.metadata::jsonb#>'{projectData,presentation,untranslatedFields}') ELSE 0 END>0))`).bind(now()),

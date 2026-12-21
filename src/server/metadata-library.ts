@@ -50,7 +50,7 @@ function boundedValue(value:unknown,depth=0):unknown{
   if(typeof value==='string')return value.slice(0,2048);
   if(typeof value==='number')return Number.isFinite(value)?value:undefined;
   if(typeof value==='boolean'||value===null)return value;
-  if(Array.isArray(value))return value.slice(0,100).map(item=>boundedValue(item,depth+1)).filter(item=>item!==undefined);
+  if(Array.isArray(value))return value.slice(0,1024).map(item=>boundedValue(item,depth+1)).filter(item=>item!==undefined);
   if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).slice(0,50).filter(([key])=>!['__proto__','constructor','prototype'].includes(key)).map(([key,item])=>[key.slice(0,100),boundedValue(item,depth+1)]).filter(([,item])=>item!==undefined));
 }
 function projectRecord(project:Record<string,unknown>){
@@ -91,7 +91,7 @@ function projectRecord(project:Record<string,unknown>){
     });
   }
   if(Array.isArray(project.entities)){
-    output.entityNameProvenance=project.entities.slice(0,200).flatMap(value=>{
+    output.entityNameProvenance=project.entities.slice(0,1024).flatMap(value=>{
       const parsed=entityInput.safeParse(value);
       if(!parsed.success||!value||typeof value!=='object')return [];
       const proof=(value as Record<string,unknown>).nameProvenance;
@@ -103,6 +103,30 @@ function projectRecord(project:Record<string,unknown>){
       return [{kind:parsed.data.kind,provider:parsed.data.provider,sourceId:parsed.data.sourceId,name:parsed.data.name,
         nameProvenance:{provider:'javtrailers',sourceId:text(record.sourceId),sourceUrl:url,fetchedAt:text(record.fetchedAt,64)}}];
     });
+  }
+  if(Array.isArray(project.cast)){
+    const castSource=(value:unknown)=>{
+      if(!value||typeof value!=='object'||Array.isArray(value))return null;
+      const input=value as Record<string,unknown>,provider=text(input.provider,100);
+      if(!providers.includes(provider as typeof providers[number]))return null;
+      const url=sourceURL(provider,text(input.sourceUrl,2048));
+      return {provider,...(text(input.sourceId)?{sourceId:text(input.sourceId)}:{}),...(url?{sourceUrl:url}:{}),referenceCode:text(input.referenceCode),fetchedAt:text(input.fetchedAt,64)};
+    };
+    output.cast=project.cast.slice(0,1024).flatMap(value=>{
+      if(!value||typeof value!=='object'||Array.isArray(value))return [];
+      const row=value as Record<string,unknown>,name=text(row.name,80);
+      if(!name)return [];
+      const list=(value:unknown)=>Array.isArray(value)?value.filter((item):item is string=>typeof item==='string').slice(0,128).map(item=>text(item,255)):[];
+      const sources=Array.isArray(row.sources)?row.sources.slice(0,16).map(castSource).filter(value=>value!==null):[];
+      const proof=castSource(row.nameProvenance);
+      return [{name,originalNames:list(row.originalNames),aliases:list(row.aliases),englishAvailable:/\p{Script=Latin}/u.test(name)&&!nonLatin(name),sources,...(proof?{nameProvenance:proof}:{})}];
+    });
+    const summary=project.castSummary&&typeof project.castSummary==='object'?project.castSummary as Record<string,unknown>:{};
+    output.castSummary={count:(output.cast as unknown[]).length,needsIdentityReview:summary.needsIdentityReview===true||project.cast.length>1024,englishNames:(output.cast as {englishAvailable:boolean}[]).filter(person=>person.englishAvailable).length};
+  }
+  if(project.titleCleanup&&typeof project.titleCleanup==='object'&&!Array.isArray(project.titleCleanup)){
+    const cleanup=project.titleCleanup as Record<string,unknown>;
+    output.titleCleanup={originalTitle:text(cleanup.originalTitle),method:text(cleanup.method,100),removedNames:Array.isArray(cleanup.removedNames)?cleanup.removedNames.filter((value):value is string=>typeof value==='string').slice(0,128).map(value=>text(value,80)):[]};
   }
   if(project.providerData&&typeof project.providerData==='object'&&!Array.isArray(project.providerData)){
     output.providerData=Object.fromEntries(Object.entries(project.providerData).filter(([provider])=>providers.includes(provider as typeof providers[number])).slice(0,8)
@@ -183,7 +207,7 @@ export async function indexMetadata(env:Env,jobId:string,metadata?:Metadata,expe
   if(projectData.duration===undefined&&typeof project.durationMinutes==='number')projectData.duration=project.durationMinutes;
   if(nonLatin(proposedTitle)&&!projectData.originalTitle)projectData.originalTitle=proposedTitle;
   const entities=new Map<string,z.infer<typeof entityInput>&{id:string;source_url:string|null;image_url:string|null;display_priority:number}>();
-  const incoming=Array.isArray(project.entities)?project.entities.slice(0,200):[];
+  const incoming=Array.isArray(project.entities)?project.entities.slice(0,1024):[];
   for(const raw of incoming){
     const parsed=entityInput.safeParse(raw);
     if(!parsed.success)continue;

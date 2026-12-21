@@ -17,6 +17,7 @@ export async function api<T=Record<string,unknown>>(path:string,data?:unknown,me
 export function useResource<T>(path:string,enabled=true,interval=7000) {
   const [data,setData]=useState<T>(),[error,setError]=useState<ApiError>(),[revision,setRevision]=useState(0);
   const refresh=useCallback(()=>setRevision(value=>value+1),[]);
+  useEffect(()=>{window.addEventListener('flow-refresh',refresh);return()=>window.removeEventListener('flow-refresh',refresh);},[refresh]);
   useEffect(()=>{
     if(!enabled) return;
     const controller=new AbortController();let timer:ReturnType<typeof setTimeout>;

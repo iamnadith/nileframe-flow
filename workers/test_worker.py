@@ -250,7 +250,7 @@ class JavLibraryContract(unittest.TestCase):
             output=errors.getvalue()
             self.assertIn('provider=r18dev reference=ABC-001 HTTP 404',output)
             self.assertIn('result=approved providers=javlibrary',output)
-            self.assertIn('categories',output)
+            self.assertIn('tags',output);self.assertNotIn('categories',output)
             self.assertNotIn('Flow worker failed',output);self.assertNotIn('PRIVATE',output);self.assertNotIn('https://',output)
             self.assertEqual(api.call_args.args[1]['candidates'][0]['patch']['performers'],['Family Given'])
 
@@ -278,10 +278,10 @@ class LibreDMMContract(unittest.TestCase):
         result=runner.english_metadata('ABC-001',[record]);data=result['projectData']
         self.assertNotIn('title',result['patch'])
         self.assertEqual(result['projectData']['original']['title'],self.DATA['movie']['title'])
-        self.assertEqual(result['patch']['categories'],['Example Genre'])
+        self.assertEqual(result['patch']['tags'],['Example Genre']);self.assertNotIn('categories',result['patch'])
         self.assertEqual(result['patch']['performers'],['\u4f8b\u540d'])
         self.assertEqual(data['durationMinutes'],122);self.assertEqual(data['completeness']['missingFields'],['title'])
-        self.assertTrue({'title','performers','studio','categories','tags'}.issubset(data['presentation']['untranslatedFields']))
+        self.assertTrue({'title','performers','studio','tags'}.issubset(data['presentation']['untranslatedFields']))
         self.assertEqual(data['fieldProvenance']['label']['provider'],'libredmm')
 
     def test_missing_conflicting_or_ambiguous_release_identity_is_rejected(self):
@@ -333,8 +333,8 @@ class LibreDMMContract(unittest.TestCase):
         names=['\u4f8b\u540d','\u5225\u540d','\u5225\u4eba']
         second['patch']['performers']=names;second['projectData']['original']['performers']=names
         result=runner.english_metadata('ABC-001',[first,second])
-        self.assertEqual(result['patch']['performers'],['Example Performer','\u4f8b\u540d'])
-        self.assertEqual(result['provenance']['performers']['provider'],'libredmm')
+        self.assertEqual(result['patch']['performers'],['Example Performer','\u4f8b\u540d','\u5225\u540d','\u5225\u4eba'])
+        self.assertEqual(result['provenance']['performers']['provider'],'javdb')
 
     def test_fetch_is_single_bounded_trusted_json_request_and_is_paced(self):
         with patch.object(runner,'_libredmm_last_request',99.5),patch.object(runner.time,'monotonic',return_value=100),patch.object(runner.time,'sleep') as pause,patch.object(runner,'public_html',return_value=copy.deepcopy(self.DATA)) as fetch:
@@ -382,10 +382,10 @@ class EnglishMetadataContract(unittest.TestCase):
         self.assertEqual(result['patch']['title'],'Example release')
         self.assertEqual(result['patch']['performers'],['Example Performer'])
         self.assertEqual(result['projectData']['original']['title'],self.DATA['title_ja'])
-        self.assertEqual(result['projectData']['presentation']['formatVersion'],3)
+        self.assertEqual(result['projectData']['presentation']['formatVersion'],4)
         self.assertTrue(all(e['provider']=='r18dev' and e['sourceId'] for e in result['projectData']['entities']))
         self.assertTrue(all(p['referenceCode']=='ABC-001' and p['provider']=='r18dev' for p in result['provenance'].values()))
-        self.assertEqual(result['patch']['categories'],['Example tag'])
+        self.assertNotIn('categories',result['patch']);self.assertEqual(result['patch']['tags'],['Example tag'])
 
     def test_full_available_field_inventory_includes_real_names_genres_and_fact_provenance(self):
         raw=self.candidate(runtime_mins=123,release_date='2026-06-01',label_id=6,label_name_en='Example Label')
@@ -393,7 +393,7 @@ class EnglishMetadataContract(unittest.TestCase):
         completeness=record['projectData']['completeness']
         self.assertEqual(completeness['missingFields'],[])
         self.assertEqual(completeness['partialEnglishFields'],[])
-        self.assertEqual(set(completeness['availableFields']),{'title','performers','studio','categories','tags','releaseDate','durationMinutes','director','series','label'})
+        self.assertEqual(set(completeness['availableFields']),{'title','performers','studio','tags','releaseDate','durationMinutes','director','series','label'})
         self.assertEqual(record['projectData']['label'],'Example Label')
         self.assertEqual(record['projectData']['fieldProvenance']['director']['provider'],'r18dev')
 
@@ -463,8 +463,12 @@ class EnglishMetadataContract(unittest.TestCase):
                 first=self.candidate()
                 first['patch'][field]=['Example One','Example Two']
                 first['projectData']['original'][field]=['Original One','Original Two','\u4f8b\u540d']
+                if field=='performers':
+                    first['projectData']['entities']=[entry for entry in first['projectData']['entities'] if entry['kind']!='performer']+[
+                        {'kind':'performer','provider':'r18dev','sourceId':str(100+i),'name':name,'originalName':original,'aliases':[]}
+                        for i,(name,original) in enumerate(zip(['Example One','Example Two','\u4f8b\u540d'],['Original One','Original Two','\u4f8b\u540d']))]
                 result=runner.english_metadata('ABC-001',[first])
-                self.assertEqual(result['patch'][field],['Example One','Example Two'])
+                self.assertEqual(result['patch'][field],['Example One','Example Two',*(['\u4f8b\u540d'] if field=='performers' else [])])
                 self.assertIn(field,result['projectData']['presentation']['untranslatedFields'])
 
     def test_a_complete_later_provider_list_replaces_a_partial_list_with_its_own_provenance(self):
@@ -476,8 +480,15 @@ class EnglishMetadataContract(unittest.TestCase):
                 second=runner.javdb_metadata('ABC-001',JavDBContract.DETAIL)
                 second['patch'][field]=['Verified One','Verified Two','Verified Three']
                 second['projectData']['original'][field]=['Original One','Original Two','Original Three']
+                if field=='performers':
+                    first['projectData']['entities']=[entry for entry in first['projectData']['entities'] if entry['kind']!='performer']+[
+                        {'kind':'performer','provider':'r18dev','sourceId':str(100+i),'name':name,'originalName':original,'aliases':[]}
+                        for i,(name,original) in enumerate(zip(['Example One','Example Two','\u4f8b\u540d'],['Original One','Original Two','\u4f8b\u540d']))]
+                    second['projectData']['entities']=[entry for entry in second['projectData']['entities'] if entry['kind']!='performer']+[
+                        {'kind':'performer','provider':'javdb','sourceId':'person'+str(i),'name':name,'originalName':original,'aliases':[]}
+                        for i,(name,original) in enumerate(zip(second['patch'][field],['Original One','Original Two','\u4f8b\u540d']))]
                 result=runner.english_metadata('ABC-001',[first,second])
-                self.assertEqual(result['patch'][field],['Verified One','Verified Two','Verified Three'])
+                self.assertEqual(result['patch'][field],['Example One','Example Two','Verified Three'] if field=='performers' else ['Verified One','Verified Two','Verified Three'])
                 self.assertEqual(result['provenance'][field]['provider'],'javdb')
                 self.assertNotIn(field,result['projectData']['presentation']['untranslatedFields'])
 
@@ -512,7 +523,9 @@ class JavTrailersContract(unittest.TestCase):
         encode(value)
         return BeautifulSoup('<script type="application/json" id="__NUXT_DATA__">'+json.dumps(flat)+'</script>','html.parser')
 
-    def identity(self):return runner.libredmm_metadata('ABC-001',copy.deepcopy(LibreDMMContract.DATA))
+    def identity(self):
+        data=copy.deepcopy(LibreDMMContract.DATA);data['movie']['actresses'][0]['id']=int(self.CREDIT['link'])
+        return runner.libredmm_metadata('ABC-001',data)
 
     def test_exact_release_uses_source_english_and_separate_verified_profile(self):
         movie=self.soup(self.MOVIE);profile=self.soup(self.CREDIT)
@@ -575,7 +588,7 @@ class JavTrailersContract(unittest.TestCase):
         self.assertEqual(result['patch']['title'],'A documentary sample film')
         self.assertEqual(result['patch']['performers'],['Sample Performer'])
         linked=next(value for value in result['projectData']['entities'] if value['provider']=='libredmm' and value['kind']=='performer')
-        self.assertEqual(linked['sourceId'],'1');self.assertEqual(linked['name'],'Sample Performer')
+        self.assertEqual(linked['sourceId'],self.CREDIT['link']);self.assertEqual(linked['name'],'Sample Performer')
         self.assertEqual(linked['nameProvenance']['sourceId'],'a'*24)
         self.assertEqual(linked['nameProvenance']['sourceUrl'],'https://javtrailers.com/casts/sample-performer')
         self.assertEqual(result['projectData']['performerLookups'][0]['sourceId'],'a'*24)
@@ -605,7 +618,7 @@ class JavTrailersContract(unittest.TestCase):
             {'provider':'javtrailers','sourceId':'f'*24,'name':'Second Actor','originalName':native,'status':'verified'}]
         result=runner.english_metadata('ABC-001',[identity,candidate])
         linked=next(value for value in result['projectData']['entities'] if value['provider']=='libredmm' and value['kind']=='performer')
-        self.assertEqual(linked['sourceId'],'1');self.assertEqual(linked['name'],native)
+        self.assertEqual(linked['sourceId'],self.CREDIT['link']);self.assertEqual(linked['name'],native)
         self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
         self.assertTrue(any('identity review' in note for note in result['projectData']['presentation']['notes']))
 
@@ -626,6 +639,128 @@ class JavTrailersContract(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertFalse(runner.latin_text(name));self.assertEqual(runner.english_alias(name),'')
                 with self.assertRaises(ValueError):runner.javtrailers_performer(self.CREDIT,self.soup({**self.CREDIT,'name':name}))
+
+    def test_approved_multi_source_summary_reports_english_provider_and_extended_fields_safely(self):
+        identity=self.identity()
+        english=runner.javtrailers_metadata('ABC-001',identity,self.soup(self.MOVIE),fetch_profiles=False)
+        merged=runner.english_metadata('ABC-001',[identity,english])
+        merged['projectData']['fieldProvenance']['unsafe']={'provider':'PRIVATE_PROVIDER_OR_TOKEN'}
+        with redirect_stderr(io.StringIO()) as errors:
+            runner.metadata_summary('ABC-001',[merged],{'autoApproved':True})
+        output=errors.getvalue()
+        self.assertIn('result=approved providers=javtrailers,libredmm',output)
+        for field in ['director','durationMinutes','label','releaseDate','series']:
+            self.assertIn(field,output)
+        self.assertNotIn(self.MOVIE['title'],output);self.assertNotIn('https://',output)
+        self.assertNotIn('PRIVATE_PROVIDER_OR_TOKEN',output)
+
+    def test_javtrailers_warning_names_its_provider_without_exposing_request_url(self):
+        error=urllib.error.HTTPError('https://secret.example.test/PRIVATE_TOKEN',403,'PRIVATE_TOKEN',{},None)
+        with redirect_stderr(io.StringIO()) as errors:runner.provider_warning('javtrailers','ABC-001',error)
+        self.assertIn('provider=javtrailers reference=ABC-001 HTTP 403',errors.getvalue())
+        self.assertNotIn('PRIVATE_TOKEN',errors.getvalue());self.assertNotIn('https://',errors.getvalue())
+
+
+class FullCastMetadataContract(unittest.TestCase):
+    def records(self):
+        data=copy.deepcopy(LibreDMMContract.DATA)
+        data['movie']['actresses'][0].update(id=int(JavTrailersContract.CREDIT['link']),name=JavTrailersContract.CREDIT['jpName'])
+        primary=runner.libredmm_metadata('ABC-001',data)
+        english=runner.javtrailers_metadata('ABC-001',primary,JavTrailersContract.soup(JavTrailersContract.MOVIE),fetch_profiles=False)
+        native=JavTrailersContract.CREDIT['jpName'];male='\u4f50\u85e4\u592a\u90ce'
+        proof={'provider':'javdb','referenceCode':'ABC-001','sourceUrl':'https://javdb.com/v/fullcast','fetchedAt':'2026-12-20T00:00:00Z'}
+        cast={'provider':'javdb','referenceCode':'ABC-001','patch':{'performers':[native,male]},'provenance':{'performers':proof},
+              'projectData':{'original':{'performers':[native,male]},'entities':[
+                  {'kind':'performer','provider':'javdb','sourceId':'female-1','name':native,'originalName':native,'aliases':[]},
+                  {'kind':'performer','provider':'javdb','sourceId':'male-1','name':male,'originalName':male,'aliases':[]}]}}
+        return primary,english,cast
+
+    def test_english_lead_does_not_hide_additional_male_cast(self):
+        records=self.records();result=runner.english_metadata('ABC-001',list(records))
+        self.assertEqual(result['patch']['performers'],['Sample Performer','\u4f50\u85e4\u592a\u90ce'])
+        self.assertEqual(result['projectData']['castSummary']['count'],2)
+        self.assertEqual(result['projectData']['castSummary']['englishNames'],1)
+        male=result['projectData']['cast'][1]
+        self.assertEqual(male['sources'][0]['sourceId'],'male-1');self.assertFalse(male['englishAvailable'])
+        self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
+        self.assertNotIn('categories',result['patch']);self.assertNotIn('categories',result['provenance'])
+
+    def test_disjoint_verified_cast_sources_are_combined(self):
+        records=list(self.records());other=copy.deepcopy(records[-1]);other['provider']='javbus'
+        other['patch']['performers']=['Another Actor'];other['projectData']['original']['performers']=['Another Actor']
+        other['projectData']['entities']=[{'kind':'performer','provider':'javbus','sourceId':'other-1','name':'Another Actor','originalName':'Another Actor','aliases':[]}]
+        other['provenance']['performers']={**other['provenance']['performers'],'provider':'javbus','sourceUrl':'https://javbus.com/ABC-001'}
+        result=runner.english_metadata('ABC-001',records+[other])
+        self.assertEqual(result['patch']['performers'],['Sample Performer','\u4f50\u85e4\u592a\u90ce','Another Actor'])
+        self.assertEqual(result['projectData']['castSummary']['count'],3)
+
+    def test_title_cleanup_removes_full_names_and_preserves_original_evidence(self):
+        records=list(self.records());records[1]['patch']['title']='A documentary - Sample Performer / \u4f50\u85e4\u592a\u90ce'
+        result=runner.english_metadata('ABC-001',records)
+        self.assertEqual(result['patch']['title'],'A documentary')
+        self.assertEqual(result['projectData']['titleCleanup']['originalTitle'],records[1]['patch']['title'])
+        self.assertEqual(len(result['projectData']['titleCleanup']['removedNames']),2)
+        cast=result['projectData']['cast']
+        self.assertEqual(runner.clean_cast_title('A Sample documentary',cast)[0],'A Sample documentary')
+        self.assertEqual(result['patch']['referenceCode'],'ABC-001')
+
+    def test_title_of_only_cast_names_is_not_replaced_with_reference_code(self):
+        records=list(self.records());records[1]['patch']['title']='Sample Performer'
+        result=runner.english_metadata('ABC-001',records)
+        self.assertNotIn('title',result['patch']);self.assertIn('title',result['projectData']['completeness']['missingFields'])
+
+    def test_english_description_caption_and_director_use_source_fields_only(self):
+        records=list(self.records());movie={**JavTrailersContract.MOVIE,'description':'<p>A source documentary description.</p><style>PRIVATE_SCRIPT</style>','caption':'Source caption.'}
+        records[1]=runner.javtrailers_metadata('ABC-001',records[0],JavTrailersContract.soup(movie),fetch_profiles=False)
+        result=runner.english_metadata('ABC-001',records)
+        self.assertEqual(result['patch']['semanticDescription'],'A source documentary description.')
+        self.assertEqual(result['patch']['caption'],'Source caption.')
+        self.assertEqual(result['provenance']['semanticDescription']['provider'],'javtrailers')
+        self.assertNotIn('PRIVATE_SCRIPT',str(result['patch']))
+        empty=runner.english_metadata('ABC-001',list(self.records()))
+        self.assertNotIn('caption',empty['patch']);self.assertNotIn('semanticDescription',empty['patch'])
+
+    def test_full_128_member_cast_is_not_truncated_to_24(self):
+        proof={'provider':'r18dev','referenceCode':'ABC-001','sourceUrl':'https://r18.dev/videos/vod/movies/detail/-/combined=abc00001/json','fetchedAt':'2026-12-20T00:00:00Z'}
+        names=['Actor Name '+str(index) for index in range(128)]
+        record={'provider':'r18dev','referenceCode':'ABC-001','patch':{'referenceCode':'ABC-001','performers':names},'provenance':{'referenceCode':proof,'performers':proof},
+                'projectData':{'original':{'performers':names},'entities':[{'kind':'performer','provider':'r18dev','sourceId':str(index+1),'name':name,'originalName':name,'aliases':[]} for index,name in enumerate(names)]}}
+        result=runner.english_metadata('ABC-001',[record]);self.assertEqual(result['patch']['performers'],names)
+        self.assertEqual(result['projectData']['castSummary']['count'],128)
+
+    def test_provider_cast_above_panel_limit_keeps_additional_male_credit_for_review(self):
+        data=copy.deepcopy(EnglishMetadataContract.DATA)
+        data['actresses']=[{'id':index+1,'name_romaji':'Person '+str(index+1)} for index in range(128)]
+        data['actors']=[{'id':1000,'name_romaji':'Male Credit'}]
+        raw=runner.r18dev_metadata('ABC-001',{'content_id':data['content_id']},data)
+        result=runner.english_metadata('ABC-001',[raw])
+        self.assertEqual(result['projectData']['castSummary']['count'],129)
+        self.assertIn('Male Credit',[person['name'] for person in result['projectData']['cast']])
+        self.assertNotIn('performers',result['patch'])
+        self.assertTrue(any('performer limit' in note for note in result['projectData']['presentation']['notes']))
+
+    def test_unknown_zero_dmm_ids_do_not_merge_people_and_positive_ids_are_normalized(self):
+        def person(provider,identity,name,external=None):
+            return {'kind':'performer','provider':provider,'sourceId':identity,'name':name,'originalName':name,'aliases':[],**({'externalIds':{'dmm':external}} if external else {})}
+        zero=[person('r18dev','0','Actor Alpha'),person('javtrailers','a'*24,'Actor Beta','0')]
+        cast,ambiguous=runner.complete_cast([],dict(enumerate(zero)),set())
+        self.assertEqual(len(cast),2);self.assertFalse(ambiguous)
+        linked=[person('r18dev','00123','Actor Alpha'),person('javtrailers','a'*24,'Actor Alpha','123')]
+        cast,ambiguous=runner.complete_cast([],dict(enumerate(linked)),set())
+        self.assertEqual(len(cast),1);self.assertFalse(ambiguous)
+
+    def test_mononyms_are_only_removed_as_unambiguous_cast_credits(self):
+        cast=[{'name':'AIKA','originalNames':[],'aliases':[]}]
+        for title in ['Sample film - AIKA','AIKA | Sample film','Sample film (AIKA)']:
+            self.assertEqual(runner.clean_cast_title(title,cast)[0],'Sample film')
+        self.assertEqual(runner.clean_cast_title('AIKA visits a sample town',cast)[0],'AIKA visits a sample town')
+
+    def test_description_selection_skips_empty_native_and_machine_candidates(self):
+        for preferred in ['<p></p>','\u4f8b\u540d','Machine text.']:
+            with self.subTest(preferred=preferred):
+                patch={};project={}
+                runner.descriptive_fields(patch,project,{'description_en':preferred,'description_en_is_machine_translation':True,'description':'Verified source summary.'})
+                self.assertEqual(patch['semanticDescription'],'Verified source summary.')
 
 
 class TransferOutcomes(unittest.TestCase):
