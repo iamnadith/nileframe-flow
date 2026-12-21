@@ -3,47 +3,81 @@ import { databaseTLS } from './database-tls';
 
 export function connect(url:string, max=1) {
   const host=new URL(url).hostname;
-  return postgres(url,{
-    max, idle_timeout:20, max_lifetime:300, prepare:false, fetch_types:false, connect_timeout:10,
+  // Serialize commands per socket behind a transaction-pooling proxy.
+  const config={
+    max, max_pipeline:1, idle_timeout:20, max_lifetime:300, prepare:false, fetch_types:false, connect_timeout:10,
     ssl:databaseTLS(host),
     types:{integer64:{to:20,from:[20,1700],serialize:String,parse:(value:string)=>{
       const number=Number(value);
       if(!Number.isSafeInteger(number))throw new RangeError('Integer outside safe range');
       return number;
     }}}
-  });
+  };
+  return postgres(url,config);
 }
 
 type Client=Pick<ReturnType<typeof connect>,'unsafe'>;
 type Value=string|number|boolean|null;
+type Result<T>={results:T[];meta:{changes:number}};
+type Execute=<T>(query:string,values:Value[],transaction?:Client)=>Promise<Result<T>>;
+export class DatabaseTimeoutError extends Error {
+  readonly code='FLOW_DATABASE_TIMEOUT';
+  constructor(){super('The database request timed out. Retry shortly.');this.name='DatabaseTimeoutError';}
+}
 class Statement {
-  constructor(private client:Client, private query:string, private values:Value[]=[]){}
-  bind(...values:Value[]){return new Statement(this.client,this.query,values);}
-  async execute<T=Record<string,unknown>>(client:Client) {
+  constructor(private executor:Execute, private query:string, private values:Value[]=[]){}
+  bind(...values:Value[]){return new Statement(this.executor,this.query,values);}
+  async execute<T=Record<string,unknown>>(transaction?:Client) {
     // Only static SQL templates use ? markers. Values always travel separately.
     let count=0;
     const sql=this.query.replace(/\?/g,()=>'$'+(++count));
     if(count!==this.values.length)throw new Error('Incorrect SQL parameter count');
-    const rows=await client.unsafe(sql,this.values);
-    return {results:Array.from(rows) as T[],meta:{changes:rows.count}};
+    return this.executor<T>(sql,this.values,transaction);
   }
-  run(){return this.execute(this.client);}
-  all<T=Record<string,unknown>>(){return this.execute<T>(this.client);}
+  run(){return this.execute();}
+  all<T=Record<string,unknown>>(){return this.execute<T>();}
   async first<T=Record<string,unknown>>(column?:string):Promise<T|null>{
     const row=(await this.run()).results[0];
     return ((column?row?.[column]:row)??null) as T|null;
   }
 }
 
-export function database(url:string,max=1){
-  const sql=connect(url,max);
+export function database(url:string,max=1,options:{queryTimeoutMs?:number;transactionTimeoutMs?:number}={}){
+  let sql=connect(url,max),closed=false;
+  const queryTimeout=options.queryTimeoutMs??8000,transactionTimeout=options.transactionTimeoutMs??20000;
+  async function bounded<T>(work:PromiseLike<T>,owner:ReturnType<typeof connect>,timeout:number):Promise<T>{
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    try{
+      return await Promise.race([work,new Promise<never>((_,reject)=>{
+        timer=setTimeout(()=>{
+          reject(new DatabaseTimeoutError());
+          // A canceled HTTP request does not release a stalled driver socket.
+          // Retire only this application's pool and lazily reconnect. Existing
+          // transactions roll back when their sockets close.
+          if(!closed&&sql===owner){
+            sql=connect(url,max);
+            void owner.end({timeout:0}).catch(()=>{});
+          }
+        },timeout);
+      })]);
+    }finally{clearTimeout(timer);}
+  }
+  const execute:Execute=async<T>(query:string,values:Value[],transaction?:Client)=>{
+    const owner=sql;
+    const operation=(transaction??owner).unsafe(query,values);
+    const rows=transaction?await operation:await bounded(operation,owner,queryTimeout);
+    return {results:Array.from(rows) as T[],meta:{changes:rows.count}};
+  };
   return {
-    prepare:(query:string)=>new Statement(sql,query),
-    batch:(statements:Statement[])=>sql.begin(async tx=>{
+    prepare:(query:string)=>new Statement(execute,query),
+    batch:(statements:Statement[])=>{
+      const owner=sql;
+      return bounded(owner.begin(async tx=>{
       const results=[];
       for(const statement of statements)results.push(await statement.execute(tx));
       return results;
-    }),
-    close:()=>sql.end({timeout:5})
+      }),owner,transactionTimeout);
+    },
+    close:()=>{closed=true;return sql.end({timeout:1});}
   };
 }

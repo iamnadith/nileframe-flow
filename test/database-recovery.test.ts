@@ -1,0 +1,98 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {setTimeout as delay} from 'node:timers/promises';
+import {connect,database,DatabaseTimeoutError} from '../src/server/database';
+
+test('database deadlines recover an isolated pool without terminating server backends',async t=>{
+  assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to an isolated PostgreSQL database.');
+  const url=new URL(process.env.TEST_DATABASE_URL),admin=connect(url.href);
+  const schema='recovery_'+crypto.randomUUID().replaceAll('-','');
+  await admin`CREATE SCHEMA ${admin(schema)}`;
+  url.searchParams.set('search_path',schema);
+  const control=connect(url.href,2),connections:ReturnType<typeof database>[]=[];
+  let locked=false;
+  await control.unsafe('CREATE TABLE locked_fixture(id integer PRIMARY KEY)');
+  await control.unsafe('INSERT INTO locked_fixture VALUES(1)');
+  await control.unsafe('CREATE TABLE writes_fixture(id integer PRIMARY KEY)');
+  const blocker=await control.reserve();
+  async function lock(){
+    assert.equal(locked,false);await blocker.unsafe('BEGIN');
+    await blocker.unsafe('LOCK TABLE locked_fixture IN ACCESS EXCLUSIVE MODE');locked=true;
+  }
+  async function unlock(){if(locked){await blocker.unsafe('ROLLBACK');locked=false;}}
+  async function stillLocked(){
+    const [result]=await admin`SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+      JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=${schema} AND c.relname='locked_fixture'
+      AND l.mode='AccessExclusiveLock' AND l.granted) AS locked`;
+    assert.equal(result.locked,true,'The independent lock must remain held during pool recovery');
+  }
+  function create(queryTimeoutMs=150,transactionTimeoutMs=300){
+    const db=database(url.href,1,{queryTimeoutMs,transactionTimeoutMs});connections.push(db);return db;
+  }
+  const isTimeout=(error:unknown)=>{
+    assert.ok(error instanceof DatabaseTimeoutError);
+    assert.equal((error as DatabaseTimeoutError&{code:string}).code,'FLOW_DATABASE_TIMEOUT');return true;
+  };
+  t.after(async()=>{
+    await unlock();await Promise.all(connections.map(db=>db.close()));
+    blocker.release();await control.end();
+    await admin`DROP SCHEMA ${admin(schema)} CASCADE`;await admin.end();
+  });
+  await t.test('a timed-out query rotates the pool and fresh requests succeed while the original lock remains',async()=>{
+    const db=create();
+    const originalPid=await db.prepare('SELECT pg_backend_pid() AS pid').first<number>('pid');
+    const prepared=db.prepare('SELECT 1 AS value');
+    await lock();
+    try{
+      const started=performance.now();
+      await assert.rejects(db.prepare('SELECT id FROM locked_fixture').all(),isTimeout);
+      assert.ok(performance.now()-started<1200,'The request must fail within a bounded deadline');
+      await stillLocked();
+      const replacementPid=await db.prepare('SELECT pg_backend_pid() AS pid').first<number>('pid');
+      assert.notEqual(replacementPid,originalPid,'The poisoned connection must not be reused');
+      assert.equal(await prepared.first('value'),1,'Statements created before rotation must use the current pool');
+      assert.equal(await db.prepare('SELECT CAST(? AS integer) AS value').bind(42).first('value'),42);
+      await stillLocked();
+    }finally{await unlock();}
+  });
+  await t.test('requests queued behind a stuck maximum-one connection all settle within their own deadlines',async()=>{
+    const db=create();await db.prepare('SELECT 1').run();await lock();
+    try{
+      const started=performance.now();
+      const results=await Promise.allSettled(Array.from({length:8},()=>db.prepare('SELECT id FROM locked_fixture').all()));
+      assert.ok(performance.now()-started<1600,'Queued requests cannot inherit an unbounded connection wait');
+      assert.equal(results.length,8);
+      for(const result of results){assert.equal(result.status,'rejected');if(result.status==='rejected')isTimeout(result.reason);}
+      await stillLocked();
+      assert.equal(await db.prepare('SELECT 1 AS value').first('value'),1,'The replacement pool must remain usable after competing timeouts');
+      await stillLocked();
+    }finally{await unlock();}
+  });
+  await t.test('a batch deadline closes its transaction and rolls back writes made before the blocked statement',async()=>{
+    const db=create(150,300);await db.prepare('SELECT 1').run();await lock();
+    const started=performance.now();
+    try{
+      await assert.rejects(db.batch([
+        db.prepare('INSERT INTO writes_fixture VALUES(?)').bind(7),
+        db.prepare('SELECT id FROM locked_fixture'),
+        db.prepare('INSERT INTO writes_fixture VALUES(?)').bind(8),
+      ]),isTimeout);
+      assert.ok(performance.now()-started<1600,'The whole transaction has a bounded deadline');
+      await stillLocked();
+      assert.equal(await db.prepare('SELECT 1 AS value').first('value'),1,'A batch timeout must not poison future work');
+      assert.equal((await control.unsafe('SELECT count(*)::integer AS n FROM writes_fixture'))[0].n,0);
+    }finally{await unlock();}
+    // Let the blocked backend observe its closed client socket after the
+    // independent fixture lock is released. No backend termination is used.
+    for(let attempt=0;attempt<40;attempt++){
+      const [row]=await admin`SELECT count(*)::integer AS n FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+        JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=${schema} AND c.relname='writes_fixture'
+        AND l.mode='RowExclusiveLock' AND l.granted`;
+      if(row.n===0)break;
+      assert.ok(attempt<39,'The timed-out transaction must eventually release its write lock');
+      await delay(25);
+    }
+    assert.equal((await control.unsafe('SELECT count(*)::integer AS n FROM writes_fixture'))[0].n,0,'Neither pre-timeout nor later batch writes may commit');
+    assert.equal(await db.prepare('INSERT INTO writes_fixture VALUES(?) RETURNING id').bind(9).first('id'),9);
+  });
+});
