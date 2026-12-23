@@ -15,10 +15,11 @@ export async function maintain(env: Env) {
       AND ((t.next_retry_at>0 AND t.next_retry_at<=?) OR (t.next_retry_at=0 AND t.status='review'))
       AND (t.status IN ('lookup_failed','no_match') OR (t.status='review'
         AND (j.metadata_version=0 OR j.metadata::jsonb->>'referenceOnly'='true' OR j.metadata::jsonb->>'automatic'='true')
-        AND coalesce(j.metadata::jsonb#>>'{projectData,presentation,formatVersion}','') NOT IN ('2','3','4'))
+        AND coalesce(j.metadata::jsonb#>>'{projectData,presentation,formatVersion}','') NOT IN ('5'))
       OR (t.status='approved' AND j.metadata::jsonb->>'automatic'='true'
-        AND CASE WHEN jsonb_typeof(j.metadata::jsonb#>'{projectData,presentation,untranslatedFields}')='array'
-          THEN jsonb_array_length(j.metadata::jsonb#>'{projectData,presentation,untranslatedFields}') ELSE 0 END>0))`).bind(now()),
+        AND (coalesce(j.metadata::jsonb#>>'{projectData,presentation,formatVersion}','')<>'5'
+          OR CASE WHEN jsonb_typeof(j.metadata::jsonb#>'{projectData,presentation,untranslatedFields}')='array'
+          THEN jsonb_array_length(j.metadata::jsonb#>'{projectData,presentation,untranslatedFields}') ELSE 0 END>0)))`).bind(now()),
     env.DB.prepare("UPDATE source_pages SET status='failed',error='The listing worker stopped. Reload this page to retry.',claim_hash=NULL WHERE status='running' AND lease_until<? AND attempts>=3").bind(now()),
     env.DB.prepare("UPDATE jobs SET status='failed',error='The retry limit was reached.' WHERE status='queued' AND attempts>=max_attempts"),
     env.DB.prepare("UPDATE jobs SET status=CASE status WHEN 'cancel_requested' THEN 'cancelled' WHEN 'pause_requested' THEN 'paused' ELSE 'failed' END,error='The worker lease expired.',claim_hash=NULL WHERE lease_until<? AND (status IN ('cancel_requested','pause_requested') OR (status='running' AND attempts>=max_attempts))").bind(now()),

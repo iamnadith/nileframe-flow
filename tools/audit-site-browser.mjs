@@ -129,11 +129,11 @@ try{
   assert.equal(new Set(created.map(job=>job.asset_id)).size,2);
   assert.equal(new Set(created.map(job=>job.upload_id)).size,2);
   for(const job of created){assert.equal(job.reference_code,'ABC-001');assert.equal(job.panel_id,panel.id);assert.equal(job.quality,'720');}
-  await page.getByRole('tab',{name:/^Transfer queue/}).waitFor();
-  assert.equal(await page.getByRole('tab',{name:/^Transfer queue/}).getAttribute('aria-selected'),'true');
-  const queuePanel=page.getByRole('tabpanel',{name:/^Transfer queue/});
-  await queuePanel.getByText('All transfers',{exact:true}).waitFor();
-  for(const item of [alpha,gamma])await queuePanel.getByText(item.title,{exact:true}).waitFor();
+  await page.getByRole('tab',{name:/^Transfers/}).waitFor();
+  assert.equal(await page.getByRole('tab',{name:/^Transfers/}).getAttribute('aria-selected'),'true');
+  const queuePanel=page.getByRole('tabpanel',{name:/^Transfers/});
+  await queuePanel.getByRole('heading',{name:'Transfer queue',exact:true}).waitFor();
+  for(const item of [alpha,gamma])await queuePanel.getByText(item.title,{exact:true}).filter({visible:true}).waitFor();
   const selection={panelId:panel.id,quality:'720',items:[
     {pageId:first.id,videoId:first.items.find(item=>item.url===alpha.url).id},
     {pageId:second.id,videoId:second.items.find(item=>item.url===gamma.url).id},

@@ -27,7 +27,7 @@ test('metadata library preserves provider identity and exact media tracing',asyn
   const get=async(path:string)=>{
     const response=await app.request('http://fixture/api'+path,{},env);
     assert.equal(response.status,200,await response.clone().text());
-    return response.json() as Promise<any>;
+    return response.json();
   };
   await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.example.test','subject','Fixture','{}',0)").run();
   await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Fixture panel','https://panel.example.test',?,'admin')").bind(crypto.randomUUID()).run();
@@ -57,11 +57,19 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     assert.equal(detail.movie.projectData.releaseDate,'2026-01-01');
     assert.equal(detail.assets.length,1);
     assert.deepEqual([detail.assets[0].jobId,detail.assets[0].assetId,detail.assets[0].uploadId],[first.id,first.asset,first.upload]);
-    const actors=detail.entities.filter((e:any)=>e.kind==='performer');
+    const actors=detail.entities.filter((e:Record<string,unknown>)=>e.kind==='performer');
     assert.equal(actors.length,2);assert.notEqual(actors[0].id,actors[1].id);
-    assert.ok(detail.entities.some((e:any)=>e.kind==='studio'&&e.provider==='r18dev'));
+    assert.ok(detail.entities.some((e:Record<string,unknown>)=>e.kind==='studio'&&e.provider==='r18dev'));
     assert.equal(detail.movie.performers.length,2);
     assert.equal(detail.movie.studio.name,'Example Studio');
+  });
+  await t.test('verified cast mapping displays one credit while retaining every provider identity',async()=>{
+    const entry=await job('GROUPED-001',{...modern,projectData:{...modern.projectData,entities:modern.projectData.entities.filter(entity=>entity.kind==='performer').map(entity=>({...entity,sourceId:'grouped-101'})),cast:[{name:'English Name',sources:[{provider:'javbus',sourceId:'grouped-101'},{provider:'javdb',sourceId:'grouped-101'}]}]}});
+    await indexMetadata(env,entry.id);
+    const detail=await get('/library/movies/GROUPED-001');
+    assert.equal(detail.movie.performers.length,1);
+    assert.equal(detail.movie.performers[0].identities.length,2);
+    assert.equal(detail.entities.filter((entity:Record<string,unknown>)=>entity.kind==='performer').length,2);
   });
   await t.test('backfilling old text cannot overwrite a newer English movie or entity',async()=>{
     const old=await job('ABC-001',{patch:{title:'\u53e4\u3044\u984c\u540d',performers:['\u53e4\u3044\u540d\u524d','English Name']},projectData:{entities:[{...performer,name:'\u53e4\u3044\u540d\u524d'},
@@ -70,12 +78,12 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     const detail=await get('/library/movies/abc_001');
     assert.equal(detail.movie.title,'English release title');
     assert.equal(detail.assets.length,2);assert.equal(detail.movie.assetCount,2);
-    assert.equal(detail.entities.filter((e:any)=>e.kind==='performer').length,3);
-    const stableActor=detail.entities.find((e:any)=>e.provider==='javbus'&&e.sourceId==='actor-101');
+    assert.equal(detail.entities.filter((e:Record<string,unknown>)=>e.kind==='performer').length,3);
+    const stableActor=detail.entities.find((e:Record<string,unknown>)=>e.provider==='javbus'&&e.sourceId==='actor-101');
     assert.equal(stableActor.name,'English Name');
     assert.ok(stableActor.aliases.includes('\u53e4\u3044\u540d\u524d'));
     const found=await get('/library?q='+encodeURIComponent('\u53e4\u3044\u540d\u524d')+'&kind=performer');
-    assert.ok(found.entities.some((e:any)=>e.id===stableActor.id));
+    assert.ok(found.entities.some((e:Record<string,unknown>)=>e.id===stableActor.id));
     const related=await get('/library/entities/'+stableActor.id);
     assert.equal(related.movies.length,1);assert.equal(related.assets.length,2);
   });
@@ -110,11 +118,11 @@ test('metadata library preserves provider identity and exact media tracing',asyn
   await t.test('media IDs are live and a changed approval hides old relationships until reindexed',async()=>{
     await db.prepare('UPDATE jobs SET media_id=? WHERE id=?').bind('registered-media-id',first.id).run();
     let detail=await get('/library/movies/ABC-001');
-    assert.equal(detail.assets.find((a:any)=>a.jobId===first.id).mediaId,'registered-media-id');
+    assert.equal(detail.assets.find((a:Record<string,unknown>)=>a.jobId===first.id).mediaId,'registered-media-id');
     const next={...modern,patch:{...modern.patch,referenceCode:'NEW-001'}};
     await db.prepare('UPDATE jobs SET reference_code=?,metadata=?,metadata_version=2 WHERE id=?').bind('NEW-001',JSON.stringify(next),first.id).run();
     detail=await get('/library/movies/ABC-001');
-    assert.ok(!detail.assets.some((a:any)=>a.jobId===first.id));
+    assert.ok(!detail.assets.some((a:Record<string,unknown>)=>a.jobId===first.id));
     await indexMetadata(env,first.id);
     detail=await get('/library/movies/NEW-001');
     assert.deepEqual([detail.assets[0].assetId,detail.assets[0].uploadId,detail.assets[0].mediaId],[first.asset,first.upload,'registered-media-id']);
@@ -132,7 +140,7 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     assert.equal(summary.failed,1);assert.ok(summary.indexed>=1);
     const recovery=await indexPendingMetadata(env);assert.equal(recovery.failed,0);assert.ok(recovery.indexed>=1);
     const filtered=await get('/library?kind=studio&q=Example');
-    assert.ok(filtered.entities.every((e:any)=>e.kind==='studio'));
+    assert.ok(filtered.entities.every((e:Record<string,unknown>)=>e.kind==='studio'));
     assert.ok(filtered.counts.assets>=5);
     assert.equal((await app.request('http://fixture/api/library?kind=unknown',{},env)).status,400);
   });
@@ -141,9 +149,9 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     await db.prepare('UPDATE jobs SET metadata=?,metadata_version=3 WHERE id=?').bind(JSON.stringify(next),first.id).run();
     await indexMetadata(env,first.id);
     const detail=await get('/library/movies/NEW-001');
-    assert.equal(detail.entities.filter((entity:any)=>entity.kind==='performer').length,0);
+    assert.equal(detail.entities.filter((entity:Record<string,unknown>)=>entity.kind==='performer').length,0);
     assert.deepEqual(detail.movie.performers,[]);
-    assert.ok(detail.entities.some((entity:any)=>entity.kind==='studio'));
+    assert.ok(detail.entities.some((entity:Record<string,unknown>)=>entity.kind==='studio'));
     const mismatch=await job('MISMATCH-001',{patch:{title:'Fixture',referenceCode:'MISMATCH-001'}});
     await db.prepare('UPDATE jobs SET reference_code=? WHERE id=?').bind('DIFFERENT-001',mismatch.id).run();
     assert.deepEqual(await indexMetadata(env,mismatch.id),{indexed:false});
@@ -199,7 +207,7 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     assert.equal(project.sourceTitle,'Source fixture title');assert.equal(project.titleTranslationStatus,'not-declared');
     assert.equal(project.performerLookups.length,1);assert.equal(project.performerLookups[0].name,'English Name');
     assert.equal(project.performerLookups[0].sourceUrl,'https://javtrailers.com/casts/fixture-profile');
-    const sourced=detail.entities.find((entity:any)=>entity.sourceId===performer.sourceId);
+    const sourced=detail.entities.find((entity:Record<string,unknown>)=>entity.sourceId===performer.sourceId);
     assert.equal(sourced.nameProvenance.sourceUrl,'https://javtrailers.com/casts/fixture-profile');
     const profile=await get('/library/entities/'+sourced.id);
     assert.equal(profile.entity.nameProvenance.sourceId,'fixture-profile');
@@ -225,7 +233,7 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     assert.equal(project.cast[0].nameProvenance.sourceUrl,'https://javtrailers.com/casts/profile-zero');
     assert.equal(project.presentation.original.performers.length,128);
     assert.equal(project.titleCleanup.originalTitle,'A sample film - Actor Number 0');
-    assert.equal(detail.entities.filter((entity:any)=>entity.kind==='performer').length,128);
+    assert.equal(detail.entities.filter((entity:Record<string,unknown>)=>entity.kind==='performer').length,128);
     assert.equal(detail.movie.patch.caption,'Source caption.');assert.equal(detail.movie.patch.semanticDescription,'Source description.');
   });
   await t.test('legacy code titles repair to factual source data without treating a product bundle as the video title',async()=>{

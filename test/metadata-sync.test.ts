@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
 import {app} from '../src/server/index';
+import {maintain} from '../src/server/maintenance';
 import {connect,database,DatabaseTimeoutError} from '../src/server/database';
 import {digest,now,seal} from '../src/server/security';
 import type {Env,Job} from '../src/server/types';
@@ -310,23 +311,39 @@ test('registered metadata recovers uncertain acknowledgements without crossing a
     assert.ok(metadata.projectData.presentation.untranslatedFields.includes('performers'));
     assert.equal(job.asset_id,f.claim.asset_id);assert.equal(job.upload_id,f.claim.upload_id);assert.equal(job.media_id,f.claim.media_id);
   });
-  await t.test('an older automatic worker result cannot downgrade a verified v4 cast record',async()=>{
+  for(const [version,older] of [[4,3],[5,4]])await t.test(`an older automatic worker result cannot downgrade a verified v${version} cast record`,async()=>{
     const f=await fixture(),taskId=crypto.randomUUID();
     const source={provider:'javtrailers',sourceId:'current-actor',sourceUrl:'https://javtrailers.com/casts/current-actor'};
     const cast=[{name:'Current Performer',originalNames:['Current original'],aliases:[],englishAvailable:true,sources:[source]}];
     const current={...f.metadata,patch:{...f.metadata.patch,title:'Current v4 title',performers:['Current Performer']},
-      projectData:{...f.projectData,cast,entities:[{kind:'performer',...source,name:'Current Performer'}]}};
+      projectData:{...f.projectData,presentation:{language:'en',formatVersion:version},cast,entities:[{kind:'performer',...source,name:'Current Performer'}]}};
     await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify(current),f.id).run();
     await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,created_at) VALUES(?,?,'queued',?)").bind(taskId,f.id,now()).run();
     const {task}=await expect(await call('/metadata/claim',{}),200);
     const patch={referenceCode:'SYNC-001',title:'Outdated v3 title',performers:['Different old performer'],tags:['Old Tag']};
     const candidate={provider:'javtrailers',referenceCode:'SYNC-001',patch,provenance:Object.fromEntries(Object.keys(patch).map(key=>[key,f.metadata.provenance.tags])),
-      projectData:{presentation:{language:'en',formatVersion:3,untranslatedFields:[]},entities:[{kind:'performer',provider:'javtrailers',sourceId:'old-actor',name:'Different old performer'}]}};
+      projectData:{presentation:{language:'en',formatVersion:older,untranslatedFields:[]},entities:[{kind:'performer',provider:'javtrailers',sourceId:'old-actor',name:'Different old performer'}]}};
     const result=await expect(await call('/metadata/'+taskId+'/result',{claimToken:task.claimToken,candidates:[candidate]}),200);assert.equal(result.autoApproved,true);
     const job=await read(f.id),metadata=JSON.parse(job.metadata);
-    assert.equal(metadata.projectData.presentation.formatVersion,4);assert.equal(metadata.patch.title,'Current v4 title');assert.deepEqual(metadata.patch.performers,['Current Performer']);
+    assert.equal(metadata.projectData.presentation.formatVersion,version);assert.equal(metadata.patch.title,'Current v4 title');assert.deepEqual(metadata.patch.performers,['Current Performer']);
     assert.deepEqual(metadata.projectData.cast,cast);assert.deepEqual(metadata.projectData.entities.map((entry:{sourceId:string})=>entry.sourceId),['current-actor']);
     assert.equal(job.asset_id,f.claim.asset_id);assert.equal(job.upload_id,f.claim.upload_id);assert.equal(job.media_id,f.claim.media_id);
+  });
+  await t.test('format-5 refresh migration preserves manual records and live metadata claims',async()=>{
+    const automatic=await fixture(),manual=await fixture(),active=await fixture();
+    await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify({...manual.metadata,automatic:false}),manual.id).run();
+    await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,claim_hash,lease_until,created_at) VALUES(?,?,'running','live-claim',?,?)")
+      .bind(crypto.randomUUID(),active.id,now()+90,now()).run();
+    const sql=await readFile(new URL('../migrations/0014_metadata_identity_and_titles.sql',import.meta.url),'utf8');
+    await migration.unsafe(sql).simple();
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(automatic.id).first('status'),'queued');
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(manual.id).first('status'),null);
+    assert.equal(await db.prepare('SELECT claim_hash FROM metadata_tasks WHERE job_id=?').bind(active.id).first('claim_hash'),'live-claim');
+    await db.prepare("UPDATE metadata_tasks SET status='approved' WHERE job_id=?").bind(automatic.id).run();
+    await db.prepare('UPDATE metadata_tasks SET next_retry_at=?,attempts=1 WHERE job_id=?').bind(now()-1,automatic.id).run();
+    await db.prepare('UPDATE pool_lock SET maintained_at=0 WHERE id=1').run();
+    await maintain(env);
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(automatic.id).first('status'),'queued');
   });
   await t.test('wrong asset, upload, media and revision acknowledgments leave the registration unchanged',async()=>{
     const f=await fixture(),original=globalThis.fetch;

@@ -128,13 +128,17 @@ function projectRecord(project:Record<string,unknown>){
     const cleanup=project.titleCleanup as Record<string,unknown>;
     output.titleCleanup={originalTitle:text(cleanup.originalTitle),method:text(cleanup.method,100),removedNames:Array.isArray(cleanup.removedNames)?cleanup.removedNames.filter((value):value is string=>typeof value==='string').slice(0,128).map(value=>text(value,80)):[]};
   }
+  if(project.titleDisplay&&typeof project.titleDisplay==='object'&&!Array.isArray(project.titleDisplay)){
+    const display=project.titleDisplay as Record<string,unknown>;
+    if(display.method==='source-excerpt')output.titleDisplay={method:'source-excerpt',fullTitle:text(display.fullTitle,1000),maxLength:120};
+  }
   if(project.providerData&&typeof project.providerData==='object'&&!Array.isArray(project.providerData)){
     output.providerData=Object.fromEntries(Object.entries(project.providerData).filter(([provider])=>providers.includes(provider as typeof providers[number])).slice(0,8)
       .map(([provider,value])=>[provider,value&&typeof value==='object'&&!Array.isArray(value)?Object.fromEntries(projectFields.filter(key=>key in value).map(key=>[key,boundedValue((value as Record<string,unknown>)[key])])):{}]));
   }
   return output;
 }
-function entityResponse(entity:Record<string,unknown>){
+function entityResponse(entity:Record<string,unknown>):Record<string,unknown>&{name:string;englishAvailable:boolean;displayLanguage:string}{
   const {_displayPriority:priority,...value}=entity;
   const name=text(value.name),original=text(value.originalName),kind=text(value.kind),sourceId=text(value.sourceId),id=text(value.id);
   const prefix=kind[0]?.toUpperCase()+kind.slice(1)+' ';
@@ -148,7 +152,25 @@ function movieResponse(movie:Record<string,unknown>){
   const title=factualTitle(movie.title,text(movie.referenceCode),project,_sourceTitle);
   const presentation=project.presentation as {untranslatedFields?:unknown[]}|undefined;
   const englishTitleAvailable=!!title&&!nonLatin(title)&&!presentation?.untranslatedFields?.includes('title');
-  return {...value,title,titleAvailable:!!title,englishTitleAvailable,titleLanguage:!title?null:nonLatin(title)?'original':'en',performers:Array.isArray(movie.performers)?movie.performers.map(entity=>entityResponse(entity)):[],
+  const performers=Array.isArray(movie.performers)?movie.performers.map(entity=>entityResponse(entity)):[];
+  // Provider rows remain independently addressable. Only a verified full-cast
+  // source mapping can combine them into a single displayed movie credit.
+  const used=new Set<string>(),credits:Record<string,unknown>[]=[];
+  const sourceIndex=new Map(performers.map(entity=>[JSON.stringify([entity.provider,entity.sourceId]),entity]));
+  if(Array.isArray(project.cast))for(const person of project.cast){
+    if(!person||typeof person!=='object'||!Array.isArray(person.sources)||!text(person.name))continue;
+    const matched=new Set<string>();
+    const matches:Record<string,unknown>[]=person.sources.flatMap((source:Record<string,unknown>)=>{
+      const entity=sourceIndex.get(JSON.stringify([source?.provider,source?.sourceId]));
+      if(!entity||matched.has(String(entity.id)))return [];
+      matched.add(String(entity.id));return [entity];
+    });
+    if(!matches.length||matches.some(entity=>used.has(String(entity.id))))continue;
+    for(const entity of matches)used.add(String(entity.id));
+    credits.push({...matches[0],name:text(person.name),identities:matches});
+  }
+  credits.push(...performers.filter(entity=>!used.has(String(entity.id))));
+  return {...value,title,titleAvailable:!!title,englishTitleAvailable,titleLanguage:!title?null:nonLatin(title)?'original':'en',performers:credits,
     ...(movie.studio&&typeof movie.studio==='object'?{studio:entityResponse(movie.studio as Record<string,unknown>)}:{})};
 }
 function entityWithNameSource(entity:Record<string,unknown>,projects:unknown[]){

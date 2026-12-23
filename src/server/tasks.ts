@@ -19,7 +19,7 @@ function verifiedCandidate(value:z.infer<typeof candidate>,referenceCode:string)
   const provider=value.provider.trim().toLowerCase();
   const providers:Record<string,string[]>={javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
   const presentation=value.projectData.presentation as {language?:string;formatVersion?:number;untranslatedFields?:unknown}|undefined;
-  if(presentation?.language!=='en'||![2,3,4].includes(presentation.formatVersion??0))return false;
+  if(presentation?.language!=='en'||![2,3,4,5].includes(presentation.formatVersion??0))return false;
   // Proper names retain their verified native spelling when no authoritative
   // Romanized alias exists. Narrative and taxonomy fields still use English.
   const english={...value.patch};delete english.performers;delete english.studio;
@@ -50,7 +50,7 @@ function preserveVerifiedEnglish(incoming:z.infer<typeof candidate>,saved:string
   const nextDisplay=incoming.projectData.presentation as Record<string,unknown>;
   // Old finite runners can finish after an installation upgrade. Their legacy
   // record must not replace a verified full-cast record from the newer pipeline.
-  if(Number(display.formatVersion)>=4&&Number(nextDisplay.formatVersion)<4)return prior;
+  if(Number(display.formatVersion)>=4&&Number(nextDisplay.formatVersion)<Math.min(5,Number(display.formatVersion)))return prior;
   const currentFullCast=Number(nextDisplay.formatVersion)>=4&&Array.isArray(incoming.projectData.cast)&&incoming.projectData.cast.length>0;
   const missing=new Set(Array.isArray(nextDisplay.untranslatedFields)?nextDisplay.untranslatedFields:[]);
   const priorMissing=new Set(Array.isArray(display.untranslatedFields)?display.untranslatedFields:[]);

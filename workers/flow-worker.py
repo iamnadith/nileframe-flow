@@ -153,7 +153,7 @@ def javbus_metadata(code, html=None, source_url=None):
     performers = list(dict.fromkeys(bounded_text(e.get_text(' ', strip=True), 80) for e in soup.select('.star-name a, a.avatar-box span') if e.get_text(' ', strip=True)))
     tags = list(dict.fromkeys(bounded_text(e.get_text(' ', strip=True), 80) for e in info.select('.genre a') if e.get_text(' ', strip=True)))[:24]
     studio = next((fields[k] for k in ['製作商', '制作商', 'studio'] if fields.get(k)), '')
-    patch = {'referenceCode': returned, 'title': bounded_text(title.get_text(' ', strip=True), 255)}
+    patch = {'referenceCode': returned, 'title': bounded_text(title.get_text(' ', strip=True), 1000)}
     if performers:
         patch['performers'] = performers
     if tags:
@@ -207,7 +207,7 @@ def javdb_metadata(code, html=None, source_url=None):
     heading = soup.select_one('.current-title') or soup.select_one('h2.title')
     if not heading or not heading.get_text(' ', strip=True):
         raise ValueError('The provider returned no title')
-    patch = {'referenceCode': returned, 'title': bounded_text(heading.get_text(' ', strip=True), 255)}
+    patch = {'referenceCode': returned, 'title': bounded_text(heading.get_text(' ', strip=True), 1000)}
     studio = field('片商', 'studio', 'maker')
     if studio:
         patch['studio'] = bounded_text(studio.get_text(' ', strip=True), 255)
@@ -297,7 +297,7 @@ def javlibrary_metadata(code, html=None, source_url=None):
     if not heading:raise ValueError('The provider returned no title')
     title=heading.get_text(' ',strip=True).removesuffix(' - JAVLibrary').strip()
     title=re.sub(r'^\[?'+re.escape(returned)+r'\]?(?:\s*[-:]\s*|\s+)','',title,flags=re.I).strip()
-    patch={'referenceCode':returned,'title':bounded_text(title,255)}
+    patch={'referenceCode':returned,'title':bounded_text(title,1000)}
     original={'title':title,'performers':[],'studio':'','categories':[],'tags':[]}
     project={'referenceCode':returned,'locale':'en','original':original,'entities':[]}
     def entity(kind,anchor,name=None,aliases=None):
@@ -409,7 +409,7 @@ def r18dev_metadata(code, lookup=None, detail=None):
     official=bool(detail.get('title_en')) and detail.get('title_en_is_machine_translation') is False and latin_text(detail['title_en'])
     actual_title=detail.get('title_en') if official else detail.get('title_ja')
     if isinstance(actual_title,str) and actual_title.strip() and actual_title.strip().upper()!=code.upper():
-        patch['title']=bounded_text(actual_title,255)
+        patch['title']=bounded_text(actual_title,1000)
     if detail.get('maker_name_en') or detail.get('maker_name_ja'):patch['studio']=bounded_text(detail.get('maker_name_en') or detail['maker_name_ja'],255)
     entities=[]
     for kind,records in [('performer',(detail.get('actresses') or [])+(detail.get('actors') or [])),
@@ -501,7 +501,7 @@ def libredmm_metadata(code,payload=None):
     title=movie.get('title')
     if not isinstance(title,str) or not title.strip() or normalized(title)==requested:
         raise ValueError('The provider returned no title')
-    patch={'referenceCode':requested,'title':bounded_text(title,255)}
+    patch={'referenceCode':requested,'title':bounded_text(title,1000)}
     original={'title':title,'studio':'','performers':[],'tags':[],'categories':[]}
     project={'referenceCode':requested,'contentId':content,'locale':'ja','original':original,'entities':[],
              'preferredProduct':{'contentId':content,'service':bounded_text(primary.get('service',''),80),
@@ -610,16 +610,18 @@ def javtrailers_metadata(code, identity, soup=None, *, fetch_profiles=True):
     data={'referenceCode':requested,'contentId':content,'original':original,'entities':entities,'performerLookups':lookups,
           'englishTitleSource':'source-published','titleTranslationStatus':'not-declared',
           'identityProof':{'provider':'libredmm','sourceUrl':identity['provenance']['referenceCode']['sourceUrl'],'productUrl':product_url,'contentId':content}}
-    if isinstance(movie.get('title'),str) and movie['title'].strip() and movie['title'].upper()!=requested and not physical_edition_title(movie['title']):patch['title']=bounded_text(movie['title'],255)
+    if isinstance(movie.get('title'),str) and movie['title'].strip() and movie['title'].upper()!=requested and not physical_edition_title(movie['title']):patch['title']=bounded_text(movie['title'],1000)
     casts=movie.get('casts') or []
     if not isinstance(casts,list) or len(casts)>1024:raise ValueError('Invalid performer credits')
     names=[]
+    profile_requests=0
     for index,credit in enumerate(casts):
         if not isinstance(credit,dict):continue
         native=credit.get('jpName') or credit.get('name');name=credit.get('name');actor_source=source
         if not isinstance(native,str) or not native.strip():continue
         original['performers'].append(native)
-        if fetch_profiles and index<3:
+        if fetch_profiles and (index<3 or not latin_text(name)) and profile_requests<16:
+            profile_requests+=1
             try:
                 lookup=javtrailers_performer(credit);lookups.append(lookup);name=lookup['name'];actor_source=lookup['sourceUrl']
             except Exception:
@@ -670,7 +672,9 @@ def complete_cast(candidates, entities, ambiguous_names):
     native_ids={}
     for entity in performers:
         native=entity.get('originalName') or entity['name'];identity=dmm_id(entity)
-        if identity:native_ids.setdefault(name_key(native),set()).add(identity)
+        if identity:
+            for value in [native,entity['name'],*entity.get('aliases',[])]:
+                if isinstance(value,str) and value.strip():native_ids.setdefault(name_key(value),set()).add(identity)
     ambiguous={name_key(value) for value in ambiguous_names}
     ambiguous.update(native for native,ids in native_ids.items() if len(ids)>1)
     proofs={candidate['provider']:candidate.get('provenance',{}).get('performers') or candidate.get('provenance',{}).get('referenceCode') for candidate in candidates}
@@ -691,8 +695,9 @@ def complete_cast(candidates, entities, ambiguous_names):
             if isinstance(value,str):own_names.setdefault(provider,set()).add(name_key(value))
     for entity in performers:
         native=entity.get('originalName') or entity['name'];native_key=name_key(native);identity=dmm_id(entity)
+        alias_ids=set().union(*(native_ids.get(name_key(value),set()) for value in [native,entity['name'],*entity.get('aliases',[])] if isinstance(value,str) and name_key(value) not in ambiguous))
         if identity:key=('dmm',identity)
-        elif native_key not in ambiguous and len(native_ids.get(native_key,()))==1:key=('dmm',next(iter(native_ids[native_key])))
+        elif native_key not in ambiguous and len(alias_ids)==1:key=('dmm',next(iter(alias_ids)))
         elif native_key not in ambiguous:key=('native',native_key)
         else:key=('source',entity['provider'],entity['sourceId'])
         add(key,entity['name'],native,entity.get('aliases',[]),entity['provider'],entity['sourceId'],entity)
@@ -735,7 +740,7 @@ def clean_cast_title(title, cast):
         cleaned=re.sub(r'[\[(]\s*[\])]', ' ',cleaned)
         cleaned=re.sub(r'\s*([|/;,])(?:\s*[|/;,])+\s*',' ',cleaned)
         cleaned=re.sub(r'\s+',' ',cleaned).strip(' \t\r\n-|/;,:()[]')
-    return bounded_text(cleaned,255),removed
+    return bounded_text(cleaned,1000),removed
 
 
 def english_metadata(code,candidates,source_title=None):
@@ -842,6 +847,18 @@ def english_metadata(code,candidates,source_title=None):
     for candidate,source in title_candidates:
         title,removed=clean_cast_title(source,cast)
         if not latin_text(title) or title.upper()==code.upper() or physical_edition_title(source):continue
+        # Preserve the complete source text; a compact display title is a
+        # labelled excerpt, never an invented translation or new movie title.
+        if len(title)>120:
+            full_title=title
+            excerpt=title[:117].rsplit(' ',1)[0].rstrip(' ,;:-')
+            if len(excerpt)<40:excerpt=title[:117]
+            title=excerpt+'…'
+            extras['titleDisplay']={'method':'source-excerpt','fullTitle':full_title,'maxLength':120}
+            if not patch.get('semanticDescription'):
+                description=source_text(source)
+                patch['semanticDescription']=description if latin_text(description) else source_text(full_title)
+                provenance['semanticDescription']=candidate['provenance']['title']
         patch['title']=title;provenance['title']=candidate['provenance']['title'];untranslated.discard('title')
         if removed:extras['titleCleanup']={'originalTitle':source,'removedNames':removed,'method':'verified-cast-names'}
         title_source=candidate.get('projectData',{})
@@ -873,7 +890,7 @@ def english_metadata(code,candidates,source_title=None):
         notes.append('The provider title may describe a physical edition. Review the release identity.')
     text=' '.join(str(v) for v in original.values())
     language='mixed' if re.search(r'[\u3040-\u30ff\u3400-\u9fff]',text) and re.search(r'[A-Za-z]{3}',text) else 'ja' if re.search(r'[\u3040-\u30ff]',text) else 'zh' if re.search(r'[\u3400-\u9fff]',text) else 'en'
-    presentation={'language':'en','formatVersion':4,'originalLanguage':language,'original':original,
+    presentation={'language':'en','formatVersion':5,'originalLanguage':language,'original':original,
                   'untranslatedFields':sorted(untranslated),'translatedFields':sorted(translated),'notes':notes}
     indexed_entities=sorted(entities.values(),key=lambda entity:entity['kind']!='performer')
     if len(indexed_entities)>1024:notes.append('Some non-cast provider entities exceeded the index limit. All source records remain available.')
@@ -1286,7 +1303,8 @@ class Worker:
                 # A replacement runner advances the generation on the same
                 # immutable binding before any further mutations.
                 receipt = self.panel(job, 'uploads', {'assetId': job['asset_id'], 'workId': job['id'], 'generation': job['generation'], 'sha256': job['sha256'], 'upload': spec})
-            self.checkpoint(job, 'uploaded', objectKey=receipt['objectKey'])
+            if STAGES.index(job.get('stage','queued')) <= STAGES.index('uploaded'):
+                self.checkpoint(job, 'uploaded', objectKey=receipt['objectKey'])
             if receipt['status'] != 'registered':
                 self.check_stop(cancel)
                 self.checkpoint(job, 'registering')
@@ -1294,7 +1312,8 @@ class Worker:
             media_id = receipt.get('mediaId')
             if not media_id or receipt['uploadId'] != upload_id or receipt['assetId'] != job['asset_id']:
                 raise RemoteError(409, 'registration_receipt_mismatch')
-            self.checkpoint(job, 'registered', mediaId=media_id, objectKey=receipt['objectKey'], metadataRevision=receipt['metadataRevision'])
+            if STAGES.index(job.get('stage','queued')) <= STAGES.index('registered'):
+                self.checkpoint(job, 'registered', mediaId=media_id, objectKey=receipt['objectKey'], metadataRevision=receipt['metadataRevision'])
             if (job.get('reference_code') or job.get('metadata_version')) and job.get('metadata_version', 0) != job.get('metadata_synced_version', -1):
                 self.api('/jobs/' + job['id'] + '/sync-metadata', self.binding(job))
             receipt = self.panel(job, 'uploads/' + upload_id)

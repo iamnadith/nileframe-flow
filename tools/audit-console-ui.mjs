@@ -106,6 +106,12 @@ try{
   await page.goto(origin+'/?view=overview');await page.getByRole('heading',{level:1,name:'Overview'}).waitFor();await page.keyboard.press('Control+k');const command=page.getByRole('dialog',{name:'Quick navigation'});await command.waitFor({state:'visible'});const commandInput=page.locator('[data-slot="command-input"]');await commandInput.fill('Connections');await page.getByRole('option',{name:/Connections/}).click();assert.equal(new URL(page.url()).searchParams.get('view'),'connections');await page.goBack();await page.getByRole('heading',{level:1,name:'Overview'}).waitFor();await page.keyboard.press('Control+k');await command.waitFor({state:'visible'});await page.keyboard.press('Escape');
   await page.setViewportSize({width:390,height:844});await page.goto(origin+'/?view=overview');await page.locator('[data-sidebar="trigger"]').click();await page.getByRole('link',{name:'Workers',exact:true}).click();await page.getByRole('heading',{level:1,name:'Workers'}).waitFor();assert.equal(new URL(page.url()).searchParams.get('view'),'workers');await page.locator('[data-sidebar="sidebar"]').waitFor({state:'detached'});
   await page.getByRole('button',{name:'New transfer',exact:true}).click();const transfer=page.getByRole('dialog');await transfer.getByLabel('Video URL',{exact:true}).waitFor();await transfer.getByRole('button',{name:'Local file',exact:true}).click();await transfer.getByLabel('Video file',{exact:true}).waitFor();await transfer.getByRole('button',{name:'Video URL',exact:true}).click();await transfer.getByLabel('Video URL',{exact:true}).waitFor();await page.keyboard.press('Escape');
+  await openView('transfers');
+  await page.getByRole('tab',{name:/^Transfers/}).click();
+  assert.equal(await page.locator(`[data-job-id="${jobs[0].id}"]`).count(),0,'Completed media must be absent from the default transfer queue.');
+  await page.getByRole('combobox',{name:'Filter transfer status'}).click();
+  await page.getByRole('option',{name:'Transferred',exact:true}).click();
+  await page.locator(`[data-job-id="${jobs[0].id}"]:visible`).waitFor();
   assert.deepEqual(errors,[],'Authenticated console fixtures must not produce browser errors.');
   console.log('Captured all eight populated/empty views at desktop and mobile, plus dark desktop views. Ctrl+K, URL navigation/back, mobile sidebar close, and transfer source switching passed.');
 

@@ -96,7 +96,7 @@ app.delete('/api/connections/:id',async c=>{
 });
 app.get('/api/overview',async c=>{
   const [counts,recent,workers,watchers]=await c.env.DB.batch([
-    c.env.DB.prepare('SELECT status,count(*) AS total,sum(bytes) AS bytes,sum(uploaded_bytes) AS uploaded_bytes FROM jobs GROUP BY status'),
+    c.env.DB.prepare(`SELECT CASE WHEN media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status='queued' AND error IS NULL THEN 'transferred' ELSE status END AS status,count(*) AS total,sum(bytes) AS bytes,sum(uploaded_bytes) AS uploaded_bytes FROM jobs GROUP BY 1`),
     c.env.DB.prepare('SELECT id,title,status,stage,bytes,uploaded_bytes,total_bytes,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id,error,panel_id FROM jobs ORDER BY updated_at DESC LIMIT 12'),
     c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed'"),
     c.env.DB.prepare('SELECT count(*) AS total,sum(enabled) AS enabled FROM watchers')]);

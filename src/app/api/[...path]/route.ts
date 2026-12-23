@@ -5,6 +5,7 @@ import { pool } from '@/server/github-pool';
 import {indexMetadata,indexPendingMetadata} from '@/server/metadata-library';
 import {replaceRetiredRunner} from '@/server/runner-retirement';
 import type { Env } from '@/server/types';
+import {reconcileProcessing} from '@/server/processing';
 
 export const runtime='nodejs';
 export const maxDuration=120;
@@ -20,6 +21,9 @@ async function handle(request:Request) {
     GITHUB_CLIENT_ID,GITHUB_CLIENT_SECRET,ALLOW_LOOPBACK};
   const response=await app.fetch(request,env);
   const path=new URL(request.url).pathname;
+  if(response.ok&&request.method==='GET'&&['/api/jobs','/api/overview','/api/worker/work-state'].includes(path))after(async()=>{
+    try{await reconcileProcessing(env);}catch{console.warn('Processing status refresh deferred.');}
+  });
   const workChanged=request.method==='POST'&&/^\/api\/(browse\/(pages|transfers|runner)|panels\/[^/]+\/authorize|jobs(?:\/[^/]+\/(?:control|reference-code|metadata(?:\/(?:approve|enrich))?))?|watchers\/[^/]+\/control|uploads\/[^/]+\/completion|github\/accounts\/[^/]+\/(control|provision))$/.test(path);
   const accountRemoved=request.method==='DELETE'&&/^\/api\/github\/accounts\/[^/]+$/.test(path);
   const groupsChanged=request.method==='PUT'&&/^\/api\/panels\/[^/]+\/metadata-groups$/.test(path);

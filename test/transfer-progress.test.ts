@@ -6,6 +6,8 @@ import {app} from '../src/server/index';
 import {digest,now,seal} from '../src/server/security';
 import {transferProgress} from '../src/components/transfer-table';
 import type {Env,Job} from '../src/server/types';
+import {reconcileProcessing} from '../src/server/processing';
+import {transferGroup,isTransferPending} from '../src/lib/transfer-state';
 
 test('upload telemetry is distinct from downloaded bytes and never certifies media readiness',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Use a disposable PostgreSQL database.');
@@ -73,6 +75,31 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
       processorStatus='ready';
       await expect(await checkpoint({stage:'completed',mediaId:'media-fixture'}),200);
       current=await read(job.id);assert.equal(current.status,'completed');assert.equal(current.uploaded_bytes,1000);
+    }finally{globalThis.fetch=original;}
+  });
+  await t.test('processing observer verifies identity, preserves metadata work and fences concurrent claims',async()=>{
+    const original=globalThis.fetch;
+    let status='ready',swap=false,race=false;
+    const reset=()=>db.prepare("UPDATE jobs SET status='queued',stage='processing',processing_checked_at=0,claim_hash=NULL,lease_until=NULL,error=NULL,metadata_version=0,metadata_synced_version=-1 WHERE id=?").bind(job.id).run();
+    globalThis.fetch=async()=>{
+      if(race)await db.prepare("UPDATE jobs SET status='running',generation=generation+1 WHERE id=?").bind(job.id).run();
+      return Response.json({status:'registered',processorStatus:status,assetId:swap?'wrong':job.asset_id,workId:job.id,uploadId:job.upload_id,installationId,generation:2,declaredSha256:'a'.repeat(64),objectKey:'fixture.mp4',mediaId:'media-fixture'});
+    };
+    try{
+      await reset();swap=true;await reconcileProcessing(env);assert.equal((await read(job.id)).stage,'processing');
+      swap=false;await reset();await reconcileProcessing(env);assert.equal((await read(job.id)).status,'completed');
+      assert.equal(await db.prepare("SELECT count(*) AS n FROM events WHERE job_id=? AND kind='processing_reconciled'").bind(job.id).first('n'),1);
+      await reset();await db.prepare("UPDATE jobs SET status='failed',error='request_failed' WHERE id=?").bind(job.id).run();
+      await reconcileProcessing(env);assert.equal((await read(job.id)).status,'completed');
+      await reset();await db.prepare('UPDATE jobs SET metadata_version=1 WHERE id=?').bind(job.id).run();
+      await reconcileProcessing(env);assert.equal((await read(job.id)).stage,'completed');assert.equal((await read(job.id)).status,'queued');
+      await reset();status='failed';await reconcileProcessing(env);assert.equal((await read(job.id)).status,'failed');
+      await reset();status='ready';race=true;await reconcileProcessing(env);assert.equal((await read(job.id)).status,'running');assert.equal((await read(job.id)).stage,'processing');
+      race=false;await reset();globalThis.fetch=async()=>{throw Error('Remote unavailable');};
+      await reconcileProcessing(env);assert.equal((await read(job.id)).status,'queued');
+      const current=await read(job.id);assert.equal(transferGroup({...current,error:null}),'completed');assert.equal(isTransferPending({...current,error:null}),false);
+      assert.equal(isTransferPending({...current,status:'failed',error:'processing_failed'}),true);
+      await db.prepare("UPDATE jobs SET status='completed' WHERE id=?").bind(job.id).run();
     }finally{globalThis.fetch=original;}
   });
   await t.test('browser part acknowledgments are protected, monotonic, and cannot register media',async()=>{

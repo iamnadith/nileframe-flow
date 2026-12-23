@@ -60,7 +60,9 @@ class MetadataContract(unittest.TestCase):
         long_name = '\U0001f3ac' * 100
         html = HTML.replace('Example release', long_name * 4).replace('Sample performer', long_name).replace('Example tag', long_name)
         result = runner.javbus_metadata('ABC-001', html)
-        self.assertEqual(len(result['patch']['title'].encode('utf-16-le')) // 2, 254)
+        # Provider text is retained up to the description budget; the merged
+        # display title has its own compact bound and cannot split UTF-16 pairs.
+        self.assertEqual(len(result['patch']['title'].encode('utf-16-le')) // 2, 800)
         for field in ('performers', 'tags'):
             self.assertEqual(len(result['patch'][field]), 1)
             self.assertLessEqual(len(result['patch'][field][0].encode('utf-16-le')) // 2, 80)
@@ -382,7 +384,7 @@ class EnglishMetadataContract(unittest.TestCase):
         self.assertEqual(result['patch']['title'],'Example release')
         self.assertEqual(result['patch']['performers'],['Example Performer'])
         self.assertEqual(result['projectData']['original']['title'],self.DATA['title_ja'])
-        self.assertEqual(result['projectData']['presentation']['formatVersion'],4)
+        self.assertEqual(result['projectData']['presentation']['formatVersion'],5)
         self.assertTrue(all(e['provider']=='r18dev' and e['sourceId'] for e in result['projectData']['entities']))
         self.assertTrue(all(p['referenceCode']=='ABC-001' and p['provider']=='r18dev' for p in result['provenance'].values()))
         self.assertNotIn('categories',result['patch']);self.assertEqual(result['patch']['tags'],['Example tag'])
@@ -522,6 +524,17 @@ class JavTrailersContract(unittest.TestCase):
             return index
         encode(value)
         return BeautifulSoup('<script type="application/json" id="__NUXT_DATA__">'+json.dumps(flat)+'</script>','html.parser')
+
+    def test_missing_english_names_after_the_third_credit_use_a_bounded_profile_budget(self):
+        casts=[{**self.CREDIT,'_id':format(index+1,'024x'),'slug':'profile-'+str(index),'name':None,'jpName':'\u539f\u540d'+str(index),'link':str(10000+index)} for index in range(20)]
+        def lookup(credit):
+            return {'provider':'javtrailers','sourceId':credit['_id'],'name':'Verified '+credit['slug'],'originalName':credit['jpName'],'status':'verified','sourceUrl':'https://javtrailers.com/casts/'+credit['slug']}
+        with patch.object(runner,'javtrailers_performer',side_effect=lookup) as fetch:
+            candidate=runner.javtrailers_metadata('ABC-001',self.identity(),self.soup({**self.MOVIE,'casts':casts}))
+        self.assertEqual(fetch.call_count,16)
+        self.assertIn('Verified profile-15',candidate['patch']['performers'])
+        self.assertEqual(len([entity for entity in candidate['projectData']['entities'] if entity['kind']=='performer']),20)
+        self.assertEqual(len(candidate['projectData']['original']['performers']),20)
 
     def identity(self):
         data=copy.deepcopy(LibreDMMContract.DATA);data['movie']['actresses'][0]['id']=int(self.CREDIT['link'])
@@ -694,6 +707,32 @@ class FullCastMetadataContract(unittest.TestCase):
         self.assertEqual(result['patch']['performers'],['Sample Performer','\u4f50\u85e4\u592a\u90ce','Another Actor'])
         self.assertEqual(result['projectData']['castSummary']['count'],3)
 
+    def test_verified_alias_links_to_one_dmm_identity_without_losing_other_credits(self):
+        records=list(self.records())
+        lead=records[0]['projectData']['entities'][0]
+        lead.setdefault('aliases',[]).append('Alternate Credit')
+        duplicate=copy.deepcopy(records[-1]['projectData']['entities'][0])
+        duplicate.update(name='Alternate Credit',originalName='Alternate Credit',aliases=[])
+        records[-1]['projectData']['entities'][0]=duplicate
+        records[-1]['patch']['performers'][0]='Alternate Credit'
+        result=runner.english_metadata('ABC-001',records)
+        self.assertEqual(len(result['projectData']['cast']),2)
+        self.assertIn('Alternate Credit',result['projectData']['cast'][0]['aliases'])
+
+    def test_long_source_title_is_preserved_separately_from_compact_display_title(self):
+        records=list(self.records())
+        full='A source-published documentary about a community and its people. '*4
+        records[1]['patch']['title']=full
+        result=runner.english_metadata('ABC-001',records)
+        self.assertLessEqual(len(result['patch']['title']),120)
+        self.assertEqual(result['patch']['semanticDescription'],full.strip())
+        self.assertEqual(result['projectData']['titleDisplay']['method'],'source-excerpt')
+        self.assertEqual(result['provenance']['semanticDescription'],records[1]['provenance']['title'])
+        records[1]['patch']['title']=full+JavTrailersContract.CREDIT['jpName']
+        result=runner.english_metadata('ABC-001',records)
+        self.assertTrue(runner.latin_text(result['patch']['semanticDescription']))
+        self.assertNotIn(JavTrailersContract.CREDIT['jpName'],result['patch']['semanticDescription'])
+
     def test_title_cleanup_removes_full_names_and_preserves_original_evidence(self):
         records=list(self.records());records[1]['patch']['title']='A documentary - Sample Performer / \u4f50\u85e4\u592a\u90ce'
         result=runner.english_metadata('ABC-001',records)
@@ -764,6 +803,21 @@ class FullCastMetadataContract(unittest.TestCase):
 
 
 class TransferOutcomes(unittest.TestCase):
+    def test_registered_processing_and_metadata_resumes_never_replay_earlier_checkpoints(self):
+        for stage in ['registered','processing','completed']:
+            with self.subTest(stage=stage),TemporaryDirectory() as root:
+                worker=runner.Worker('https://flow.example.test','fixture',root)
+                job={'id':'job','asset_id':'00000000-0000-4000-8000-000000000000','upload_id':'upload','generation':2,'claimToken':'token','stage':stage,'reference_code':'ABC-001','metadata_version':1,'metadata_synced_version':0}
+                receipt={'status':'registered','objectKey':'sample-key','mediaId':'media','metadataRevision':1,'assetId':job['asset_id'],'uploadId':'upload','workId':'job','processorStatus':'ready'}
+                checkpoints=[]
+                def request(address,data):
+                    if address.endswith('/checkpoint'):
+                        self.assertGreaterEqual(runner.STAGES.index(data['stage']),runner.STAGES.index(stage))
+                        checkpoints.append(data['stage'])
+                    return {'ok':True}
+                with patch.object(worker,'panel',return_value=receipt),patch.object(worker,'api',side_effect=request),patch.object(worker,'heartbeat'),patch.object(worker,'download') as download,redirect_stdout(io.StringIO()):
+                    self.assertEqual(worker.process(job),'completed')
+                download.assert_not_called();self.assertIn('completed',checkpoints)
     def test_panel_approval_is_blocked_and_no_download_starts(self):
         with TemporaryDirectory() as root:
             worker=runner.Worker('https://flow.example.test','fixture',root)
@@ -785,7 +839,9 @@ class TransferOutcomes(unittest.TestCase):
             self.assertNotIn('untrusted_private_code',errors.getvalue())
         with patch.object(runner,'main',return_value=1):self.assertEqual(runner.entrypoint(),1)
 
-    def test_upload_progress_counts_only_confirmed_parts_and_is_throttled(self):
+    @patch.object(runner.shutil,'disk_usage')
+    def test_upload_progress_counts_only_confirmed_parts_and_is_throttled(self,disk_usage):
+        disk_usage.return_value.free=2*1024**3
         with TemporaryDirectory() as root:
             worker=runner.Worker('https://flow.example.test','fixture',root);worker.deadline=1000
             path=Path(root)/'sample.mp4';path.write_bytes(b'0123456789')
