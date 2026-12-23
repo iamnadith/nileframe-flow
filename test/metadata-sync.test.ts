@@ -354,7 +354,42 @@ test('registered metadata recovers uncertain acknowledgements without crossing a
     assert.equal(result.patch.performers,undefined);assert.equal(result.patch.studio,undefined);
     assert.deepEqual(result.projectData.original.performers,['例名']);
   });
-  for(const [version,older] of [[4,3],[5,4],[6,5]])await t.test(`an older automatic worker result cannot downgrade a verified v${version} cast record`,async()=>{
+  await t.test('format-7 supplemental release credits are accepted and synchronize to the same registered asset',async()=>{
+    const f=await fixture(),taskId=crypto.randomUUID(),original=globalThis.fetch;
+    await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,created_at) VALUES(?,?,'queued',?)").bind(taskId,f.id,now()).run();
+    const {task}=await expect(await call('/metadata/claim',{}),200);
+    const proof={provider:'avchecker',referenceCode:'SYNC-001',sourceUrl:'https://av-checker.com/work/sync-001/',fetchedAt:new Date().toISOString()};
+    const patch={referenceCode:'SYNC-001',performers:['English Lead','English Actor']};
+    const cast=patch.performers.map((name,index)=>({name,englishAvailable:true,originalNames:[],aliases:[],sources:[{...proof,sourceId:index?'/actor/support/':'/actress/lead/'}]}));
+    const next={provider:'multi-source',referenceCode:'SYNC-001',patch,provenance:{referenceCode:proof,performers:proof},projectData:{presentation:{language:'en',formatVersion:7},cast,castSummary:{count:2,englishNames:2,needsIdentityReview:false}}};
+    await expect(await call('/metadata/'+taskId+'/result',{claimToken:task.claimToken,candidates:[next]}),200);
+    let row=await read(f.id);const metadata=JSON.parse(row.metadata);
+    assert.deepEqual(metadata.patch.performers,patch.performers);assert.equal(metadata.provenance.performers.provider,'avchecker');
+    globalThis.fetch=async(url,init)=>{
+      const body=JSON.parse(String(init?.body));assert.deepEqual(body.patch.performers,patch.performers);
+      return Response.json({...f.receipt,applied:Object.keys(body.patch)});
+    };
+    try{
+      await expect(await f.sync(),200);row=await read(f.id);
+      assert.equal(row.asset_id,f.claim.asset_id);assert.equal(row.media_id,f.claim.media_id);assert.equal(row.metadata_synced_version,row.metadata_version);
+    }finally{globalThis.fetch=original;}
+  });
+  for(const replacement of ['missing','different'])await t.test(`a same-version ${replacement} cast cannot erase established credits`,async()=>{
+    const f=await fixture(),taskId=crypto.randomUUID();
+    const cast=['English Lead','English Actor'].map((name,index)=>({name,englishAvailable:true,sources:[{provider:'avchecker',sourceId:index?'/actor/support/':'/actress/lead/'}]}));
+    const current={...f.metadata,patch:{...f.metadata.patch,performers:cast.map(person=>person.name)},projectData:{...f.projectData,presentation:{language:'en',formatVersion:7},cast,castSummary:{count:2,englishNames:2,needsIdentityReview:false}}};
+    await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify(current),f.id).run();
+    await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,created_at) VALUES(?,?,'queued',?)").bind(taskId,f.id,now()).run();
+    const {task}=await expect(await call('/metadata/claim',{}),200);
+    const nextCast=replacement==='missing'?cast.slice(0,1):[cast[0],{name:'Different Actor',englishAvailable:true,sources:[{provider:'avchecker',sourceId:'/actor/different/'}]}];
+    const patch={referenceCode:'SYNC-001',title:'A fresh source title',performers:nextCast.map(person=>person.name)};
+    const next={provider:'multi-source',referenceCode:'SYNC-001',patch,provenance:Object.fromEntries(Object.keys(patch).map(field=>[field,f.metadata.provenance.title])),projectData:{presentation:{language:'en',formatVersion:7},cast:nextCast}};
+    await expect(await call('/metadata/'+taskId+'/result',{claimToken:task.claimToken,candidates:[next]}),200);
+    const metadata=JSON.parse((await read(f.id)).metadata);
+    assert.deepEqual(metadata.patch.performers,['English Lead','English Actor']);assert.equal(metadata.projectData.castSummary.needsIdentityReview,true);
+    assert.ok(metadata.projectData.presentation.notes.includes('Previous verified cast retained because this lookup omitted existing credits.'));
+  });
+  for(const [version,older] of [[4,3],[5,4],[6,5],[7,6]])await t.test(`an older automatic worker result cannot downgrade a verified v${version} cast record`,async()=>{
     const f=await fixture(),taskId=crypto.randomUUID();
     const source={provider:'javtrailers',sourceId:'current-actor',sourceUrl:'https://javtrailers.com/casts/current-actor'};
     const cast=[{name:'Current Performer',originalNames:['Current original'],aliases:[],englishAvailable:true,sources:[source]}];
@@ -372,7 +407,7 @@ test('registered metadata recovers uncertain acknowledgements without crossing a
     assert.deepEqual(metadata.projectData.cast,cast);assert.deepEqual(metadata.projectData.entities.map((entry:{sourceId:string})=>entry.sourceId),['current-actor']);
     assert.equal(job.asset_id,f.claim.asset_id);assert.equal(job.upload_id,f.claim.upload_id);assert.equal(job.media_id,f.claim.media_id);
   });
-  for(const [version,file] of [[5,'0014_metadata_identity_and_titles.sql'],[6,'0015_metadata_source_texts.sql']] as const)await t.test(`format-${version} refresh migration preserves manual records and live metadata claims`,async()=>{
+  for(const [version,file] of [[5,'0014_metadata_identity_and_titles.sql'],[6,'0015_metadata_source_texts.sql'],[7,'0016_metadata_all_cast.sql']] as const)await t.test(`format-${version} refresh migration preserves manual records and live metadata claims`,async()=>{
     const automatic=await fixture(),manual=await fixture(),active=await fixture();
     await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify({...manual.metadata,automatic:false}),manual.id).run();
     await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,claim_hash,lease_until,created_at) VALUES(?,?,'running','live-claim',?,?)")

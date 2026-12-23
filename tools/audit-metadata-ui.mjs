@@ -6,11 +6,11 @@ assert.ok(origin&&/^http:\/\/127\.0\.0\.1:\d+$/.test(origin),'Requires an isolat
 const {chromium}=createRequire(new URL('../.runtime/browser-tests/package.json',import.meta.url))('playwright-core');
 const browser=await chromium.launch({channel:'chrome',headless:true});
 const job={id:'11111111-1111-4111-8111-111111111111',asset_id:'22222222-2222-4222-8222-222222222222',upload_id:'33333333-3333-4333-8333-333333333333',title:'Sample transfer',reference_code:'ABC-001',source_url:'https://source.example.test/sample/',quality:'highest',panel_id:'fixture-panel',status:'blocked',stage:'queued',bytes:0,total_bytes:null,media_id:null,metadata_status:'approved',error:'panel_approval_required',updated_at:1};
-const actor={id:'provider-actor-17',kind:'performer',provider:'javdb',sourceId:'17',name:'Midori Aoi',originalName:'アオイミドリ',aliases:['アオイミドリ','Midori Aoi'],movieCount:1,nameProvenance:{provider:'releaseindex',sourceId:'/performer/fixture-cast',sourceUrl:'https://releaseindex.app/performer/fixture-cast',fetchedAt:'2026-12-20T00:00:00Z'}};
+const actor={id:'provider-actor-17',kind:'performer',provider:'avchecker',sourceId:'/actor/fixture-cast/',sourceUrl:'https://av-checker.com/actor/fixture-cast/',name:'Midori Aoi',originalName:'アオイミドリ',aliases:['アオイミドリ','Midori Aoi'],movieCount:1,nameProvenance:{provider:'releaseindex',sourceId:'/performer/fixture-cast',sourceUrl:'https://releaseindex.app/performer/fixture-cast',fetchedAt:'2026-12-20T00:00:00Z'}};
 const studio={id:'provider-studio-20',kind:'studio',provider:'javdb',sourceId:'20',name:'Sample Studio',aliases:[],movieCount:1};
 const original={title:'サンプル',performers:['アオイミドリ'],studio:'サンプルスタジオ'};
 const presentation={language:'en',formatVersion:4,originalLanguage:'ja',original,translatedFields:['performers','studio'],untranslatedFields:['title','performers'],notes:[]};
-const cast=[{name:actor.name,originalNames:[actor.originalName],aliases:actor.aliases,englishAvailable:true,sources:[{provider:actor.provider,sourceId:actor.sourceId,sourceUrl:'https://javdb.com/actors/17'}],nameProvenance:actor.nameProvenance},
+const cast=[{name:actor.name,originalNames:[actor.originalName],aliases:actor.aliases,englishAvailable:true,sources:[{provider:actor.provider,sourceId:actor.sourceId,sourceUrl:actor.sourceUrl}],nameProvenance:actor.nameProvenance},
   {name:'\u4f50\u85e4\u592a\u90ce',originalNames:['\u4f50\u85e4\u592a\u90ce'],aliases:[],englishAvailable:false,sources:[{provider:'javdb',sourceId:'male-18',sourceUrl:'https://javdb.com/actors/male-18'}]},
   {name:'Example, Performer',originalNames:[],aliases:[],englishAvailable:true,sources:[{provider:'javtrailers',sourceId:'fixture-comma-name',sourceUrl:'https://javtrailers.com/casts/fixture-comma-name'}]}];
 const projectData={presentation,cast,castSummary:{count:3,englishNames:2,needsIdentityReview:false},titleCleanup:{originalTitle:'Sample film - '+actor.name,removedNames:[actor.name],method:'verified-cast-names'},director:'Sample Director',label:'Sample Label',series:'Sample Series',releaseDate:'2024-01-01',durationMinutes:120,textSources:[{field:'title',language:'en',value:'The complete source title',provider:'javdatabase',sourceField:'title',translationStatus:'not-declared'},{field:'semanticDescription',language:'en',value:'An English machine-translated synopsis.',provider:'libredmm',sourceField:'semanticDescription',translationStatus:'machine-translated'}]};
@@ -71,6 +71,7 @@ try{
   await review.locator('summary').filter({hasText:/^Full cast \(/}).click();
   await review.getByText('English name pending',{exact:true}).filter({visible:true}).waitFor();
   assert.equal(await review.getByRole('link',{name:'Name source',exact:true}).getAttribute('href'),actor.nameProvenance.sourceUrl);
+  assert.equal(await review.getByRole('link',{name:'avchecker',exact:true}).getAttribute('href'),actor.sourceUrl);
   await review.locator('summary').filter({hasText:/^Full cast \(/}).click();
   assert.equal(await review.getByText(original.title,{exact:true}).isVisible(),false);
   await review.getByText('Original provider metadata / ja',{exact:true}).click();

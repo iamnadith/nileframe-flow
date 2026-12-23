@@ -68,12 +68,12 @@ test('metadata library preserves provider identity and exact media tracing',asyn
   });
   await t.test('independent English actor profiles preserve the credited source identity',async()=>{
     const proof={provider:'releaseindex',sourceId:'/performer/example-actor',sourceUrl:'https://releaseindex.app/performer/example-actor',fetchedAt:new Date().toISOString()};
-    const entity={...performer,provider:'javdb',sourceId:'male-credit',name:'English Actor',originalName:'男優',sourceUrl:'https://javdb.com/actors/male-credit',nameProvenance:proof};
-    const entry=await job('NAMEPROOF-001',{patch:{title:'A source title',performers:['English Actor']},projectData:{presentation:{language:'en',formatVersion:6},entities:[entity],cast:[{name:'English Actor',originalNames:['男優'],englishAvailable:true,sources:[{provider:'javdb',sourceId:'male-credit',sourceUrl:'https://javdb.com/actors/male-credit'}],nameProvenance:proof}]}});
+    const entity={...performer,provider:'avchecker',sourceId:'/actor/male-credit/',name:'English Actor',originalName:'男優',sourceUrl:'https://av-checker.com/actor/male-credit/',nameProvenance:proof};
+    const entry=await job('NAMEPROOF-001',{patch:{title:'A source title',performers:['English Actor']},projectData:{presentation:{language:'en',formatVersion:7},entities:[entity],cast:[{name:'English Actor',originalNames:['男優'],englishAvailable:true,sources:[{provider:'avchecker',sourceId:'/actor/male-credit/',sourceUrl:'https://av-checker.com/actor/male-credit/'}],nameProvenance:proof}]}});
     await indexMetadata(env,entry.id);const detail=await get('/library/movies/NAMEPROOF-001');
     assert.equal(detail.movie.projectData.cast[0].nameProvenance.sourceUrl,proof.sourceUrl);
-    const actor=detail.entities.find((entity:Record<string,unknown>)=>entity.sourceId==='male-credit');
-    assert.equal(actor.provider,'javdb');assert.equal(actor.nameProvenance.provider,'releaseindex');
+    const actor=detail.entities.find((entity:Record<string,unknown>)=>entity.sourceId==='/actor/male-credit/');
+    assert.equal(actor.provider,'avchecker');assert.equal(actor.nameProvenance.provider,'releaseindex');
   });
   await t.test('same display name on different providers remains two linked performers',async()=>{
     assert.deepEqual(await indexMetadata(env,first.id),{indexed:true});

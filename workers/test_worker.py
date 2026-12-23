@@ -24,8 +24,12 @@ def setUpModule():
     global _profile_mock
     _profile_mock=patch.object(runner,'releaseindex_performer',side_effect=ValueError('Offline fixture'))
     _profile_mock.start()
+    global _avchecker_mock
+    _avchecker_mock=patch.object(runner,'avchecker_metadata',side_effect=ValueError('Offline fixture'))
+    _avchecker_mock.start()
 
 def tearDownModule():
+    _avchecker_mock.stop()
     _profile_mock.stop()
     if _original_http_client is None:os.environ.pop('FLOW_METADATA_HTTP_CLIENT',None)
     else:os.environ['FLOW_METADATA_HTTP_CLIENT']=_original_http_client
@@ -468,7 +472,7 @@ class EnglishMetadataContract(unittest.TestCase):
         self.assertEqual(result['patch']['title'],'Example release')
         self.assertEqual(result['patch']['performers'],['Example Performer'])
         self.assertEqual(result['projectData']['original']['title'],self.DATA['title_ja'])
-        self.assertEqual(result['projectData']['presentation']['formatVersion'],6)
+        self.assertEqual(result['projectData']['presentation']['formatVersion'],7)
         self.assertTrue(all(e['provider']=='r18dev' and e['sourceId'] for e in result['projectData']['entities']))
         self.assertTrue(all(p['referenceCode']=='ABC-001' and p['provider']=='r18dev' for p in result['provenance'].values()))
         self.assertNotIn('categories',result['patch']);self.assertEqual(result['patch']['tags'],['Example tag'])

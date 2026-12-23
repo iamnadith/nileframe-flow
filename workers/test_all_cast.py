@@ -1,0 +1,79 @@
+"""All-gender release-credit regression tests; no public network requests."""
+import importlib.util
+import io
+from contextlib import ExitStack,redirect_stderr,redirect_stdout
+from pathlib import Path
+import unittest
+from unittest.mock import patch,Mock
+
+spec=importlib.util.spec_from_file_location('cast_runner',Path(__file__).with_name('flow-worker.py'))
+runner=importlib.util.module_from_spec(spec);spec.loader.exec_module(runner)
+
+class AllCast(unittest.TestCase):
+    HTML='''<span class="avc-workhead__hinban">ABC-001</span><section class="avc-cast">
+      <div class="avc-cast__col"><span class="avc-cast__label">女優</span><a class="avc-ptile" href="/actress/lead/"><span class="avc-star__n">88</span><span class="avc-name__base">女優名</span><span class="avc-ptile__meta">999作品</span></a></div>
+      <div class="avc-cast__col"><span class="avc-cast__label">男優</span><a class="avc-ptile" href="/actor/support/"><span class="avc-name__base">男優名</span><span class="avc-name__alias">旧名</span></a></div></section>
+      <aside><a class="avc-ptile" href="/actor/unrelated/"><span class="avc-name__base">Unrelated Actor</span></a></aside>'''
+
+    def test_both_gender_columns_are_read_without_related_credits_or_counts(self):
+        result=runner.avchecker_metadata('abc-001',self.HTML)
+        self.assertEqual(result['patch']['performers'],['女優名','男優名'])
+        self.assertEqual([p['gender'] for p in result['projectData']['entities']],['female','male'])
+        self.assertEqual(result['projectData']['entities'][1]['aliases'],['旧名'])
+        self.assertEqual(result['provenance']['performers']['sourceUrl'],'https://av-checker.com/work/abc-001/')
+
+    def test_worker_dispatches_supplemental_lookup_and_reports_both_english_credits(self):
+        record=runner.avchecker_metadata('ABC-001',self.HTML)
+        worker=object.__new__(runner.Worker);worker.api=Mock(return_value={'autoApproved':True})
+        def profile(native):
+            name='English Lead' if native=='女優名' else 'English Actor'
+            return {'provider':'releaseindex','status':'verified','name':name,'originalName':native,'sourceId':'/performer/'+name.replace(' ','-').lower(),'sourceUrl':'https://releaseindex.app/performer/example','fetchedAt':record['provenance']['performers']['fetchedAt']}
+        with ExitStack() as stack:
+            for method in ['libredmm_metadata','r18dev_metadata','english_catalog_metadata','javtrailers_metadata','javlibrary_metadata','javdb_metadata','javbus_metadata','javguru_metadata']:
+                stack.enter_context(patch.object(runner,method,side_effect=ValueError('Offline fixture')))
+            supplemental=stack.enter_context(patch.object(runner,'avchecker_metadata',return_value=record))
+            stack.enter_context(patch.object(runner,'releaseindex_performer',side_effect=profile))
+            stack.enter_context(redirect_stderr(io.StringIO()));stack.enter_context(redirect_stdout(io.StringIO()))
+            worker.lookup_metadata({'id':'task','referenceCode':'ABC-001','claimToken':'c'*43})
+        supplemental.assert_called_once_with('ABC-001')
+        body=worker.api.call_args.args[1];self.assertEqual(body['claimToken'],'c'*43)
+        self.assertEqual(body['candidates'][0]['patch']['performers'],['English Lead','English Actor'])
+        self.assertEqual(body['candidates'][0]['provenance']['performers']['provider'],'avchecker')
+
+    def test_wrong_duplicate_or_missing_identity_and_untrusted_credit_are_rejected(self):
+        for html in [self.HTML.replace('ABC-001','OTHER-002'),self.HTML+'<span class="avc-workhead__hinban">ABC-001</span>',self.HTML.replace('avc-cast"','not-cast"'),self.HTML.replace('/actor/support/','https://evil.example/actor/support/')]:
+            with self.subTest(html=html[:40]),self.assertRaises(ValueError):runner.avchecker_metadata('ABC-001',html)
+
+    def test_other_cast_column_labels_do_not_hide_credited_performers(self):
+        result=runner.avchecker_metadata('ABC-001',self.HTML.replace('男優</span>','出演者</span>'))
+        self.assertEqual(result['patch']['performers'],['女優名','男優名'])
+        self.assertEqual(result['projectData']['entities'][1]['gender'],'unspecified')
+
+    def test_source_order_does_not_discard_a_supplemental_male_credit(self):
+        supplement=runner.avchecker_metadata('ABC-001',self.HTML)
+        proof={**supplement['provenance']['performers'],'provider':'r18dev','sourceUrl':'https://r18.dev/videos/vod/movies/detail/-/combined=abc00001/json'}
+        lead={'provider':'r18dev','referenceCode':'ABC-001','patch':{'title':'Actual source title','performers':['English Lead']},'provenance':{'title':proof,'performers':proof},'projectData':{'entities':[{'provider':'r18dev','kind':'performer','sourceId':'1','name':'English Lead','originalName':'女優名','aliases':[]}]}}
+        profiles=[{'provider':'releaseindex','name':english,'originalName':native,'aliases':[native],'sourceId':'/performer/'+slug,'sourceUrl':'https://releaseindex.app/performer/'+slug,'status':'verified','fetchedAt':proof['fetchedAt']} for english,native,slug in [('English Lead','女優名','lead'),('English Actor','男優名','actor')]]
+        for records in [[lead,supplement],[supplement,lead]]:
+            supplement['projectData']['performerLookups']=profiles
+            result=runner.english_metadata('ABC-001',records)
+            self.assertCountEqual(result['patch']['performers'],['English Lead','English Actor'])
+            self.assertEqual(len(result['projectData']['cast']),2)
+            self.assertEqual(result['projectData']['presentation']['formatVersion'],7)
+
+    def test_english_lookup_failure_retains_unresolved_native_cast_for_review(self):
+        record=runner.avchecker_metadata('ABC-001',self.HTML)
+        with patch.object(runner,'releaseindex_performer',side_effect=ValueError('Unavailable')):runner.enrich_cast_profiles([record])
+        result=runner.english_metadata('ABC-001',[record])
+        self.assertEqual(len(result['projectData']['cast']),2)
+        self.assertNotIn('performers',result['patch'])
+        self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
+
+    def test_javdb_combines_explicit_female_male_and_generic_rows(self):
+        head='<h2 class="title">A source title</h2><div class="movie-panel-info"><div class="panel-block"><strong>ID:</strong><span class="value">ABC-001</span></div>'
+        for female,male in [('Actresses:','Male actors:'),('女優:','男優:'),('Actor(s):','男演员:')]:
+            html=head+f'<div class="panel-block"><strong>{female}</strong><span class="value"><a href="/actors/lead">English Lead</a></span></div><div class="panel-block"><strong>{male}</strong><span class="value"><a href="/actors/male">English Actor</a><a href="/search">More actors</a><a href="https://evil.example/actors/outsider">Outsider</a></span></div></div>'
+            with self.subTest(labels=(female,male)):
+                result=runner.javdb_metadata('ABC-001',html)
+                self.assertCountEqual(result['patch']['performers'],['English Lead','English Actor'])
+                self.assertEqual(len(result['projectData']['entities']),2)

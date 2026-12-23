@@ -6,8 +6,8 @@ import {digest,now} from './security';
 import type {ContextEnv,Env} from './types';
 
 const kinds=['performer','studio','series','tag','director','label'] as const;
-const providers=['releaseindex','javdatabase','javmost','javguru','javbus','javdb','javlibrary','libredmm','javtrailers','dmm','r18','r18dev','manual'] as const;
-const sourceHosts:Record<string,string[]>={releaseindex:['releaseindex.app'],javdatabase:['javdatabase.com'],javmost:['javmost.ws','javmost.com'],javguru:['jav.guru'],javbus:['javbus.com'],javdb:['javdb.com'],javlibrary:['javlibrary.com'],libredmm:['libredmm.com'],javtrailers:['javtrailers.com'],dmm:['dmm.co.jp','dmm.com'],r18:['r18.com'],r18dev:['r18.dev'],manual:[]};
+const providers=['avchecker','releaseindex','javdatabase','javmost','javguru','javbus','javdb','javlibrary','libredmm','javtrailers','dmm','r18','r18dev','manual'] as const;
+const sourceHosts:Record<string,string[]>={avchecker:['av-checker.com'],releaseindex:['releaseindex.app'],javdatabase:['javdatabase.com'],javmost:['javmost.ws','javmost.com'],javguru:['jav.guru'],javbus:['javbus.com'],javdb:['javdb.com'],javlibrary:['javlibrary.com'],libredmm:['libredmm.com'],javtrailers:['javtrailers.com'],dmm:['dmm.co.jp','dmm.com'],r18:['r18.com'],r18dev:['r18.dev'],manual:[]};
 const entityInput=z.object({kind:z.enum(kinds),provider:z.enum(providers),sourceId:z.string().trim().min(1).max(255),
   name:z.string().trim().min(1).max(255),originalName:z.string().trim().max(255).optional(),aliases:z.array(z.string().trim().min(1).max(255)).max(30).default([]),
   sourceUrl:z.string().max(2048).optional(),imageUrl:z.string().max(2048).optional()});

@@ -28,7 +28,7 @@ import uuid
 import unicodedata
 
 STAGES = ['queued', 'downloading', 'downloaded', 'uploading', 'uploaded', 'registering', 'registered', 'processing', 'completed']
-METADATA_PROVIDERS = frozenset({'r18dev','libredmm','javtrailers','javlibrary','javdb','javbus','javguru','javdatabase','javmost'})
+METADATA_PROVIDERS = frozenset({'avchecker','r18dev','libredmm','javtrailers','javlibrary','javdb','javbus','javguru','javdatabase','javmost'})
 _libredmm_request_lock=threading.Lock()
 _libredmm_last_request=None
 _metadata_deadline=ContextVar('flow_metadata_deadline',default=None)
@@ -163,6 +163,39 @@ def published_date(row, browser):
     return None
 
 _catalog_profile_cache={}
+
+def avchecker_metadata(code,html=None):
+    """Supplement release credits from the exact work's cast block only."""
+    requested=code.strip().upper()
+    if not re.fullmatch(r'[A-Z0-9_-]{2,80}',requested):raise ValueError('This code format needs a configured metadata provider')
+    source='https://av-checker.com/work/'+requested.lower()+'/'
+    if html is None:soup=public_html(source,allowed_hosts={'av-checker.com','www.av-checker.com'},timeout=8)
+    else:
+        from bs4 import BeautifulSoup
+        soup=BeautifulSoup(html,'html.parser')
+    identifiers=soup.select('.avc-workhead__hinban')
+    if len(identifiers)!=1 or identifiers[0].get_text(' ',strip=True).upper()!=requested:raise ValueError('The provider returned a different reference code')
+    blocks=soup.select('.avc-cast')
+    if len(blocks)!=1:raise ValueError('The provider did not return a recognized metadata page')
+    entities=[];names=[]
+    for column in blocks[0].select('.avc-cast__col'):
+        label=column.select_one('.avc-cast__label')
+        gender={'男優':'male','女優':'female'}.get(label.get_text(' ',strip=True) if label else '','unspecified')
+        for anchor in column.select('a.avc-ptile[href]'):
+            address=urllib.parse.urljoin(source,anchor['href']);parts=checked_url(address)
+            if parts.hostname not in {'av-checker.com','www.av-checker.com'} or parts.port not in (None,443) or parts.query or parts.fragment or not re.fullmatch(r'/(actor|actress)/[a-zA-Z0-9_%~-]+/',parts.path):raise ValueError('Invalid credited performer identity')
+            name_node=anchor.select_one('.avc-name__base')
+            name=name_node.get_text(' ',strip=True) if name_node else ''
+            if not name or len(name)>80:raise ValueError('Invalid credited performer identity')
+            aliases=list(dict.fromkeys(item.get_text(' ',strip=True) for item in anchor.select('.avc-name__alias') if item.get_text(' ',strip=True)))
+            if len(aliases)>30 or any(len(alias)>80 for alias in aliases):raise ValueError('Invalid credited performer identity')
+            entities.append({'kind':'performer','provider':'avchecker','sourceId':parts.path,'sourceUrl':address,'name':name,'originalName':name,'aliases':aliases,'gender':gender})
+            if name not in names:names.append(name)
+            if len(entities)>1024:raise ValueError('Invalid performer credits')
+    if not entities:raise ValueError('The provider did not return a recognized metadata page')
+    proof={'provider':'avchecker','referenceCode':requested,'sourceUrl':source,'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
+    return {'provider':'avchecker','referenceCode':requested,'patch':{'referenceCode':requested,'performers':names},
+            'provenance':{'referenceCode':proof.copy(),'performers':proof.copy()},'projectData':{'entities':entities,'original':{'performers':names},'creditSourceType':'community-catalog'}}
 
 def releaseindex_performer(native,listing=None,profile=None):
     """Resolve a credited native name only through an exact profile alias."""
@@ -442,7 +475,11 @@ def javdb_metadata(code, html=None, source_url=None):
         label, value = block.select_one('strong'), block.select_one('.value')
         if label and value:
             fields[label.get_text(' ', strip=True).rstrip(':：').lower()] = value
+    cast_labels={'演員','演员','actors','actor(s)','actor','cast','actress','actresses','女優','女优','male actor','male actors','female actor','female actors','男優','男优','男演员','男演員','女演员','女演員'}
+    cast_rows=[value for label,value in fields.items() if label in cast_labels]
+    cast_value=BeautifulSoup('<div>'+''.join(str(row) for row in cast_rows)+'</div>','html.parser').div if cast_rows else None
     def field(*labels):
+        if any(label in cast_labels for label in labels):return cast_value
         return next((fields[label] for label in labels if label in fields), None)
     identity = field('番號', '番号', 'id')
     returned = identity.get_text('', strip=True) if identity else ''
@@ -458,7 +495,10 @@ def javdb_metadata(code, html=None, source_url=None):
     for name, labels in [('performers', ('演員', '演员', 'actors', 'actor(s)')), ('tags', ('類別', '类别', 'tags'))]:
         value = field(*labels)
         if value:
-            names = list(dict.fromkeys(bounded_text(a.get_text(' ', strip=True), 80) for a in value.select('a') if a.get_text(' ', strip=True)))[:1024 if name=='performers' else 24]
+            anchors=value.select('a')
+            if name=='performers':
+                anchors=[a for a in anchors if not a.get('href') or ((parts:=urllib.parse.urlsplit(urllib.parse.urljoin(source_url,a['href']))).scheme=='https' and parts.hostname in hosts and parts.port in (None,443) and re.fullmatch(r'/actors/[A-Za-z0-9_-]+',parts.path))]
+            names = list(dict.fromkeys(bounded_text(a.get_text(' ', strip=True), 80) for a in anchors if a.get_text(' ', strip=True)))[:1024 if name=='performers' else 24]
             if names:
                 patch[name] = names
     if patch.get('tags'):patch['categories']=patch['tags'].copy()
@@ -1265,7 +1305,7 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
     extras['textAvailability']={field:{'english':any(item['field']==field and item['language']=='en' for item in text_sources),
                                       'original':any(item['field']==field and item['language'] in {'ja','original'} for item in text_sources),
                                       'selectedForSync':field in patch} for field in ['title','semanticDescription','caption']}
-    presentation={'language':'en','formatVersion':6,'originalLanguage':language,'original':original,
+    presentation={'language':'en','formatVersion':7,'originalLanguage':language,'original':original,
                   'untranslatedFields':sorted(untranslated),'translatedFields':sorted(translated),'notes':notes}
     indexed_entities=sorted(entities.values(),key=lambda entity:entity['kind']!='performer')
     if len(indexed_entities)>1024:notes.append('Some non-cast provider entities exceeded the index limit. All source records remain available.')
@@ -1813,7 +1853,7 @@ class Worker:
     def _lookup_metadata(self, task):
         candidates, errors = [], []
         for provider, lookup in [('libredmm', libredmm_metadata),('r18dev',lambda code:r18dev_metadata(code,identity=next((item for item in candidates if item['provider']=='libredmm'),None))),
-                                 ('javdatabase',lambda code:english_catalog_metadata(code,'javdatabase')),('javmost',lambda code:english_catalog_metadata(code,'javmost')),
+                                 ('javdatabase',lambda code:english_catalog_metadata(code,'javdatabase')),('javmost',lambda code:english_catalog_metadata(code,'javmost')),('avchecker',avchecker_metadata),
                                  ('javtrailers',lambda code:javtrailers_metadata(code,next((item for item in candidates if item['provider']=='libredmm'),None))),
                                  ('javlibrary', javlibrary_metadata), ('javdb', javdb_metadata), ('javbus', javbus_metadata),('javguru',javguru_metadata)]:
             try:

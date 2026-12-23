@@ -17,9 +17,9 @@ const candidate=z.object({provider:z.string().min(1).max(100),referenceCode:z.st
 const normalized=normalizeReferenceCode;
 function verifiedCandidate(value:z.infer<typeof candidate>,referenceCode:string){
   const provider=value.provider.trim().toLowerCase();
-  const providers:Record<string,string[]>={javdatabase:['javdatabase.com','www.javdatabase.com'],javmost:['javmost.ws','www.javmost.ws','javmost.com','www.javmost.com'],javguru:['jav.guru','www.jav.guru'],javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
+  const providers:Record<string,string[]>={avchecker:['av-checker.com','www.av-checker.com'],javdatabase:['javdatabase.com','www.javdatabase.com'],javmost:['javmost.ws','www.javmost.ws','javmost.com','www.javmost.com'],javguru:['jav.guru','www.jav.guru'],javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
   const presentation=value.projectData.presentation as {language?:string;formatVersion?:number;untranslatedFields?:unknown}|undefined;
-  if(presentation?.language!=='en'||![2,3,4,5,6].includes(presentation.formatVersion??0))return false;
+  if(presentation?.language!=='en'||![2,3,4,5,6,7].includes(presentation.formatVersion??0))return false;
   if(Number(presentation.formatVersion)>=6&&[...JSON.stringify(value.patch)].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character)))return false;
   // Proper names retain their verified native spelling when no authoritative
   // Romanized alias exists. Narrative and taxonomy fields still use English.
@@ -51,7 +51,20 @@ function preserveVerifiedEnglish(incoming:z.infer<typeof candidate>,saved:string
   const nextDisplay=incoming.projectData.presentation as Record<string,unknown>;
   // Old finite runners can finish after an installation upgrade. Their legacy
   // record must not replace a verified full-cast record from the newer pipeline.
-  if(Number(display.formatVersion)>=4&&Number(nextDisplay.formatVersion)<Math.min(6,Number(display.formatVersion)))return prior;
+  if(Number(display.formatVersion)>=4&&Number(nextDisplay.formatVersion)<Math.min(7,Number(display.formatVersion)))return prior;
+  const creditKeys=(person:unknown)=>{
+    if(!person||typeof person!=='object'||!('sources' in person)||!Array.isArray(person.sources))return [];
+    return person.sources.flatMap(source=>source&&typeof source==='object'&&typeof source.provider==='string'&&typeof source.sourceId==='string'?[JSON.stringify([source.provider,source.sourceId])]:[]);
+  };
+  const priorCast=Array.isArray(prior.projectData.cast)?prior.projectData.cast:[];
+  const nextCast=Array.isArray(incoming.projectData.cast)?incoming.projectData.cast:[];
+  const nextCredits=new Set(nextCast.flatMap(creditKeys));
+  if(Number(display.formatVersion)>=7&&(priorCast.some(person=>{const keys=creditKeys(person);return keys.length>0&&!keys.some(key=>nextCredits.has(key));})||
+    (prior.patch.performers?.length??0)>(incoming.patch.performers?.length??0))){
+    const summary=prior.projectData.castSummary&&typeof prior.projectData.castSummary==='object'?prior.projectData.castSummary:{};
+    return {...prior,projectData:{...prior.projectData,castSummary:{...summary,needsIdentityReview:true},presentation:{...display,
+      notes:[...(Array.isArray(display.notes)?display.notes:[]).filter(note=>note!=='Previous verified cast retained because this lookup omitted existing credits.'),'Previous verified cast retained because this lookup omitted existing credits.'].slice(-50)}}};
+  }
   const currentFullCast=Number(nextDisplay.formatVersion)>=4&&Array.isArray(incoming.projectData.cast)&&incoming.projectData.cast.length>0;
   const missing=new Set(Array.isArray(nextDisplay.untranslatedFields)?nextDisplay.untranslatedFields:[]);
   const priorMissing=new Set(Array.isArray(display.untranslatedFields)?display.untranslatedFields:[]);

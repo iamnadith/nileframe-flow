@@ -4,7 +4,7 @@ import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from './ui/tab
 
 type CastSource={provider:string;sourceId?:string;sourceUrl?:string;referenceCode?:string;fetchedAt?:string};
 type CastMember={name:string;originalNames:string[];aliases:string[];englishAvailable:boolean;sources:CastSource[];nameProvenance?:CastSource};
-const providerHosts:Record<string,string>={releaseindex:'releaseindex.app',javdatabase:'javdatabase.com',javmost:'javmost.ws',javguru:'jav.guru',r18dev:'r18.dev',libredmm:'libredmm.com',javtrailers:'javtrailers.com',javlibrary:'javlibrary.com',javdb:'javdb.com',javbus:'javbus.com'};
+const providerHosts:Record<string,string>={avchecker:'av-checker.com',releaseindex:'releaseindex.app',javdatabase:'javdatabase.com',javmost:'javmost.ws',javguru:'jav.guru',r18dev:'r18.dev',libredmm:'libredmm.com',javtrailers:'javtrailers.com',javlibrary:'javlibrary.com',javdb:'javdb.com',javbus:'javbus.com'};
 const record=(value:unknown):Record<string,unknown>|null=>value!==null&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:null;
 const string=(value:unknown):string|null=>typeof value==='string'&&value.trim()?value.trim():null;
 const strings=(value:unknown):string[]=>Array.isArray(value)?value.map(string).filter((item):item is string=>item!==null):[];
