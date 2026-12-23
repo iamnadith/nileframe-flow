@@ -1,5 +1,7 @@
 # Verified metadata sources
 
+**Current contract (2026-12-24):** [English source and translation audit](metadata-english-audit-2026-12-24.md) supersedes the older availability, provider-order, native-name fallback and title-presentation observations below. Format 6 synchronizes English display fields only, permits labelled machine translation, uses exact LibreDMM product evidence for nullable R18 DVD IDs, and does not derive descriptions from titles. Provider availability varies by date and network. JAVMovieScraper v0.3.7 has since been installed and launched locally; its tested legacy scrapers failed against current provider responses.
+
 Flow uses independent parsers for public provider responses. The following projects were reviewed for provider contracts and identity handling. Their GUIs and complete toolchains were not installed or executed. The live tests below exercise the provider endpoints, alongside Flow's own offline parser tests.
 
 | Reference project | Inspected revision and evidence | Result used by Flow |

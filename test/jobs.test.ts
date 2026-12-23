@@ -627,7 +627,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await db.prepare('UPDATE pool_lock SET maintained_at=0 WHERE id=1').run();
     await expect(await call('/worker/work-state',undefined,workerToken),200);
     assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first('status'),'queued');
-    await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify({automatic:true,projectData:{presentation:{language:'en',formatVersion:2,untranslatedFields:{malformed:true}}}}),retryJob.id).run();
+    await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify({automatic:true,projectData:{presentation:{language:'en',formatVersion:6,untranslatedFields:{malformed:true}}}}),retryJob.id).run();
     await db.prepare("UPDATE metadata_tasks SET status='approved',attempts=2,next_retry_at=? WHERE job_id=?").bind(now()-1,retryJob.id).run();
     await db.prepare('UPDATE pool_lock SET maintained_at=0 WHERE id=1').run();
     await expect(await call('/worker/work-state',undefined,workerToken),200);

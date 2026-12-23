@@ -4,7 +4,7 @@ import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from './ui/tab
 
 type CastSource={provider:string;sourceId?:string;sourceUrl?:string;referenceCode?:string;fetchedAt?:string};
 type CastMember={name:string;originalNames:string[];aliases:string[];englishAvailable:boolean;sources:CastSource[];nameProvenance?:CastSource};
-const providerHosts:Record<string,string>={r18dev:'r18.dev',libredmm:'libredmm.com',javtrailers:'javtrailers.com',javlibrary:'javlibrary.com',javdb:'javdb.com',javbus:'javbus.com'};
+const providerHosts:Record<string,string>={releaseindex:'releaseindex.app',javdatabase:'javdatabase.com',javmost:'javmost.ws',javguru:'jav.guru',r18dev:'r18.dev',libredmm:'libredmm.com',javtrailers:'javtrailers.com',javlibrary:'javlibrary.com',javdb:'javdb.com',javbus:'javbus.com'};
 const record=(value:unknown):Record<string,unknown>|null=>value!==null&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:null;
 const string=(value:unknown):string|null=>typeof value==='string'&&value.trim()?value.trim():null;
 const strings=(value:unknown):string[]=>Array.isArray(value)?value.map(string).filter((item):item is string=>item!==null):[];
@@ -33,6 +33,7 @@ function link(item:CastSource,label:string){
 
 export function MetadataCast({projectData}:{projectData?:Record<string,unknown>}){
   const project=record(projectData),cast=members(project?.cast);
+  const unresolved=members(project?.unresolvedCastCredits);
   const titleDisplay=record(project?.titleDisplay),fullTitle=titleDisplay?.method==='source-excerpt'?string(titleDisplay.fullTitle):null;
   const sourceTitle=fullTitle?<details className="rounded-md border p-3"><summary className="cursor-pointer text-xs font-medium">Full provider title</summary><p className="mt-2 break-words text-sm">{fullTitle}</p><p className="mt-2 text-xs text-muted-foreground">The display title is a shortened excerpt of this source title.</p></details>:null;
   if(!cast.length)return sourceTitle;
@@ -57,6 +58,7 @@ export function MetadataCast({projectData}:{projectData?:Record<string,unknown>}
       </div>
     </details>
     {sourceTitle}
+    {unresolved.length>0&&<details className="rounded-md border p-3"><summary className="cursor-pointer text-xs font-medium">Unmatched source credits ({unresolved.length})</summary><p className="mt-2 text-xs text-muted-foreground">These spellings are retained for review. They are not counted as additional people or synchronized as duplicate performers.</p><ul className="mt-2 flex flex-col gap-2 text-sm">{unresolved.map((person,index)=><li key={index}>{person.name} <span className="text-xs text-muted-foreground">{person.sources.map(source=>source.provider).join(', ')}</span></li>)}</ul></details>}
     {originalTitle&&removedNames.length>0&&<p className="break-words text-xs text-muted-foreground">Title cleanup removed {removedNames.join(', ')} from &ldquo;{originalTitle}&rdquo;{method?' ('+method.replaceAll('_',' ')+')':''}.</p>}
   </section>;
 }

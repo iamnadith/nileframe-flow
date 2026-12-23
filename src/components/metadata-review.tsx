@@ -12,6 +12,7 @@ import {Field,FieldGroup,FieldLabel,FieldDescription,FieldSet,FieldLegend} from 
 import {Input} from './ui/input';
 import {Textarea} from './ui/textarea';
 import {MetadataCast} from './metadata-cast';
+import {MetadataTextSources} from './metadata-text-sources';
 import {Select,SelectContent,SelectGroup,SelectItem,SelectTrigger,SelectValue} from './ui/select';
 
 type Review={
@@ -131,6 +132,7 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
       <DialogFooter className="mt-5 border-t pt-4"><Button asChild variant="outline"><a href={'/?view=library&q='+encodeURIComponent(data.job.reference_code)}><BookOpen data-icon="inline-start"/>View in library</a></Button><Button disabled={saving||selected!=='current'&&!match||snapshot.version!==data.job.metadata_version}>{saving&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}Approve for sync</Button></DialogFooter>
     </form>
     <MetadataCast projectData={record.projectData}/>
+    <MetadataTextSources projectData={record.projectData}/>
     {originals.length>0&&<details className="rounded-md border p-3"><summary className="cursor-pointer text-xs font-medium">Original provider metadata{presentation.originalLanguage?' / '+presentation.originalLanguage:''}</summary><dl className="mt-3 flex flex-col gap-3">{originals.map(([field,value])=><div key={field}><dt className="text-xs capitalize text-muted-foreground">{field}</dt><dd className="mt-1 break-words text-sm">{Array.isArray(value)?value.join(', '):String(value)}</dd></div>)}</dl></details>}
     <FieldSources provenance={snapshot.provenance}/>
   </>;

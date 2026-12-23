@@ -17,9 +17,10 @@ const candidate=z.object({provider:z.string().min(1).max(100),referenceCode:z.st
 const normalized=normalizeReferenceCode;
 function verifiedCandidate(value:z.infer<typeof candidate>,referenceCode:string){
   const provider=value.provider.trim().toLowerCase();
-  const providers:Record<string,string[]>={javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
+  const providers:Record<string,string[]>={javdatabase:['javdatabase.com','www.javdatabase.com'],javmost:['javmost.ws','www.javmost.ws','javmost.com','www.javmost.com'],javguru:['jav.guru','www.jav.guru'],javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
   const presentation=value.projectData.presentation as {language?:string;formatVersion?:number;untranslatedFields?:unknown}|undefined;
-  if(presentation?.language!=='en'||![2,3,4,5].includes(presentation.formatVersion??0))return false;
+  if(presentation?.language!=='en'||![2,3,4,5,6].includes(presentation.formatVersion??0))return false;
+  if(Number(presentation.formatVersion)>=6&&[...JSON.stringify(value.patch)].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character)))return false;
   // Proper names retain their verified native spelling when no authoritative
   // Romanized alias exists. Narrative and taxonomy fields still use English.
   const english={...value.patch};delete english.performers;delete english.studio;
@@ -50,13 +51,24 @@ function preserveVerifiedEnglish(incoming:z.infer<typeof candidate>,saved:string
   const nextDisplay=incoming.projectData.presentation as Record<string,unknown>;
   // Old finite runners can finish after an installation upgrade. Their legacy
   // record must not replace a verified full-cast record from the newer pipeline.
-  if(Number(display.formatVersion)>=4&&Number(nextDisplay.formatVersion)<Math.min(5,Number(display.formatVersion)))return prior;
+  if(Number(display.formatVersion)>=4&&Number(nextDisplay.formatVersion)<Math.min(6,Number(display.formatVersion)))return prior;
   const currentFullCast=Number(nextDisplay.formatVersion)>=4&&Array.isArray(incoming.projectData.cast)&&incoming.projectData.cast.length>0;
   const missing=new Set(Array.isArray(nextDisplay.untranslatedFields)?nextDisplay.untranslatedFields:[]);
   const priorMissing=new Set(Array.isArray(display.untranslatedFields)?display.untranslatedFields:[]);
   const patch:Record<string,unknown>={...incoming.patch},proof={...incoming.provenance},kept=new Set<string>();
+  const oldDisplay=prior.projectData.titleDisplay as {method?:string;fullTitle?:string}|undefined;
+  const oldCleanup=prior.projectData.titleCleanup as {originalTitle?:string}|undefined;
+  const repairingExcerpt=Number(nextDisplay.formatVersion)>=6&&oldDisplay?.method==='source-excerpt';
+  const derivedDescription=repairingExcerpt&&typeof prior.patch.semanticDescription==='string'&&
+    [oldDisplay?.fullTitle,oldCleanup?.originalTitle].includes(prior.patch.semanticDescription);
+  if(derivedDescription&&patch.semanticDescription===undefined){
+    patch.semanticDescription='';proof.semanticDescription=prior.provenance.semanticDescription;
+    incoming={...incoming,projectData:{...incoming.projectData,repairedFields:['semanticDescription']}};
+  }
   for(const [field,value] of Object.entries(prior.patch)){
+    if(Number(nextDisplay.formatVersion)>=6&&[...JSON.stringify(value)].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character)))continue;
     if(field==='referenceCode'||field==='title'&&typeof value==='string'&&normalized(value)===normalized(referenceCode))continue;
+    if(repairingExcerpt&&field==='title'||derivedDescription&&field==='semanticDescription')continue;
     // A complete cast can contain names whose English spelling is unavailable.
     // An older English subset must not replace those additional verified actors.
     if(field==='performers'&&(currentFullCast||Array.isArray(value)&&Array.isArray(patch[field])&&patch[field].length>value.length))continue;
@@ -66,7 +78,7 @@ function preserveVerifiedEnglish(incoming:z.infer<typeof candidate>,saved:string
       kept.add(field);
     }
   }
-  if(!kept.size)return incoming;
+  if(!kept.size)return candidate.parse({...incoming,patch,provenance:proof});
   const kinds:Record<string,string>={performer:'performers',studio:'studio',tag:'tags',series:'series',director:'director',label:'label'};
   const entities=new Map<string,unknown>();
   for(const [records,old] of [[incoming.projectData.entities,false],[prior.projectData.entities,true]] as const){
@@ -88,7 +100,9 @@ function preserveVerifiedEnglish(incoming:z.infer<typeof candidate>,saved:string
       summary[name]=[...fields];
     }
   }
-  return candidate.parse({...incoming,provider:'multi-source',patch,provenance:proof,projectData:{...prior.projectData,...incoming.projectData,
+  const mergedProject={...prior.projectData,...incoming.projectData};
+  if(repairingExcerpt)delete mergedProject.titleDisplay;
+  return candidate.parse({...incoming,provider:'multi-source',patch,provenance:proof,projectData:{...mergedProject,
     ...(summary?{completeness:summary}:{}),entities:[...entities.values()].slice(0,1024),presentation:{...nextDisplay,untranslatedFields:[...missing],
       notes:(Array.isArray(nextDisplay.notes)?nextDisplay.notes:[]).filter(note=>typeof note==='string'&&(!kept.has('title')||!/(?:English.*title.*unavailable|retains the original source video title)/i.test(note)))}}});
 }
@@ -259,7 +273,9 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
     throw new HTTPException(409,{message:'The metadata acknowledgement does not match this registration.'});
   const receipt=warnings.length?{...acknowledgement,ignored:[...new Set([...acknowledgement.ignored,...warnings.map(warning=>warning.field)])],
     warnings:[...(Array.isArray(acknowledgement.warnings)?acknowledgement.warnings:[]),...warnings]}:acknowledgement;
-  const status=Object.keys(receipt.conflicts).length?'conflict':receipt.ignored.length?'partial':'synced';
+  const coverage=metadata.projectData as {translationPending?:unknown[];unsyncedTags?:unknown[];castSummary?:{needsIdentityReview?:boolean};presentation?:{formatVersion?:number;untranslatedFields?:unknown[]}}|undefined;
+  const pendingEnglish=metadata.automatic&&Number(coverage?.presentation?.formatVersion)>=6&&Boolean(coverage?.translationPending?.length||coverage?.unsyncedTags?.length||coverage?.presentation?.untranslatedFields?.length||coverage?.castSummary?.needsIdentityReview);
+  const status=Object.keys(receipt.conflicts).length?'conflict':receipt.ignored.length||pendingEnglish?'partial':'synced';
   const referenceOnly=job.metadata_version===0||metadata.referenceOnly===true;
   await currentMetadata();
   const changed=await c.env.DB.prepare("UPDATE jobs SET metadata_receipt=?,metadata_revision=?,metadata_synced_version=?,metadata_status=CASE WHEN ?=1 AND ?='synced' THEN metadata_status ELSE ? END WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND metadata_synced_version<? AND metadata_revision<=? AND metadata_version=? AND reference_code=? AND (?::bigint IS NULL OR coalesce((SELECT version FROM panel_group_mappings WHERE panel_id=jobs.panel_id),0)=?)")

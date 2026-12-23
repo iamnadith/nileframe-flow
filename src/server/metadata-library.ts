@@ -6,8 +6,8 @@ import {digest,now} from './security';
 import type {ContextEnv,Env} from './types';
 
 const kinds=['performer','studio','series','tag','director','label'] as const;
-const providers=['javbus','javdb','javlibrary','libredmm','javtrailers','dmm','r18','r18dev','manual'] as const;
-const sourceHosts:Record<string,string[]>={javbus:['javbus.com'],javdb:['javdb.com'],javlibrary:['javlibrary.com'],libredmm:['libredmm.com'],javtrailers:['javtrailers.com'],dmm:['dmm.co.jp','dmm.com'],r18:['r18.com'],r18dev:['r18.dev'],manual:[]};
+const providers=['releaseindex','javdatabase','javmost','javguru','javbus','javdb','javlibrary','libredmm','javtrailers','dmm','r18','r18dev','manual'] as const;
+const sourceHosts:Record<string,string[]>={releaseindex:['releaseindex.app'],javdatabase:['javdatabase.com'],javmost:['javmost.ws','javmost.com'],javguru:['jav.guru'],javbus:['javbus.com'],javdb:['javdb.com'],javlibrary:['javlibrary.com'],libredmm:['libredmm.com'],javtrailers:['javtrailers.com'],dmm:['dmm.co.jp','dmm.com'],r18:['r18.com'],r18dev:['r18.dev'],manual:[]};
 const entityInput=z.object({kind:z.enum(kinds),provider:z.enum(providers),sourceId:z.string().trim().min(1).max(255),
   name:z.string().trim().min(1).max(255),originalName:z.string().trim().max(255).optional(),aliases:z.array(z.string().trim().min(1).max(255)).max(30).default([]),
   sourceUrl:z.string().max(2048).optional(),imageUrl:z.string().max(2048).optional()});
@@ -29,7 +29,7 @@ function sourceURL(provider:string,value:string|undefined){
   const safe=publicURL(value);
   if(!safe)return null;
   const host=new URL(safe).hostname.replace(/^www\./,'');
-  return sourceHosts[provider].includes(host)?safe:null;
+  return sourceHosts[provider]?.includes(host)?safe:null;
 }
 function text(value:unknown,max=255){return typeof value==='string'?value.trim().slice(0,max):'';}
 function nonLatin(value:string){return [...value].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character));}
@@ -55,6 +55,12 @@ function boundedValue(value:unknown,depth=0):unknown{
 }
 function projectRecord(project:Record<string,unknown>){
   const output:Record<string,unknown>={};
+  if(Array.isArray(project.textSources))output.textSources=project.textSources.slice(0,60).flatMap(value=>{
+    if(!value||typeof value!=='object'||Array.isArray(value))return [];
+    const row=value as Record<string,unknown>,provider=text(row.provider,100),field=text(row.field,40),language=text(row.language,20);
+    if(!['title','semanticDescription','caption'].includes(field)||!['en','ja','original'].includes(language)||!sourceURL(provider,text(row.sourceUrl,2048)))return [];
+    return [{field,language,provider,value:text(row.value,1000),sourceField:text(row.sourceField,100),translationStatus:text(row.translationStatus,50),sourceUrl:sourceURL(provider,text(row.sourceUrl,2048)),referenceCode:text(row.referenceCode),fetchedAt:text(row.fetchedAt,64)}];
+  });
   for(const key of projectFields)if(project[key]!==undefined)output[key]=boundedValue(project[key]);
   for(const key of imageFields){const url=publicURL(text(project[key],2048));if(url)output[key]=url;}
   if(project.artwork&&typeof project.artwork==='object'&&!Array.isArray(project.artwork)){
@@ -84,7 +90,7 @@ function projectRecord(project:Record<string,unknown>){
     output.performerLookups=project.performerLookups.slice(0,100).flatMap(value=>{
       if(!value||typeof value!=='object'||Array.isArray(value))return [];
       const record=value as Record<string,unknown>,provider=text(record.provider,100);
-      if(provider!=='javtrailers')return [];
+      if(!['javtrailers','javdatabase','releaseindex'].includes(provider))return [];
       const url=sourceURL(provider,text(record.sourceUrl,2048));
       return [{provider,sourceId:text(record.sourceId),status:record.status==='verified'&&url?'verified':'unavailable',
         ...(url?{name:text(record.name),originalName:text(record.originalName),sourceUrl:url,fetchedAt:text(record.fetchedAt,64)}:{})}];
@@ -97,11 +103,11 @@ function projectRecord(project:Record<string,unknown>){
       const proof=(value as Record<string,unknown>).nameProvenance;
       if(!proof||typeof proof!=='object'||Array.isArray(proof))return [];
       const record=proof as Record<string,unknown>;
-      if(record.provider!=='javtrailers')return [];
-      const url=sourceURL('javtrailers',text(record.sourceUrl,2048));
+        if(!['javtrailers','javdatabase','releaseindex'].includes(String(record.provider)))return [];
+      const url=sourceURL(String(record.provider),text(record.sourceUrl,2048));
       if(!url)return [];
       return [{kind:parsed.data.kind,provider:parsed.data.provider,sourceId:parsed.data.sourceId,name:parsed.data.name,
-        nameProvenance:{provider:'javtrailers',sourceId:text(record.sourceId),sourceUrl:url,fetchedAt:text(record.fetchedAt,64)}}];
+        nameProvenance:{provider:String(record.provider),sourceId:text(record.sourceId),sourceUrl:url,fetchedAt:text(record.fetchedAt,64)}}];
     });
   }
   if(Array.isArray(project.cast)){
@@ -132,6 +138,7 @@ function projectRecord(project:Record<string,unknown>){
     const display=project.titleDisplay as Record<string,unknown>;
     if(display.method==='source-excerpt')output.titleDisplay={method:'source-excerpt',fullTitle:text(display.fullTitle,1000),maxLength:120};
   }
+  for(const field of ['unresolvedCastCredits','tagSources','unsyncedTags','textAvailability','translations','translationPending'])if(project[field]!==undefined)output[field]=boundedValue(project[field]);
   if(project.providerData&&typeof project.providerData==='object'&&!Array.isArray(project.providerData)){
     output.providerData=Object.fromEntries(Object.entries(project.providerData).filter(([provider])=>providers.includes(provider as typeof providers[number])).slice(0,8)
       .map(([provider,value])=>[provider,value&&typeof value==='object'&&!Array.isArray(value)?Object.fromEntries(projectFields.filter(key=>key in value).map(key=>[key,boundedValue((value as Record<string,unknown>)[key])])):{}]));
@@ -181,9 +188,9 @@ function entityWithNameSource(entity:Record<string,unknown>,projects:unknown[]){
     for(const value of records){
       if(!value||typeof value!=='object'||value.kind!==entity.kind||value.provider!==entity.provider||value.sourceId!==entity.sourceId||value.name!==entity.name)continue;
       const proof=value.nameProvenance;
-      if(!proof||typeof proof!=='object'||proof.provider!=='javtrailers')continue;
-      const url=sourceURL('javtrailers',text(proof.sourceUrl,2048));
-      if(url)return entityResponse({...entity,nameProvenance:{provider:'javtrailers',sourceId:text(proof.sourceId),sourceUrl:url,fetchedAt:text(proof.fetchedAt,64)}});
+        if(!proof||typeof proof!=='object'||!['javtrailers','javdatabase','releaseindex'].includes(String(proof.provider)))continue;
+      const url=sourceURL(String(proof.provider),text(proof.sourceUrl,2048));
+      if(url)return entityResponse({...entity,nameProvenance:{provider:String(proof.provider),sourceId:text(proof.sourceId),sourceUrl:url,fetchedAt:text(proof.fetchedAt,64)}});
     }
   }
   return entityResponse(entity);

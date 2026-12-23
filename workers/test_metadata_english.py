@@ -1,0 +1,168 @@
+"""Offline coverage for English source identity, translation and HTTP bounds."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import urllib.parse
+
+spec=importlib.util.spec_from_file_location('english_runner',Path(__file__).with_name('flow-worker.py'))
+runner=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+class CatalogIdentity(unittest.TestCase):
+    def test_additional_native_male_credit_gets_profile_name_without_replacing_lead(self):
+        profile={'provider':'releaseindex','sourceId':'/performer/english-actor','sourceUrl':'https://releaseindex.app/performer/english-actor','name':'English Actor','originalName':'男優','aliases':['男優'],'status':'verified','fetchedAt':'2026-12-24T00:00:00Z'}
+        proof={'provider':'javdb','referenceCode':'ABC-001','sourceUrl':'https://javdb.com/v/example','fetchedAt':'2026-12-24T00:00:00Z'}
+        record={'provider':'javdb','referenceCode':'ABC-001','patch':{'title':'A source title','performers':['English Lead','男優']},'provenance':{field:proof for field in ['title','performers']},'projectData':{'entities':[{'kind':'performer','provider':'javdb','sourceId':'lead','name':'English Lead','aliases':[]},{'kind':'performer','provider':'javdb','sourceId':'male','name':'男優','originalName':'男優','aliases':[]}]}}
+        with patch.object(runner,'releaseindex_performer',return_value=profile) as lookup:runner.enrich_cast_profiles([record]);lookup.assert_called_once_with('男優')
+        result=runner.english_metadata('ABC-001',[record]);self.assertEqual(result['patch']['performers'],['English Lead','English Actor'])
+        actor=result['projectData']['cast'][1];self.assertEqual(actor['nameProvenance']['sourceUrl'],profile['sourceUrl']);self.assertIn('男優',actor['originalNames'])
+
+    def test_all_gender_profile_search_requires_exact_native_alias(self):
+        listing='<a href="mailto:help@example.test">Help</a><a href="/performer/example-name">Example Name</a>'
+        profile='<h1 class="person-hero-name">Example Name</h1><p class="person-aliases"><span class="aliases-label">Also credited as:</span>Other Alias, 例名</p>'
+        result=runner.releaseindex_performer('例名',listing,profile)
+        self.assertEqual(result['name'],'Example Name');self.assertEqual(result['originalName'],'例名')
+        with self.assertRaises(ValueError):runner.releaseindex_performer('別人',listing,profile)
+        with self.assertRaises(ValueError):runner.releaseindex_performer('例名',listing+'<a href="/performer/other">Other</a>',profile)
+        with self.assertRaises(ValueError):runner.releaseindex_performer('例名',listing.replace('/performer/example-name','https://evil.example/performer/example-name'),profile)
+
+    JDB='''<div class="entry-content"><p><b>DVD ID:</b> ABC-001</p>
+      <p><b>Title:</b> A source English title</p><p><b>Idol(s)/Actress(es):</b>
+      <a href="/idols/example-name/">Example Name</a></p><p><b>Genre(s):</b>
+      <a href="/genres/drama/">Drama</a></p></div>'''
+    MOST='''<h1 class="page-header">ABC-001</h1><div class="card-block">
+      <h2 class="card-title">ABC-001</h2><h2 class="card-title">A source English title</h2>
+      <a href="/star/example/">Example Name</a></div><div class="card-block">
+      <h2 class="card-title">OTHER-002</h2><a href="/star/other/">Other Actor</a></div>
+      <script type="application/ld+json">{"description":"Promotional text"}</script>'''
+
+    def test_catalogs_read_explicit_titles_not_promotional_descriptions(self):
+        for provider,html in [('javdatabase',self.JDB),('javmost',self.MOST)]:
+            with self.subTest(provider=provider):
+                result=runner.english_catalog_metadata('ABC-001',provider,html)
+                self.assertEqual(result['patch']['title'],'A source English title')
+                self.assertEqual(result['patch']['performers'],['Example Name'])
+                self.assertNotIn('semanticDescription',result['patch'])
+
+    def test_wrong_or_duplicate_release_is_rejected(self):
+        for html in [self.JDB.replace('ABC-001','OTHER-002'),self.JDB.replace('</div>','<p><b>DVD ID:</b> ABC-001</p></div>')]:
+            with self.assertRaises(ValueError):runner.english_catalog_metadata('ABC-001','javdatabase',html)
+        with self.assertRaises(ValueError):runner.english_catalog_metadata('ABC-001','javmost',self.MOST.replace('ABC-001','OTHER-002'))
+
+    def test_untrusted_credit_links_are_not_collected(self):
+        result=runner.english_catalog_metadata('ABC-001','javdatabase',self.JDB.replace('/idols/example-name/','https://evil.example/idols/example/'))
+        self.assertNotIn('performers',result['patch'])
+
+    def test_profile_requires_matching_heading_and_explicit_native_identity(self):
+        credit={'sourceUrl':'https://www.javdatabase.com/idols/example-name/','name':'Example Name'}
+        html='<h1 class="idol-name">Example Name - JAV Profile</h1><div class="entry-content"><p><b>JP:</b> 例名 <b>Alt:</b> Other Name<br><b>Height:</b> 160</p></div>'
+        result=runner.javdatabase_performer(credit,html)
+        self.assertEqual(result['originalName'],'例名');self.assertEqual(result['aliases'],['Other Name'])
+        with self.assertRaises(ValueError):runner.javdatabase_performer(credit,html.replace('Example Name -','Wrong Name -'))
+        with self.assertRaises(ValueError):runner.javdatabase_performer({**credit,'sourceUrl':'https://evil.example/idols/example-name/'},html)
+
+    def test_nullable_r18_identifier_requires_exact_verified_product_chain(self):
+        identity={'provider':'libredmm','referenceCode':'ABC-001','provenance':{'referenceCode':{'sourceUrl':'https://www.libredmm.com/movies/ABC-001'}},'projectData':{'contentId':'abc00001','preferredProduct':{'contentId':'abc00001','sourceUrl':'https://video.dmm.co.jp/av/content/?id=abc00001'}}}
+        detail={'content_id':'abc00001','dvd_id':None,'title_en':'A source title','title_ja':'作品'}
+        result=runner.r18dev_metadata('ABC-001',detail=detail,identity=identity)
+        self.assertEqual(result['referenceCode'],'ABC-001')
+        with self.assertRaises(ValueError):runner.r18dev_metadata('ABC-001',{'content_id':'abc00001'},detail)
+        for change in [{'content_id':'other'},{'dvd_id':'OTHER-002'}]:
+            with self.assertRaises(ValueError):runner.r18dev_metadata('ABC-001',detail={**detail,**change},identity=identity)
+
+class EnglishTranslation(unittest.TestCase):
+    def setUp(self):runner._translation_cache.clear()
+
+    def test_unmatched_source_credit_needs_review_and_genre_overflow_is_retained(self):
+        proof={'provider':'r18dev','referenceCode':'ABC-001','sourceUrl':'https://r18.dev/videos/vod/movies/detail/-/combined=abc00001/json','fetchedAt':'2026-12-24T00:00:00Z'}
+        first={'provider':'r18dev','referenceCode':'ABC-001','patch':{'title':'Source title','performers':['Example Name'],'tags':['Genre '+str(i) for i in range(24)]},'provenance':{field:proof for field in ['title','performers','tags']},'projectData':{'entities':[{'kind':'performer','provider':'r18dev','sourceId':'1','name':'Example Name','originalName':'例名','aliases':[]}]}}
+        otherproof={**proof,'provider':'javmost','sourceUrl':'https://www.javmost.ws/ABC-001/'}
+        second={'provider':'javmost','referenceCode':'ABC-001','patch':{'performers':['Unknown Spelling'],'tags':['Additional Genre']},'provenance':{field:otherproof for field in ['performers','tags']},'projectData':{'entities':[{'kind':'performer','provider':'javmost','sourceId':'unknown','name':'Unknown Spelling','identityEvidence':'source-credit','aliases':[]}]}}
+        result=runner.english_metadata('ABC-001',[first,second]);data=result['projectData']
+        self.assertEqual(result['patch']['performers'],['Example Name']);self.assertTrue(data['castSummary']['needsIdentityReview'])
+        self.assertEqual(data['unresolvedCastCredits'][0]['name'],'Unknown Spelling')
+        self.assertEqual(len(result['patch']['tags']),24);self.assertEqual(len(data['genres']),25)
+        self.assertEqual(data['unsyncedTags'],['Additional Genre'])
+
+    def test_published_title_is_preferred_to_declared_machine_title(self):
+        proof={'provider':'r18dev','referenceCode':'ABC-001','sourceUrl':'https://r18.dev/videos/vod/movies/detail/-/combined=abc00001/json','fetchedAt':'2026-12-24T00:00:00Z'}
+        first={'provider':'r18dev','referenceCode':'ABC-001','patch':{'title':'Machine source title'},'provenance':{'title':proof},'projectData':{'titleTranslationStatus':'declared-machine','englishTitleUsable':True}}
+        second={'provider':'javdatabase','referenceCode':'ABC-001','patch':{'title':'Published source title'},'provenance':{'title':{**proof,'provider':'javdatabase','sourceUrl':'https://www.javdatabase.com/movies/abc-001/'}},'projectData':{'englishTitleSource':'source-published'}}
+        self.assertEqual(runner.english_metadata('ABC-001',[first,second])['patch']['title'],'Published source title')
+
+    def test_utf8_chunks_and_verified_names_are_preserved_and_cached_per_asset_code(self):
+        calls=[]
+        def response(url,**kwargs):
+            text=urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)['q'][0];calls.append(text)
+            self.assertLessEqual(len(text.encode('utf-8')),450)
+            token='NFPROTECTEDNAME0000'
+            return {'responseStatus':200,'responseData':{'translatedText':'English summary '+(token if token in text else '')}}
+        source='例名。'+'これは説明です。'*55
+        cast=[{'englishAvailable':True,'name':'Example Name','originalNames':['例名'],'aliases':[]}]
+        with patch.object(runner,'public_html',side_effect=response):
+            first=runner.translate_source_text('ABC-001',source,cast)
+            self.assertIn('Example Name',first['text']);self.assertFalse(first['reviewed'])
+            count=len(calls);self.assertGreater(count,1)
+            self.assertEqual(runner.translate_source_text('ABC-001',source,cast),first);self.assertEqual(len(calls),count)
+            runner.translate_source_text('OTHER-002',source,cast);self.assertGreater(len(calls),count)
+
+    def test_quota_native_output_and_changed_names_are_rejected(self):
+        cast=[{'englishAvailable':True,'name':'Example Name','originalNames':['例名'],'aliases':[]}]
+        for response in [{'responseStatus':429},{'responseStatus':200,'quotaFinished':True},
+                         {'responseStatus':200,'responseData':{'translatedText':'日本語'}},
+                         {'responseStatus':200,'responseData':{'translatedText':'Changed actor name'}}]:
+            with self.subTest(response=response),patch.object(runner,'public_html',return_value=response):
+                with self.assertRaises(ValueError):runner.translate_source_text('ABC-001','例名の説明',cast)
+
+    def test_translation_is_only_for_real_missing_source_fields(self):
+        proof={'provider':'libredmm','referenceCode':'ABC-001','sourceUrl':'https://www.libredmm.com/movies/ABC-001','fetchedAt':'2026-12-24T00:00:00Z'}
+        record={'provider':'libredmm','referenceCode':'ABC-001','patch':{'title':'Actual source title'},'provenance':{'title':proof,'referenceCode':proof},'projectData':{'original':{'title':'作品','semanticDescription':'実際の説明'}}}
+        with patch.object(runner,'translate_source_text',return_value={'text':'An English synopsis.','engine':'fixture','reviewed':False}) as translate:
+            result=runner.english_metadata('ABC-001',[record],translate_missing=True)
+            self.assertEqual(result['patch']['title'],'Actual source title');self.assertEqual(result['patch']['semanticDescription'],'An English synopsis.')
+            translate.assert_called_once();self.assertEqual(translate.call_args.args[1],'実際の説明')
+            self.assertNotIn('caption',result['patch'])
+        with patch.object(runner,'translate_source_text',side_effect=ValueError('quota')):
+            result=runner.english_metadata('ABC-001',[record],translate_missing=True)
+            self.assertNotIn('semanticDescription',result['patch']);self.assertEqual(result['projectData']['translationPending'],['semanticDescription'])
+
+class CurlTransport(unittest.TestCase):
+    def test_expired_shared_lookup_budget_performs_no_network_request(self):
+        token=runner._metadata_deadline.set(runner.time.monotonic()-1)
+        try:
+            with patch.dict(os.environ,{'FLOW_METADATA_HTTP_CLIENT':'curl'}),patch.object(runner.shutil,'which',return_value='curl'),patch.object(runner.subprocess,'run') as request:
+                with self.assertRaises(TimeoutError):runner.public_html('https://example.test/a',allowed_hosts={'example.test'})
+                request.assert_not_called()
+        finally:runner._metadata_deadline.reset(token)
+
+    def test_lookup_resets_budget_after_failure(self):
+        worker=object.__new__(runner.Worker)
+        with patch.object(worker,'_lookup_metadata',side_effect=ValueError('fixture')):
+            with self.assertRaises(ValueError):worker.lookup_metadata({})
+        self.assertIsNone(runner._metadata_deadline.get())
+
+    def run_response(self,status=200,headers=b'',body=b'{"ok":true}',returncode=0):
+        def run(args,**kwargs):
+            self.assertNotIn('--insecure',args);self.assertNotIn('-k',args);self.assertNotIn('--location',args)
+            self.assertFalse(kwargs.get('shell',False));self.assertIn('=https',args)
+            Path(args[args.index('--output')+1]).write_bytes(body)
+            Path(args[args.index('--dump-header')+1]).write_bytes(b'HTTP/2 '+str(status).encode()+b'\r\n'+headers+b'\r\n')
+            return SimpleNamespace(returncode=returncode,stdout=str(status).encode())
+        return run
+
+    def test_bounded_json_and_trusted_redirect(self):
+        with patch.dict(os.environ,{'FLOW_METADATA_HTTP_CLIENT':'curl'}),patch.object(runner.shutil,'which',return_value='curl'),patch.object(runner.subprocess,'run',side_effect=self.run_response()):
+            self.assertEqual(runner.public_html('https://example.test/a',allowed_hosts={'example.test'},as_json=True),{'ok':True})
+        with patch.dict(os.environ,{'FLOW_METADATA_HTTP_CLIENT':'curl'}),patch.object(runner.shutil,'which',return_value='curl'),patch.object(runner.subprocess,'run',side_effect=self.run_response(302,b'Location: https://evil.test/\r\n')) as fetch:
+            with self.assertRaises(ValueError):runner.public_html('https://example.test/a',allowed_hosts={'example.test'})
+            self.assertEqual(fetch.call_count,1)
+
+    def test_timeout_size_and_http_failures_are_not_successful_metadata(self):
+        for status,code,error in [(200,28,TimeoutError),(200,63,ValueError),(403,0,runner.urllib.error.HTTPError)]:
+            with self.subTest(status=status,code=code),patch.dict(os.environ,{'FLOW_METADATA_HTTP_CLIENT':'curl'}),patch.object(runner.shutil,'which',return_value='curl'),patch.object(runner.subprocess,'run',side_effect=self.run_response(status,returncode=code)):
+                with self.assertRaises(error):runner.public_html('https://example.test/a',allowed_hosts={'example.test'})

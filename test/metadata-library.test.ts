@@ -50,6 +50,31 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     {kind:'tag',provider:'javdb',sourceId:'tag-1',name:'Example Tag',sourceUrl:'https://javdb.com/tags/tag-1'},
   ]}};
   const first=await job('abc_001',modern);
+  await t.test('English source and translation evidence is separate from original text and rejects untrusted links',async()=>{
+    const proof={provider:'javdatabase',sourceUrl:'https://www.javdatabase.com/movies/TEXT-001/',referenceCode:'TEXT-001',fetchedAt:new Date().toISOString()};
+    const entry=await job('TEXT-001',{patch:{title:'Actual English title'},projectData:{presentation:{language:'en',formatVersion:6},textSources:[
+      {field:'title',language:'en',value:'Actual English title',sourceField:'title',translationStatus:'not-declared',...proof},
+      {field:'semanticDescription',language:'en',value:'Translated synopsis',sourceField:'semanticDescription',translationStatus:'machine-translated',...proof},
+      {field:'semanticDescription',language:'ja',value:'説明',sourceField:'description_ja',...proof},
+      {field:'title',language:'en',value:'Untrusted',...proof,sourceUrl:'https://evil.example/title'},
+      {field:'title',language:'en',value:'Unknown provider',...proof,provider:'unknown-provider'},
+    ],translationPending:['caption'],translations:{semanticDescription:{engine:'mymemory',reviewed:false}},unresolvedCastCredits:[{name:'Unmatched spelling'}]}});
+    await indexMetadata(env,entry.id);
+    const detail=await get('/library/movies/TEXT-001');
+    const data=detail.movie.projectData;
+    assert.equal(data.textSources.length,3);assert.equal(data.textSources[1].translationStatus,'machine-translated');
+    assert.equal(data.textSources[2].value,'説明');assert.deepEqual(data.translationPending,['caption']);
+    assert.equal(data.translations.semanticDescription.reviewed,false);assert.equal(data.unresolvedCastCredits[0].name,'Unmatched spelling');
+  });
+  await t.test('independent English actor profiles preserve the credited source identity',async()=>{
+    const proof={provider:'releaseindex',sourceId:'/performer/example-actor',sourceUrl:'https://releaseindex.app/performer/example-actor',fetchedAt:new Date().toISOString()};
+    const entity={...performer,provider:'javdb',sourceId:'male-credit',name:'English Actor',originalName:'男優',sourceUrl:'https://javdb.com/actors/male-credit',nameProvenance:proof};
+    const entry=await job('NAMEPROOF-001',{patch:{title:'A source title',performers:['English Actor']},projectData:{presentation:{language:'en',formatVersion:6},entities:[entity],cast:[{name:'English Actor',originalNames:['男優'],englishAvailable:true,sources:[{provider:'javdb',sourceId:'male-credit',sourceUrl:'https://javdb.com/actors/male-credit'}],nameProvenance:proof}]}});
+    await indexMetadata(env,entry.id);const detail=await get('/library/movies/NAMEPROOF-001');
+    assert.equal(detail.movie.projectData.cast[0].nameProvenance.sourceUrl,proof.sourceUrl);
+    const actor=detail.entities.find((entity:Record<string,unknown>)=>entity.sourceId==='male-credit');
+    assert.equal(actor.provider,'javdb');assert.equal(actor.nameProvenance.provider,'releaseindex');
+  });
   await t.test('same display name on different providers remains two linked performers',async()=>{
     assert.deepEqual(await indexMetadata(env,first.id),{indexed:true});
     const detail=await get('/library/movies/ABC-001');

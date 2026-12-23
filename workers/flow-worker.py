@@ -16,7 +16,9 @@ import shutil
 import re
 from datetime import datetime, timezone
 import signal
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -26,9 +28,10 @@ import uuid
 import unicodedata
 
 STAGES = ['queued', 'downloading', 'downloaded', 'uploading', 'uploaded', 'registering', 'registered', 'processing', 'completed']
-METADATA_PROVIDERS = frozenset({'r18dev','libredmm','javtrailers','javlibrary','javdb','javbus'})
+METADATA_PROVIDERS = frozenset({'r18dev','libredmm','javtrailers','javlibrary','javdb','javbus','javguru','javdatabase','javmost'})
 _libredmm_request_lock=threading.Lock()
 _libredmm_last_request=None
+_metadata_deadline=ContextVar('flow_metadata_deadline',default=None)
 
 def infer_reference_code(*values):
     texts = [re.sub('[\u2010\u2011\u2013\u2014_]', '-', unicodedata.normalize('NFKC', urllib.parse.unquote(str(value or ''))).upper()) for value in values]
@@ -60,6 +63,7 @@ def parse_date(value):
 
 def public_html(url, *, allowed_hosts=None, language=None, as_json=False, timeout=15):
     deadline=time.monotonic()+timeout
+    if _metadata_deadline.get() is not None:deadline=min(deadline,_metadata_deadline.get())
     def remaining():
         seconds=deadline-time.monotonic()
         if seconds<=0:raise TimeoutError('Metadata provider request budget expired')
@@ -74,6 +78,39 @@ def public_html(url, *, allowed_hosts=None, language=None, as_json=False, timeou
     if language:
         headers['Accept-Language']='en-US,en;q=0.9' if language=='en' else language
     request = urllib.request.Request(url, headers=headers)
+    curl_binary=shutil.which('curl')
+    if os.environ.get('FLOW_METADATA_HTTP_CLIENT','curl')=='curl' and curl_binary:
+        for _ in range(6):
+            validate(url)
+            with tempfile.TemporaryDirectory(prefix='flow-public-') as folder:
+                body_path=Path(folder)/'body';header_path=Path(folder)/'headers'
+                budget=remaining()
+                args=[curl_binary,'--silent','--show-error','--proto','=https','--max-time',str(budget),'--connect-timeout',str(min(5,budget)),
+                      '--max-filesize','2000000','--output',str(body_path),'--dump-header',str(header_path),'--write-out','%{http_code}']
+                for name,value in headers.items():args.extend(['--header',name+': '+value])
+                args.extend(['--url',url])
+                try:result=subprocess.run(args,capture_output=True,timeout=budget+1,check=False,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
+                except subprocess.TimeoutExpired:raise TimeoutError('Metadata provider request budget expired') from None
+                if result.returncode==28:raise TimeoutError('Metadata provider request budget expired')
+                if result.returncode==63:raise ValueError('Provider response too large')
+                if result.returncode:raise OSError('Metadata transport failed')
+                status=int(result.stdout.decode('ascii').strip())
+                if not header_path.exists() or header_path.stat().st_size>100000:raise ValueError('Invalid provider headers')
+                from email import message_from_bytes
+                blocks=header_path.read_bytes().replace(b'\r\n',b'\n').split(b'\n\n')
+                block=next((value for value in reversed(blocks) if value.startswith(b'HTTP/')),b'')
+                response_headers=message_from_bytes(block.split(b'\n',1)[1] if b'\n' in block else b'')
+                if status in {301,302,303,307,308}:
+                    location=response_headers.get('Location')
+                    if not location:raise ValueError('Invalid provider redirect')
+                    url=urllib.parse.urljoin(url,location);validate(url);continue
+                if not 200<=status<300:raise urllib.error.HTTPError(url,status,'Provider request failed',response_headers,None)
+                if not body_path.exists() or body_path.stat().st_size>2000000:raise ValueError('Provider response too large')
+                data=body_path.read_bytes()
+                if as_json:return json.loads(data)
+                from bs4 import BeautifulSoup
+                soup=BeautifulSoup(data,'html.parser');soup._flow_source_url=url;return soup
+        raise ValueError('Too many provider redirects')
     if allowed_hosts:
         class TrustedRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -124,6 +161,213 @@ def published_date(row, browser):
     # Unknown dates must stay in review; a recently discovered old page is not
     # proof that the video was published after the watcher's baseline.
     return None
+
+_catalog_profile_cache={}
+
+def releaseindex_performer(native,listing=None,profile=None):
+    """Resolve a credited native name only through an exact profile alias."""
+    if not isinstance(native,str) or not native.strip() or latin_text(native) or len(native)>80:raise ValueError('Invalid native performer name')
+    key=('releaseindex',native)
+    if listing is None and profile is None and key in _catalog_profile_cache:return _catalog_profile_cache[key].copy()
+    from bs4 import BeautifulSoup
+    hosts={'releaseindex.app'}
+    soup=public_html('https://releaseindex.app/search?'+urllib.parse.urlencode({'q':native,'gender':'all'}),allowed_hosts=hosts,timeout=8) if listing is None else BeautifulSoup(listing,'html.parser')
+    links=set()
+    for anchor in soup.select('a[href]'):
+        if not anchor['href'].startswith(('/performer/','https://releaseindex.app/performer/')):continue
+        address=urllib.parse.urljoin('https://releaseindex.app/',anchor['href']);parts=checked_url(address)
+        if parts.hostname=='releaseindex.app' and parts.port in (None,443) and re.fullmatch(r'/performer/[a-z0-9-]+',parts.path) and not parts.query:links.add(address)
+    if len(links)!=1:raise ValueError('Performer profile is missing or ambiguous')
+    source=links.pop()
+    soup=public_html(source,allowed_hosts=hosts,timeout=8) if profile is None else BeautifulSoup(profile,'html.parser')
+    heading=soup.select_one('h1.person-hero-name');aliases=soup.select_one('.person-aliases')
+    if not heading or not aliases:raise ValueError('Performer profile identity mismatch')
+    name=heading.get_text(' ',strip=True);label=aliases.select_one('.aliases-label')
+    if not label or label.get_text(' ',strip=True)!='Also credited as:':raise ValueError('Performer profile identity mismatch')
+    label.extract();names=[value.strip() for value in aliases.get_text(' ',strip=True).split(',') if value.strip()]
+    if native not in names or not latin_text(name) or len(name)>80:raise ValueError('Performer profile identity mismatch')
+    result={'provider':'releaseindex','sourceId':urllib.parse.urlsplit(source).path,'sourceUrl':source,'name':name,'originalName':native,'aliases':names[:30],'status':'verified','fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
+    if listing is None and profile is None:
+        if len(_catalog_profile_cache)>=128:_catalog_profile_cache.pop(next(iter(_catalog_profile_cache)))
+        _catalog_profile_cache[key]=result.copy()
+    return result
+
+def enrich_cast_profiles(candidates):
+    known={item.get('originalName') for candidate in candidates for item in candidate.get('projectData',{}).get('performerLookups',[]) if item.get('status')=='verified'}
+    attempted=set()
+    for candidate in candidates:
+        data=candidate.get('projectData',{})
+        for entity in data.get('entities',[]):
+            if entity.get('kind')!='performer' or latin_text(entity.get('name')):continue
+            native=entity.get('originalName') or entity.get('name')
+            if not native or native in known or native in attempted or len(attempted)>=16:continue
+            attempted.add(native)
+            try:data.setdefault('performerLookups',[]).append(releaseindex_performer(native));known.add(native)
+            except Exception:pass
+def javdatabase_performer(credit,html=None):
+    source=credit['sourceUrl'];parts=checked_url(source)
+    if parts.hostname not in {'javdatabase.com','www.javdatabase.com'} or parts.port not in (None,443) or not re.fullmatch(r'/idols/[a-z0-9-]+/',parts.path):raise ValueError('Untrusted performer profile')
+    cache_key=(source,credit['name'])
+    if html is None and cache_key in _catalog_profile_cache:return _catalog_profile_cache[cache_key].copy()
+    if html is None:soup=public_html(source,allowed_hosts={'javdatabase.com','www.javdatabase.com'},language='en',timeout=8)
+    else:
+        from bs4 import BeautifulSoup
+        soup=BeautifulSoup(html,'html.parser')
+    heading=soup.select_one('h1.idol-name')
+    name=re.sub(r'\s*-\s*JAV Profile\s*$','',heading.get_text(' ',strip=True)).strip() if heading else ''
+    if name.casefold()!=credit['name'].strip().casefold() or not latin_text(name):raise ValueError('Performer profile identity mismatch')
+    labels={}
+    for label in soup.select('.entry-content b,.entry-content strong'):
+        key=label.get_text(' ',strip=True).rstrip(':').lower()
+        if key not in {'jp','alt'}:continue
+        pieces=[]
+        for sibling in label.next_siblings:
+            if getattr(sibling,'name',None) in {'b','strong','br'}:break
+            pieces.append(sibling.get_text(' ',strip=True) if hasattr(sibling,'get_text') else str(sibling))
+        labels[key]=' '.join(pieces).strip(' -\t\r\n')
+    native=labels.get('jp','')
+    if not native or latin_text(native) or len(native)>80:raise ValueError('Performer profile has no original-name identity')
+    aliases=[value.strip() for value in labels.get('alt','').split(',') if value.strip()]
+    result={'provider':'javdatabase','sourceId':parts.path,'sourceUrl':source,'name':name,'originalName':native,'aliases':aliases[:30],
+            'status':'verified','fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
+    if html is None:
+        if len(_catalog_profile_cache)>=128:_catalog_profile_cache.pop(next(iter(_catalog_profile_cache)))
+        _catalog_profile_cache[cache_key]=result.copy()
+    return result
+
+
+def english_catalog_metadata(code,provider,html=None,*,fetch_profiles=None):
+    """Read a catalog's explicit title and credit fields, not page summaries."""
+    requested=code.strip().upper()
+    if not re.fullmatch(r'[A-Z0-9_-]{2,80}',requested):raise ValueError('This code format needs a configured metadata provider')
+    if provider=='javdatabase':
+        source='https://www.javdatabase.com/movies/'+requested.lower()+'/'
+        hosts={'javdatabase.com','www.javdatabase.com'}
+    elif provider=='javmost':
+        source='https://www.javmost.ws/'+requested+'/'
+        hosts={'javmost.ws','www.javmost.ws','javmost.com','www.javmost.com'}
+    else:raise ValueError('Unknown metadata provider')
+    if fetch_profiles is None:fetch_profiles=html is None
+    if html is None:soup=public_html(source,allowed_hosts=hosts,language='en',timeout=8)
+    else:
+        from bs4 import BeautifulSoup
+        soup=BeautifulSoup(html,'html.parser')
+    patch={'referenceCode':requested};project={'locale':'en','original':{},'entities':[],'englishTitleSource':'source-published','titleTranslationStatus':'not-declared'}
+    if provider=='javdatabase':
+        article=soup.select_one('.entry-content')
+        if article is None:raise ValueError('The provider did not return a recognized metadata page')
+        fields={}
+        for label in article.select('b,strong'):
+            key=label.get_text(' ',strip=True).rstrip(':').strip().lower()
+            if key not in {'title','dvd id','content id','release date','runtime','studio','director','genre(s)','idol(s)/actress(es)','jav series'}:continue
+            row=label.parent;value=row.get_text(' ',strip=True)[len(label.get_text(' ',strip=True)):].lstrip(': ').strip()
+            if key in fields:raise ValueError('The provider did not return one exact reference-code match')
+            fields[key]=(row,value)
+        if fields.get('dvd id',(None,''))[1].upper()!=requested:raise ValueError('The provider returned a different reference code')
+        title=fields.get('title',(None,''))[1]
+        rows=[(kind,fields[label][0]) for kind,label in [('performer','idol(s)/actress(es)'),('tag','genre(s)'),('studio','studio'),('director','director'),('series','jav series')] if label in fields]
+        for key,label in [('contentId','content id'),('releaseDate','release date'),('director','director')]:
+            if label in fields and fields[label][1]:project[key]=fields[label][1]
+        runtime=fields.get('runtime',(None,''))[1]
+        if re.fullmatch(r'\d+\s*(?:minutes?|mins?)',runtime,re.I):project['durationMinutes']=int(re.search(r'\d+',runtime).group())
+    else:
+        header=soup.select_one('h1.page-header')
+        if header is None or header.get_text(' ',strip=True).upper()!=requested:raise ValueError('The provider returned a different reference code')
+        blocks=[block for block in soup.select('.card-block') if any(item.get_text(' ',strip=True).upper()==requested for item in block.select('h2.card-title'))]
+        if len(blocks)!=1:raise ValueError('The provider did not return one exact reference-code match')
+        article=blocks[0]
+        titles=[item.get_text(' ',strip=True) for item in article.select('h2.card-title') if item.get_text(' ',strip=True).upper()!=requested]
+        if len(titles)!=1:raise ValueError('The provider returned no title')
+        title=titles[0];rows=[]
+        for kind,part in [('performer','star'),('tag','category'),('tag','tag'),('studio','maker'),('director','director')]:
+            for anchor in article.select('a[href]'):
+                address=urllib.parse.urljoin(source,anchor['href'])
+                if urllib.parse.urlsplit(address).path.startswith('/'+part+'/'):rows.append((kind,anchor))
+    if not title or not latin_text(title) or title.upper()==requested:raise ValueError('The provider returned no title')
+    patch['title']=bounded_text(title,1000);project['original']['title']=title
+    values={}
+    for kind,row in rows:
+        anchors=[row] if row.name=='a' else row.select('a[href]')
+        for anchor in anchors:
+            address=urllib.parse.urljoin(source,anchor['href']);parts=checked_url(address)
+            name=anchor.get_text(' ',strip=True)
+            if not name or parts.hostname not in hosts or parts.port not in (None,443):continue
+            if name not in values.setdefault(kind,[]):values[kind].append(name)
+            project['entities'].append({'kind':kind,'provider':provider,'sourceId':bounded_text(parts.path,255),'name':bounded_text(name,255),'sourceUrl':address,'aliases':[]})
+    for kind,field in [('performer','performers'),('tag','tags'),('studio','studio')]:
+        if values.get(kind):patch[field]=[bounded_text(value,80) for value in values[kind]][:1024 if kind=='performer' else 24] if kind!='studio' else bounded_text(values[kind][0],255)
+    for field in ['director','series']:
+        if values.get(field):project[field]=bounded_text(', '.join(values[field]),255)
+    if provider=='javdatabase' and fetch_profiles:
+        project['performerLookups']=[]
+        for entity in [item for item in project['entities'] if item['kind']=='performer'][:16]:
+            try:
+                profile=javdatabase_performer(entity);project['performerLookups'].append(profile)
+                entity.update(originalName=profile['originalName'],aliases=profile['aliases'],identityEvidence='profile')
+            except Exception:pass
+    for entity in project['entities']:
+        if entity['kind']=='performer':entity.setdefault('identityEvidence','source-credit')
+    proof={'provider':provider,'referenceCode':requested,'sourceUrl':source,'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
+    project['fieldProvenance']={field:proof.copy() for field in ['releaseDate','durationMinutes','director','series'] if project.get(field)}
+    return {'provider':provider,'referenceCode':requested,'patch':patch,'provenance':{field:proof.copy() for field in patch},'projectData':project}
+
+
+def javguru_metadata(code, html=None, source_url=None):
+    """Read source-published English fields, never infer a plot from post text."""
+    requested=code.strip().upper()
+    if not re.fullmatch(r'[A-Z0-9_-]{2,80}',requested):raise ValueError('This code format needs a configured metadata provider')
+    hosts={'jav.guru','www.jav.guru'}
+    if html is None:
+        listing=public_html('https://jav.guru/?s='+urllib.parse.quote(requested,safe=''),allowed_hosts=hosts,language='en',timeout=8)
+        links=[]
+        for anchor in listing.select('.grid1 a[href],.entry-title a[href]'):
+            address=urllib.parse.urljoin('https://jav.guru/',anchor['href']);parts=checked_url(address)
+            if parts.hostname not in hosts or parts.port not in (None,443):continue
+            if infer_reference_code(anchor.get_text(' ',strip=True),address)!=requested:continue
+            if address not in links:links.append(address)
+        if len(links)!=1:raise ValueError('The provider did not return one exact reference-code match')
+        source_url=links[0];soup=public_html(source_url,allowed_hosts=hosts,language='en',timeout=8)
+    else:
+        from bs4 import BeautifulSoup
+        soup=BeautifulSoup(html,'html.parser')
+    source_url=source_url or 'https://jav.guru/?s='+urllib.parse.quote(requested,safe='')
+    parsed=checked_url(source_url)
+    if parsed.hostname not in hosts or parsed.port not in (None,443):raise ValueError('The metadata provider redirected outside trusted hosts')
+    article=soup.select_one('.inside-article')
+    if not article:raise ValueError('The provider did not return a recognized metadata page')
+    fields={}
+    for row in article.select('.infoleft li'):
+        value=row.get_text(' ',strip=True)
+        if ':' in value:fields[value.split(':',1)[0].strip().lower()]=(row,value.split(':',1)[1].strip())
+    identity=next((fields[key][1] for key in ['dvd id','id code','code','id'] if key in fields),'')
+    if identity.upper()!=requested:raise ValueError('The provider returned a different reference code')
+    heading=article.select_one('.titl,h1.entry-title')
+    title=heading.get_text(' ',strip=True) if heading else ''
+    title=re.sub(r'^\s*\[?'+re.escape(requested)+r'\]?\s*[-:|]?\s*','',title,flags=re.I).strip()
+    if not latin_text(title):raise ValueError('The provider returned no title')
+    patch={'referenceCode':requested,'title':bounded_text(title,1000)}
+    project={'locale':'en','original':{'title':title},'entities':[],'englishTitleSource':'source-published','titleTranslationStatus':'not-declared'}
+    for target,labels,kind in [('performers',['actress','actresses','actors','actor','cast'],'performer'),('tags',['tags','genres'],'tag'),('studio',['studio label','studio'],'studio')]:
+        row=next((fields[label][0] for label in labels if label in fields),None)
+        if row is None:continue
+        values=[]
+        for anchor in row.select('a[href]'):
+            name=anchor.get_text(' ',strip=True);address=urllib.parse.urljoin(source_url,anchor['href']);link=checked_url(address)
+            if not name or link.hostname not in hosts or link.port not in (None,443):continue
+            values.append(bounded_text(name,80 if target!='studio' else 255))
+            project['entities'].append({'kind':kind,'provider':'javguru','sourceId':bounded_text(link.path,255),'name':bounded_text(name,255),'sourceUrl':address,'aliases':[]})
+        if values:patch[target]=list(dict.fromkeys(values))[:1024 if target=='performers' else 24] if target!='studio' else values[0]
+    for target,selector in [('semanticDescription','.synopsis,[itemprop="description"]'),('caption','[itemprop="caption"]')]:
+        element=article.select_one(selector)
+        if element:
+            value=source_text(element.get_text(' ',strip=True))
+            if latin_text(value):patch[target]=value
+    for field,label in [('releaseDate','release date'),('series','series'),('director','director')]:
+        if label in fields:project[field]=bounded_text(fields[label][1],255)
+    proof={'provider':'javguru','referenceCode':requested,'sourceUrl':source_url,'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
+    project['fieldProvenance']={field:proof.copy() for field in ['releaseDate','series','director'] if project.get(field)}
+    return {'provider':'javguru','referenceCode':requested,'patch':patch,'provenance':{field:proof.copy() for field in patch},'projectData':project}
+
 
 def javbus_metadata(code, html=None, source_url=None):
     if not re.fullmatch(r'[A-Za-z0-9_-]{2,80}', code):
@@ -385,28 +629,38 @@ def descriptive_fields(patch, project, record):
             value=source_text(record.get(key))
             if not value:continue
             project.setdefault('original',{}).setdefault(target,value)
-            if record.get(key+'_is_machine_translation') is True or not latin_text(value):continue
+            if not latin_text(value):continue
             patch[target]=value
             break
 
 
-def r18dev_metadata(code, lookup=None, detail=None):
+def r18dev_metadata(code, lookup=None, detail=None, *, identity=None):
+    release_identity=identity
     if not re.fullmatch(r'[A-Za-z0-9_-]{2,80}',code):
         raise ValueError('This code format needs a configured metadata provider')
     root='https://r18.dev/videos/vod/movies/detail/-/'
     hosts={'r18.dev','www.r18.dev'}
-    lookup=lookup if lookup is not None else public_html(root+'dvd_id='+urllib.parse.quote(code,safe='')+'/json',allowed_hosts=hosts,as_json=True,language='en')
+    if identity is not None:
+        if identity.get('provider')!='libredmm' or identity.get('referenceCode','').upper()!=code.upper():raise ValueError('The provider did not return a matching release identifier')
+        data=identity.get('projectData',{});preferred=data.get('preferredProduct',{});content=data.get('contentId')
+        if not isinstance(content,str) or preferred.get('contentId')!=content:raise ValueError('The provider did not return a matching release identifier')
+        product=checked_url(preferred.get('sourceUrl',''));ids=[value for key,values in urllib.parse.parse_qs(product.query).items() if key in {'id','cid'} for value in values]
+        ids+=re.findall(r'/(?:cid|id)=([^/]+)(?:/|$)',urllib.parse.unquote(product.path))
+        if product.hostname not in {'www.dmm.co.jp','video.dmm.co.jp'} or product.port not in (None,443) or ids!=[content]:raise ValueError('The provider did not return a matching release identifier')
+        lookup={'content_id':content}
+    lookup=lookup if lookup is not None else public_html(root+'dvd_id='+urllib.parse.quote(code.lower().replace('-',''),safe='')+'/json',allowed_hosts=hosts,as_json=True,language='en')
     content=lookup.get('content_id') if isinstance(lookup,dict) else None
     if not isinstance(content,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,120}',content):
         raise ValueError('The provider did not return a matching release identifier')
     source=root+'combined='+content+'/json'
     detail=detail if detail is not None else public_html(source,allowed_hosts=hosts,as_json=True,language='en')
-    if not isinstance(detail,dict) or str(detail.get('dvd_id') or '').strip().upper()!=code.strip().upper() or detail.get('content_id')!=content:
+    returned=(detail.get('dvd_id') or (code if identity is not None else '')) if isinstance(detail,dict) else ''
+    if not isinstance(detail,dict) or str(returned).strip().upper()!=code.strip().upper() or detail.get('content_id')!=content:
         raise ValueError('The provider did not return a matching release identifier')
     original={'title':str(detail.get('title_ja') or detail.get('title_en') or ''),'studio':str(detail.get('maker_name_ja') or ''),'performers':[],
               'tags':[str(v.get('name_ja') or '') for v in (detail.get('categories') or []) if isinstance(v,dict)],'categories':[str(v.get('name_ja') or v.get('name_en') or '') for v in (detail.get('categories') or []) if isinstance(v,dict)]}
-    patch={'referenceCode':str(detail['dvd_id'])}
-    official=bool(detail.get('title_en')) and detail.get('title_en_is_machine_translation') is False and latin_text(detail['title_en'])
+    patch={'referenceCode':str(returned)}
+    official=bool(detail.get('title_en')) and latin_text(detail['title_en'])
     actual_title=detail.get('title_en') if official else detail.get('title_ja')
     if isinstance(actual_title,str) and actual_title.strip() and actual_title.strip().upper()!=code.upper():
         patch['title']=bounded_text(actual_title,1000)
@@ -439,16 +693,23 @@ def r18dev_metadata(code, lookup=None, detail=None):
         if identity is not None and (name or source_name):
             entities.append({'kind':kind,'provider':'r18dev','sourceId':str(identity),'name':name if latin_text(name) else str(source_name or name),
                              'originalName':str(source_name or name),'aliases':[name] if latin_text(name) and name!=source_name else [],'sourceUrl':source})
-    project={'referenceCode':str(detail['dvd_id']),'contentId':content,'releaseDate':detail.get('release_date'),'durationMinutes':detail.get('runtime_mins'),'original':original,'entities':entities,'englishTitleVerified':official}
+    project={'referenceCode':str(returned),'contentId':content,'releaseDate':detail.get('release_date'),'durationMinutes':detail.get('runtime_mins'),'original':original,'entities':entities,'englishTitleVerified':official and detail.get('title_en_is_machine_translation') is False,'englishTitleUsable':official,
+             'englishTitleSource':'source-published','titleTranslationStatus':'declared-machine' if detail.get('title_en_is_machine_translation') is True else 'declared-non-machine' if detail.get('title_en_is_machine_translation') is False else 'not-declared'}
     for kind,prefix in [('series','series'),('label','label')]:
         if detail.get(prefix+'_name_en') or detail.get(prefix+'_name_ja'):project[kind]=detail.get(prefix+'_name_en') or detail[prefix+'_name_ja']
     directors=[entity['name'] for entity in entities if entity['kind']=='director']
     if directors:project['director']=', '.join(directors)
     descriptive_fields(patch,project,detail)
-    provenance={key:{'provider':'r18dev','referenceCode':str(detail['dvd_id']),'sourceUrl':source,
+    if release_identity is not None:project['identityProof']={'provider':'libredmm','contentId':content,'sourceUrl':release_identity['provenance']['referenceCode']['sourceUrl'],'productUrl':preferred['sourceUrl']}
+    provenance={key:{'provider':'r18dev','referenceCode':str(returned),'sourceUrl':source,
                      'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')} for key in patch}
     project['fieldProvenance']={key:provenance['referenceCode'].copy() for key in ['releaseDate','durationMinutes','director','series','label'] if project.get(key)}
-    return {'provider':'r18dev','referenceCode':str(detail['dvd_id']),'patch':patch,'provenance':provenance,'projectData':project}
+    project['textSources']=[]
+    for field,language,key in [('title','en','title_en'),('title','ja','title_ja'),('semanticDescription','en','description_en'),('semanticDescription','ja','description_ja'),('caption','en','caption_en'),('caption','ja','caption_ja')]:
+        value=source_text(detail.get(key))
+        if value:project['textSources'].append({'field':field,'language':language if language!='en' or latin_text(value) else 'original','value':value,'sourceField':key,
+            'translationStatus':'declared-machine' if detail.get(key+'_is_machine_translation') is True else 'declared-non-machine' if detail.get(key+'_is_machine_translation') is False else 'not-declared',**provenance['referenceCode']})
+    return {'provider':'r18dev','referenceCode':str(returned),'patch':patch,'provenance':provenance,'projectData':project}
 
 
 def physical_edition_title(value):
@@ -675,6 +936,11 @@ def complete_cast(candidates, entities, ambiguous_names):
         if identity:
             for value in [native,entity['name'],*entity.get('aliases',[])]:
                 if isinstance(value,str) and value.strip():native_ids.setdefault(name_key(value),set()).add(identity)
+    for entity in performers:
+        native=entity.get('originalName') or entity['name'];ids=native_ids.get(name_key(native),set())
+        if entity.get('identityEvidence')=='profile' and len(ids)==1:
+            for value in [entity['name'],*entity.get('aliases',[])]:
+                if isinstance(value,str) and value.strip():native_ids.setdefault(name_key(value),set()).update(ids)
     ambiguous={name_key(value) for value in ambiguous_names}
     ambiguous.update(native for native,ids in native_ids.items() if len(ids)>1)
     proofs={candidate['provider']:candidate.get('provenance',{}).get('performers') or candidate.get('provenance',{}).get('referenceCode') for candidate in candidates}
@@ -683,6 +949,7 @@ def complete_cast(candidates, entities, ambiguous_names):
         if not isinstance(name,str) or not name.strip():return
         name=bounded_text(name.strip(),80)
         person=people.setdefault(key,{'name':name,'originalNames':[],'aliases':[],'sources':[]})
+        person['identityVerified']=person.get('identityVerified',False) or provider not in {'javdatabase','javmost','javguru'} or bool(entity and entity.get('identityEvidence')=='profile')
         if latin_text(name) and not latin_text(person['name']):person['name']=name
         for value in [native,*aliases,name]:
             if isinstance(value,str) and value.strip() and value not in person['aliases']:person['aliases'].append(value)
@@ -718,7 +985,7 @@ def complete_cast(candidates, entities, ambiguous_names):
 def clean_cast_title(title, cast):
     """Remove full credited names; never infer first names or translate text."""
     if not isinstance(title,str):return '',[]
-    cleaned=unicodedata.normalize('NFKC',title);removed=[]
+    cleaned=unicodedata.normalize('NFKC',title).strip();removed=[]
     names={name for person in cast for name in [person['name'],*person.get('originalNames',[]),*person.get('aliases',[])] if isinstance(name,str) and len(name.strip())>=3}
     for name in sorted(names,key=len,reverse=True):
         normalized=unicodedata.normalize('NFKC',name).strip()
@@ -743,7 +1010,52 @@ def clean_cast_title(title, cast):
     return bounded_text(cleaned,1000),removed
 
 
-def english_metadata(code,candidates,source_title=None):
+_translation_cache={}
+def translate_source_text(code,value,cast):
+    source=source_text(value);protected=source;tokens={}
+    for person in cast:
+        if not person.get('englishAvailable'):continue
+        for native in sorted(set([*person.get('originalNames',[]),*person.get('aliases',[])]),key=len,reverse=True):
+            if not native or latin_text(native) or native not in protected:continue
+            token='NFPROTECTEDNAME'+str(len(tokens)).zfill(4)
+            protected=protected.replace(native,token);tokens[token]=person['name']
+    source_hash=hashlib.sha256(source.encode('utf-8')).hexdigest();key=(code,source_hash,tuple(tokens.items()))
+    if key in _translation_cache:return _translation_cache[key].copy()
+    chunks=[];remaining=protected
+    while remaining:
+        end=0;size=0
+        for char in remaining:
+            count=len(char.encode('utf-8'))
+            if size+count>450:break
+            size+=count;end+=1
+        if end<len(remaining):
+            boundary=max(remaining.rfind(mark,0,end) for mark in ['。','！','？','. ','! ','? ',' '])
+            if boundary>=end//2:end=boundary+1
+            for match in re.finditer(r'NFPROTECTEDNAME\d{4}',remaining):
+                if match.start()<end<match.end():end=match.start();break
+        if end<=0:raise ValueError('Translation chunk could not be safely bounded')
+        chunks.append(remaining[:end]);remaining=remaining[end:]
+    if not chunks or len(chunks)>12:raise ValueError('Translation input exceeds the field budget')
+    output=[]
+    for chunk in chunks:
+        url='https://api.mymemory.translated.net/get?'+urllib.parse.urlencode({'q':chunk,'langpair':'ja|en'})
+        data=public_html(url,allowed_hosts={'api.mymemory.translated.net'},as_json=True,timeout=8)
+        if not isinstance(data,dict) or data.get('responseStatus')!=200 or data.get('quotaFinished'):raise ValueError('Translation service unavailable or limited')
+        text=data.get('responseData',{}).get('translatedText')
+        if not isinstance(text,str) or not text.strip() or not latin_text(text):raise ValueError('Translation did not return English')
+        output.append(source_text(text))
+    english=' '.join(output)
+    for token,name in tokens.items():
+        if english.count(token)!=protected.count(token):raise ValueError('Translation changed a protected performer identity')
+        english=english.replace(token,name)
+    if re.search(r'NFPROTECTEDNAME\d+',english) or not latin_text(english):raise ValueError('Translation contains unresolved identities')
+    result={'text':english,'engine':'mymemory','sourceHash':source_hash,'sourceLanguage':'ja','targetLanguage':'en',
+            'sourceUrl':'https://api.mymemory.translated.net/get','fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z'),'reviewed':False}
+    if len(_translation_cache)>=128:_translation_cache.pop(next(iter(_translation_cache)))
+    _translation_cache[key]=result.copy();return result
+
+
+def english_metadata(code,candidates,source_title=None,*,translate_missing=False):
     patch={};provenance={};entities={};original={};originals={};provider_data={};extras={};extra_proof={};untranslated=set();translated=set();notes=[];partial_lists=set()
     title_candidates=[]
     profile_names={};profile_candidates={};profile_lookups=[];max_cast_count=0;credited_identities={}
@@ -754,11 +1066,11 @@ def english_metadata(code,candidates,source_title=None):
                 if isinstance(native,str):credited_identities.setdefault((entity.get('provider'),native),set()).add(entity.get('sourceId'))
         for lookup in candidate.get('projectData',{}).get('performerLookups',[]):
             profile_lookups.append(lookup)
-            if lookup.get('provider')=='javtrailers' and lookup.get('status')=='verified' and latin_text(lookup.get('name')) and isinstance(lookup.get('originalName'),str):
+            if lookup.get('provider') in {'javtrailers','javdatabase','releaseindex'} and lookup.get('status')=='verified' and latin_text(lookup.get('name')) and isinstance(lookup.get('originalName'),str):
                 profile_candidates.setdefault(lookup['originalName'],set()).add((lookup.get('sourceId'),lookup['name']))
-    ambiguous_profiles={native for native,values in profile_candidates.items() if len(values)!=1}
+    ambiguous_profiles={native for native,values in profile_candidates.items() if len({value[1] for value in values})!=1}
     ambiguous_profiles.update(native for (_,native),ids in credited_identities.items() if len(ids)>1)
-    profile_names={native:next(iter(values))[1] for native,values in profile_candidates.items() if len(values)==1 and native not in ambiguous_profiles}
+    profile_names={native:next(iter(values))[1] for native,values in profile_candidates.items() if len({value[1] for value in values})==1 and native not in ambiguous_profiles}
     for candidate in candidates:
         if str(candidate.get('referenceCode','')).upper()!=code.upper():
             raise ValueError('The provider returned a different reference code')
@@ -776,7 +1088,7 @@ def english_metadata(code,candidates,source_title=None):
         max_cast_count=max(max_cast_count,len(source_original.get('performers',[])))
         for key,value in source_original.items():
             if key=='performers' and isinstance(value,list):original[key]=list(dict.fromkeys([*original.get(key,[]),*value]))[:1024]
-            elif value and not original.get(key):original[key]=value
+            elif value and (not original.get(key) or key=='title' and physical_edition_title(original[key]) and not physical_edition_title(value)):original[key]=value
         for entry in data.get('entities',[]):
             key=(entry['kind'],entry['provider'],entry['sourceId'])
             entities.setdefault(key,entry)
@@ -786,7 +1098,7 @@ def english_metadata(code,candidates,source_title=None):
             complete=True
             if field=='referenceCode':new=code.upper()
             elif field=='title':
-                if data.get('englishTitleVerified') is False:continue
+                if data.get('englishTitleUsable',data.get('englishTitleVerified')) is False:continue
                 if isinstance(value,str):title_candidates.append((candidate,value))
                 continue
             elif field=='studio':
@@ -832,9 +1144,13 @@ def english_metadata(code,candidates,source_title=None):
             proof={key:lookup[key] for key in ['provider','sourceId','sourceUrl','fetchedAt'] if key in lookup}
             entities[identity]={**entity,'name':name,'nameProvenance':proof,'aliases':list(dict.fromkeys([*entity.get('aliases',[]),entity['name'],entity.get('originalName','')]))[:30]}
     cast,cast_ambiguous=complete_cast(candidates,entities,ambiguous_profiles)
+    if any(person.get('identityVerified') for person in cast):
+        unmatched=[person for person in cast if not person.get('identityVerified')]
+        cast=[person for person in cast if person.get('identityVerified')]
+        if unmatched:extras['unresolvedCastCredits']=unmatched;notes.append('Some source spellings do not match a verified performer identity; they remain available for review.')
     if cast:
         extras['cast']=cast
-        extras['castSummary']={'count':len(cast),'englishNames':sum(person['englishAvailable'] for person in cast),'needsIdentityReview':cast_ambiguous}
+        extras['castSummary']={'count':len(cast),'englishNames':sum(person['englishAvailable'] for person in cast),'needsIdentityReview':cast_ambiguous or bool(extras.get('unresolvedCastCredits'))}
         if len(cast)<=128 and not cast_ambiguous:
             patch['performers']=[person['name'] for person in cast]
             contributor=max((candidate for candidate in candidates if candidate.get('provenance',{}).get('performers')),key=lambda item:len(item.get('patch',{}).get('performers',[])),default=None)
@@ -844,27 +1160,45 @@ def english_metadata(code,candidates,source_title=None):
         else:
             patch.pop('performers',None);provenance.pop('performers',None);untranslated.add('performers')
             notes.append('Full cast credits are retained. Review cast identity or the panel performer limit before synchronization.')
+    machine_titles={source_text(item.get('value')).casefold() for candidate in candidates for item in candidate.get('projectData',{}).get('textSources',[]) if isinstance(item,dict) and item.get('field')=='title' and item.get('translationStatus')=='declared-machine'}
+    title_candidates.sort(key=lambda item:2 if item[0].get('projectData',{}).get('titleTranslationStatus')=='declared-machine' else 0 if item[0].get('projectData',{}).get('englishTitleVerified') is True else 1)
     for candidate,source in title_candidates:
         title,removed=clean_cast_title(source,cast)
         if not latin_text(title) or title.upper()==code.upper() or physical_edition_title(source):continue
-        # Preserve the complete source text; a compact display title is a
-        # labelled excerpt, never an invented translation or new movie title.
-        if len(title)>120:
-            full_title=title
-            excerpt=title[:117].rsplit(' ',1)[0].rstrip(' ,;:-')
-            if len(excerpt)<40:excerpt=title[:117]
-            title=excerpt+'…'
-            extras['titleDisplay']={'method':'source-excerpt','fullTitle':full_title,'maxLength':120}
-            if not patch.get('semanticDescription'):
-                description=source_text(source)
-                patch['semanticDescription']=description if latin_text(description) else source_text(full_title)
-                provenance['semanticDescription']=candidate['provenance']['title']
+        if len(title.encode('utf-16-le'))//2>255:
+            notes.append('A source English title exceeds the panel title limit; the complete source text is retained for review.')
+            continue
         patch['title']=title;provenance['title']=candidate['provenance']['title'];untranslated.discard('title')
         if removed:extras['titleCleanup']={'originalTitle':source,'removedNames':removed,'method':'verified-cast-names'}
         title_source=candidate.get('projectData',{})
         extras['englishTitleSource']=title_source.get('englishTitleSource','provider-english')
         extras['titleTranslationStatus']=title_source.get('titleTranslationStatus','declared-non-machine' if title_source.get('englishTitleVerified') is True else 'not-declared')
         break
+    if translate_missing:
+        for field in ['title','semanticDescription','caption']:
+            native=original.get(field)
+            if patch.get(field) or not isinstance(native,str) or not native.strip() or latin_text(native):continue
+            if field=='title' and physical_edition_title(native):continue
+            owner=next((candidate for candidate in candidates if candidate.get('projectData',{}).get('original',{}).get(field)==native),None)
+            if not owner:continue
+            proof=owner.get('provenance',{}).get(field) or owner.get('provenance',{}).get('referenceCode')
+            if not proof:continue
+            try:
+                translation=translate_source_text(code,native,cast)
+                if len(translation['text'].encode('utf-16-le'))//2>(255 if field=='title' else 1000):raise ValueError('English text exceeds the panel field limit')
+                patch[field]=translation['text'];provenance[field]=proof;translated.add(field);untranslated.discard(field)
+                extras.setdefault('translations',{})[field]=translation
+            except Exception:
+                extras.setdefault('translationPending',[]).append(field)
+                notes.append('English '+field+' is pending; the translation service was unavailable, limited, or could not preserve the source safely.')
+    # Originals remain in the audit graph. Only English source/translated
+    # values enter the panel's display fields under the English-only policy.
+    if patch.get('studio') and not latin_text(patch['studio']):patch.pop('studio',None);provenance.pop('studio',None);untranslated.add('studio')
+    if patch.get('performers'):
+        english_cast=[name for name in patch['performers'] if latin_text(name)]
+        if len(english_cast)!=len(patch['performers']):untranslated.add('performers')
+        if english_cast:patch['performers']=english_cast
+        else:patch.pop('performers',None);provenance.pop('performers',None)
     if 'title' not in patch:
         untranslated.add('title');notes.append('English title unavailable')
         notes.append('A verified English provider title is unavailable. Media Panel retains the original source video title.')
@@ -872,7 +1206,25 @@ def english_metadata(code,candidates,source_title=None):
     for field in ['director','series','label']:
         if extras.get(field):
             if latin_text(extras[field]):untranslated.discard(field)
-            else:untranslated.add(field)
+            else:untranslated.add(field);original.setdefault(field,extras.pop(field))
+    all_tags={};tag_sources={}
+    tag_owner=next((candidate for candidate in candidates if candidate['provider']==provenance.get('tags',{}).get('provider')),None)
+    canonical_tags=(tag_owner or {}).get('projectData',{}).get('original',{}).get('tags')
+    for candidate in candidates:
+        proof=candidate.get('provenance',{}).get('tags')
+        if not proof:continue
+        if canonical_tags and candidate is not tag_owner and candidate.get('projectData',{}).get('original',{}).get('tags')==canonical_tags:continue
+        for value in candidate.get('patch',{}).get('tags',[]):
+            if not isinstance(value,str):continue
+            name=bounded_text(english_alias(value) or value.strip(),80)
+            if not latin_text(name):continue
+            key=unicodedata.normalize('NFKC',name).casefold()
+            all_tags.setdefault(key,name)
+            if proof not in tag_sources.setdefault(name,[]):tag_sources[name].append(proof)
+    if all_tags:
+        extras['genres']=list(all_tags.values());extras['tagSources']=tag_sources
+        patch['tags']=list(all_tags.values())[:24]
+        if len(all_tags)>24:extras['unsyncedTags']=list(all_tags.values())[24:];notes.append('Some source tags exceed the panel tag limit and remain in the source metadata.')
     patch.pop('categories',None);provenance.pop('categories',None);untranslated.discard('categories');translated.discard('categories');partial_lists.discard('categories')
     fields=['title','performers','studio','tags','releaseDate','durationMinutes','director','series','label',*[field for field in ['semanticDescription','caption'] if patch.get(field) or original.get(field)]]
     missing=[];available=[];english=[];partial=[]
@@ -890,7 +1242,30 @@ def english_metadata(code,candidates,source_title=None):
         notes.append('The provider title may describe a physical edition. Review the release identity.')
     text=' '.join(str(v) for v in original.values())
     language='mixed' if re.search(r'[\u3040-\u30ff\u3400-\u9fff]',text) and re.search(r'[A-Za-z]{3}',text) else 'ja' if re.search(r'[\u3040-\u30ff]',text) else 'zh' if re.search(r'[\u3400-\u9fff]',text) else 'en'
-    presentation={'language':'en','formatVersion':5,'originalLanguage':language,'original':original,
+    text_sources=[]
+    for candidate in candidates:
+        data=candidate.get('projectData',{});raw=candidate.get('patch',{});native=data.get('original',{})
+        explicit=data.get('textSources',[])
+        text_sources.extend(explicit if isinstance(explicit,list) else [])
+        for field in ['title','semanticDescription','caption']:
+            proof=candidate.get('provenance',{}).get(field) or candidate.get('provenance',{}).get('referenceCode')
+            if not proof:continue
+            for value,locale in [(raw.get(field),'en'),(native.get(field),'ja' if data.get('locale')=='ja' else 'original')]:
+                if not isinstance(value,str) or not value.strip():continue
+                if locale=='en' and (not latin_text(value) or field=='title' and data.get('englishTitleUsable',data.get('englishTitleVerified')) is False):continue
+                record={'field':field,'language':locale,'value':source_text(value),'sourceField':field,
+                        'translationStatus':data.get('titleTranslationStatus','not-declared') if field=='title' else 'not-declared',**proof}
+                if field=='title' and record['value'].casefold() in machine_titles:record['translationStatus']='matches-declared-machine'
+                if not any(item.get('field')==field and item.get('value')==record['value'] and item.get('provider')==record['provider'] for item in text_sources):text_sources.append(record)
+    extras['textSources']=text_sources[:60]
+    for field,translation in extras.get('translations',{}).items():
+        text_sources.append({'field':field,'language':'en','value':translation['text'],'sourceField':field,'translationStatus':'machine-translated',
+                            'translationEngine':translation['engine'],**provenance[field]})
+    extras['textSources']=text_sources[:60]
+    extras['textAvailability']={field:{'english':any(item['field']==field and item['language']=='en' for item in text_sources),
+                                      'original':any(item['field']==field and item['language'] in {'ja','original'} for item in text_sources),
+                                      'selectedForSync':field in patch} for field in ['title','semanticDescription','caption']}
+    presentation={'language':'en','formatVersion':6,'originalLanguage':language,'original':original,
                   'untranslatedFields':sorted(untranslated),'translatedFields':sorted(translated),'notes':notes}
     indexed_entities=sorted(entities.values(),key=lambda entity:entity['kind']!='performer')
     if len(indexed_entities)>1024:notes.append('Some non-cast provider entities exceeded the index limit. All source records remain available.')
@@ -1429,12 +1804,18 @@ class Worker:
         return outcomes
 
     def lookup_metadata(self, task):
+        # The control claim lasts 240 seconds. Leave time for parsing and its
+        # acknowledgement even when many providers or profiles time out.
+        token=_metadata_deadline.set(min(time.monotonic()+200,getattr(self,'deadline',float('inf'))-30))
+        try:self._lookup_metadata(task)
+        finally:_metadata_deadline.reset(token)
+
+    def _lookup_metadata(self, task):
         candidates, errors = [], []
-        for provider, lookup in [('r18dev', r18dev_metadata), ('libredmm', libredmm_metadata),
+        for provider, lookup in [('libredmm', libredmm_metadata),('r18dev',lambda code:r18dev_metadata(code,identity=next((item for item in candidates if item['provider']=='libredmm'),None))),
+                                 ('javdatabase',lambda code:english_catalog_metadata(code,'javdatabase')),('javmost',lambda code:english_catalog_metadata(code,'javmost')),
                                  ('javtrailers',lambda code:javtrailers_metadata(code,next((item for item in candidates if item['provider']=='libredmm'),None))),
-                                 ('javlibrary', javlibrary_metadata), ('javdb', javdb_metadata), ('javbus', javbus_metadata)]:
-            if provider=='javbus' and candidates:
-                break
+                                 ('javlibrary', javlibrary_metadata), ('javdb', javdb_metadata), ('javbus', javbus_metadata),('javguru',javguru_metadata)]:
             try:
                 _phase.set('looking up reference-code metadata')
                 candidates.append(lookup(task['referenceCode']))
@@ -1456,7 +1837,8 @@ class Worker:
                 errors.append({'provider': provider, 'error': reason})
         if candidates:
             try:
-                candidates=[english_metadata(task['referenceCode'],candidates,task.get('sourceTitle'))]
+                enrich_cast_profiles(candidates)
+                candidates=[english_metadata(task['referenceCode'],candidates,task.get('sourceTitle'),translate_missing=True)]
             except Exception as error:
                 report_failure(error,phase='validating English metadata')
                 candidates=[];errors.append({'provider':'multi-source','error':'Provider fields failed identity or language validation.'})

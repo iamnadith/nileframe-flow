@@ -15,6 +15,7 @@ import {Skeleton} from './ui/skeleton';
 import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from './ui/table';
 import {Status} from './transfer-table';
 import {MetadataCast} from './metadata-cast';
+import {MetadataTextSources} from './metadata-text-sources';
 
 type Entity={id:string;kind:string;provider:string;sourceId:string;name:string;originalName?:string;aliases:string[];movieCount:number;sourceUrl?:string;imageUrl?:string;englishAvailable?:boolean;displayLanguage?:'en'|'original';nameProvenance?:{provider:string;sourceId:string;sourceUrl:string;fetchedAt:string}};
 type Movie={referenceCode:string;title:string;titleAvailable?:boolean;englishTitleAvailable?:boolean;titleLanguage?:'en'|'original'|null;assetCount:number;performers:Entity[];studio?:Entity;patch?:Record<string,unknown>;projectData?:Record<string,unknown>};
@@ -99,7 +100,7 @@ function LibraryDetail({detail,open,onTrace}:{detail:Detail;open:(detail:Detail)
     </>}
     {data?.movie&&<>
       <header className="flex flex-col gap-2"><span className="font-mono text-xs text-muted-foreground">{data.movie.referenceCode}</span><h2 className="break-words text-lg font-semibold tracking-tight">{data.movie.title||'Title unavailable'}</h2><p className="text-xs text-muted-foreground">{data.movie.assetCount} linked media {data.movie.assetCount===1?'asset':'assets'}</p></header>
-      <ReleaseFields movie={data.movie}/><MetadataCast projectData={data.movie.projectData}/>
+      <ReleaseFields movie={data.movie}/><MetadataCast projectData={data.movie.projectData}/><MetadataTextSources projectData={data.movie.projectData}/>
       {data.entities&&data.entities.length>0&&<section className="flex flex-col gap-3" aria-label="Linked provider identities"><h3 className="text-xs font-medium text-muted-foreground">Provider identities</h3>{kinds.slice(1).map(([kind,name])=>{
         const matches=data.entities!.filter(entity=>entity.kind===kind);
         return matches.length>0&&<div key={kind} className="flex flex-col gap-2"><h4 className="text-xs text-muted-foreground">{name}</h4><div className="flex flex-wrap gap-2">{matches.map(entity=><Badge key={entity.id} variant="outline" asChild><button onClick={()=>open({type:'entity',id:entity.id})}>{entity.name}</button></Badge>)}</div></div>;
