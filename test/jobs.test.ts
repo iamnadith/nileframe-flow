@@ -259,7 +259,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       const start=await call('/github/connect');
       assert.equal(start.status,302);
       const link=new URL(start.headers.get('location')!);
-      assert.equal(link.searchParams.get('scope'),'repo workflow');
+      assert.equal(link.searchParams.get('scope'),'repo workflow offline_access');
       assert.equal(link.searchParams.get('code_challenge_method'),'S256');
       const path='/github/callback?code=fixture&state='+link.searchParams.get('state');
       const finish=await call(path);

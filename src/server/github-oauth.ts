@@ -2,6 +2,7 @@ import { HTTPException } from 'hono/http-exception';
 import type { Context } from 'hono';
 import type { ContextEnv,Env } from './types';
 import { digest,now,random,seal,unseal } from './security';
+import {accountAccess,GitHubAuthenticationError,tokenEnvelope,type TokenGrant} from './github-token';
 
 export type Account={
   id:string; state:string; login:string; repository:string|null; repository_id:string|null; branch:string;
@@ -20,8 +21,8 @@ export const sourceId='1504166396';
 export const configured=(env:Env)=>!!(env.GITHUB_CLIENT_ID&&env.GITHUB_CLIENT_SECRET);
 export function conflict(message:string):never{throw new HTTPException(409,{message});}
 
-class GrantError extends HTTPException {
-  constructor(readonly reason:'scope'|'wrong-app',message:string){super(409,{message});}
+class GrantError extends GitHubAuthenticationError {
+  constructor(readonly reason:'scope'|'wrong-app',message:string){super(message);}
 }
 function checkGrant(token:string,scope:string|null){
   if(token.startsWith('ghu_')||token.startsWith('ghs_'))
@@ -52,7 +53,7 @@ async function api<T>(token:string,path:string,method='GET',body?:unknown,allow4
     'User-Agent':'Nileframe-Flow','Content-Type':'application/json'
   },body:body?JSON.stringify(body):undefined,redirect:'manual',signal:AbortSignal.timeout(15000)});
   const step=operation(path,method);
-  if(response.status===401)conflict('GitHub rejected the token while trying to '+step+' (401). Reconnect this account.');
+  if(response.status===401)throw new GitHubAuthenticationError('GitHub rejected the token while trying to '+step+' (401). Reconnect this account.');
   if(response.status===429||response.status===403&&(response.headers.get('x-ratelimit-remaining')==='0'||response.headers.has('retry-after')))
     conflict('GitHub rate-limited the request to '+step+'. Wait before retrying.');
   if(response.status===403&&response.headers.has('x-github-sso'))
@@ -73,8 +74,51 @@ export function github<T>(env:Env,account:Account,path:string,method?:string,bod
 export function github<T>(env:Env,account:Account,path:string,method:string,body:unknown,allow404:true):Promise<T|null>;
 export async function github<T>(env:Env,account:Account,path:string,method='GET',body?:unknown,allow404=false):Promise<T|null>{
   if(!account.token)conflict('Reconnect this account through GitHub.');
-  account.access??=await unseal<string>(env,account.token,'github:'+account.id);
-  return api<T>(account.access!,path,method,body,allow404);
+  const verify=async(token:string,scope?:string)=>(await api<GitHubUser>(token,'/user','GET',undefined,false,scope))!;
+  const access=await accountAccess(env,account,verify);
+  try{return await api<T>(access,path,method,body,allow404);}
+  catch(error){
+    if(!(error instanceof GitHubAuthenticationError))throw error;
+    const refreshed=await accountAccess(env,account,verify,access);
+    return api<T>(refreshed,path,method,body,allow404);
+  }
+}
+
+type CleanupCall={
+  <T>(path:string,method?:string,body?:unknown,allow404?:false):Promise<T>;
+  <T>(path:string,method:string,body:unknown,allow404:true):Promise<T|null>;
+};
+export function githubCleanup(env:Env,account:Account,removalKey:string):CleanupCall {
+  const snapshot=account.token,id=account.id,repositoryId=account.repository_id,githubId=account.github_id;
+  let verifiedRepository:string|undefined;
+  return (async<T>(path:string,method='GET',body?:unknown,allow404=false):Promise<T|null>=>{
+    if(!repositoryId||!/^\d+$/.test(repositoryId)||repositoryId===sourceId||body!==undefined)
+      throw new GitHubAuthenticationError('GitHub cleanup operation is not authorized.');
+    const repositoryLookup=method==='GET'&&path==='/repositories/'+repositoryId;
+    const base=verifiedRepository&&'/repos/'+verifiedRepository;
+    const suffix=base&&path.startsWith(base+'/')?path.slice(base.length):'';
+    const allowed=repositoryLookup||!!base&&(
+      method==='GET'&&(suffix==='/contents/nileframe-flow-worker.json'||suffix==='/actions/workflows/flow-worker.yml/runs?per_page=100'||/^\/actions\/runs\/\d+$/.test(suffix))||
+      method==='PUT'&&suffix==='/actions/workflows/flow-worker.yml/disable'||
+      method==='POST'&&/^\/actions\/runs\/\d+\/cancel$/.test(suffix));
+    if(!allowed)throw new GitHubAuthenticationError('GitHub cleanup operation is not authorized.');
+    const raw=await unseal<string|{version:number;accessToken:string;expiresAt?:number;pendingValidation?:boolean;clientId?:string}>(env,snapshot,'github:'+id);
+    if(typeof raw!=='string'&&(raw.version!==1||raw.pendingValidation||raw.expiresAt!==undefined&&raw.expiresAt<=now()||raw.clientId&&raw.clientId!==env.GITHUB_CLIENT_ID))
+      throw new GitHubAuthenticationError();
+    const access=typeof raw==='string'?raw:raw.accessToken;
+    if(!access)throw new GitHubAuthenticationError();
+    const guard=await env.DB.prepare("SELECT id FROM accounts WHERE id=? AND state='removed' AND sync_key=? AND sync_until>?")
+      .bind(id,removalKey,now()).first();
+    if(!guard)throw new GitHubAuthenticationError('GitHub cleanup authorization ended.');
+    const result=await api<T>(access,path,method,undefined,allow404);
+    if(repositoryLookup){
+      const repo=result as GitHubRepository|null;
+      if(!repo||String(repo.id)!==repositoryId||String(repo.owner?.id)!==githubId||!repo.full_name||!/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo.full_name))
+        throw new GitHubAuthenticationError('GitHub cleanup repository ownership changed.');
+      verifiedRepository=repo.full_name;
+    }
+    return result;
+  }) as CleanupCall;
 }
 
 type Ctx=Context<ContextEnv>;
@@ -86,7 +130,7 @@ export async function connectGitHub(c:Ctx){
   await c.env.DB.prepare('INSERT INTO github_states VALUES(?,?,?,?)')
     .bind(await digest(state),c.get('session'),verifier,now()+600).run();
   const params=new URLSearchParams({client_id:c.env.GITHUB_CLIENT_ID!,redirect_uri:c.env.PUBLIC_ORIGIN+'/api/github/callback',
-    scope:'repo workflow',state,code_challenge:challenge,code_challenge_method:'S256'});
+    scope:'repo workflow offline_access',state,code_challenge:challenge,code_challenge_method:'S256'});
   params.set('prompt','select_account');
   return c.redirect('https://github.com/login/oauth/authorize?'+params);
 }
@@ -100,7 +144,7 @@ export async function callback(c:Ctx,provision:(env:Env,account:Account)=>Promis
     headers:{accept:'application/json','Content-Type':'application/json'},redirect:'error',signal:AbortSignal.timeout(15000),
     body:JSON.stringify({client_id:c.env.GITHUB_CLIENT_ID,client_secret:c.env.GITHUB_CLIENT_SECRET,code,code_verifier:state.verifier,
       redirect_uri:c.env.PUBLIC_ORIGIN+'/api/github/callback'})});
-  const grant=response.ok?await response.json() as {access_token?:string;scope?:string}:null;
+  const grant=response.ok?await response.json() as TokenGrant:null;
   const token=grant?.access_token;
   if(!token)return c.redirect('/?view=workers&github=exchange');
   let user:GitHubUser;
@@ -118,10 +162,11 @@ export async function callback(c:Ctx,provision:(env:Env,account:Account)=>Promis
   const id=previous?.id??crypto.randomUUID();
   const account=await c.env.DB.prepare(`INSERT INTO accounts(id,login,github_id,token,updated_at) VALUES(?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET login=excluded.login,github_id=excluded.github_id,token=excluded.token,
+    token_refresh_key=NULL,token_refresh_until=NULL,sync_key=NULL,sync_until=NULL,
     enabled=CASE WHEN accounts.state IN ('reconnect','removed') THEN 1 ELSE accounts.enabled END,
     state=CASE WHEN accounts.state='removed' THEN 'connected' ELSE accounts.state END,updated_at=excluded.updated_at
     WHERE accounts.github_id IS NULL OR accounts.github_id=excluded.github_id RETURNING *`)
-    .bind(id,user.login,String(user.id),await seal(c.env,token,'github:'+id),now()).first<Account>();
+    .bind(id,user.login,String(user.id),await seal(c.env,tokenEnvelope(grant!,c.env.GITHUB_CLIENT_ID),'github:'+id),now()).first<Account>();
   if(!account)conflict('Reconnect the GitHub account.');
   try{await provision(c.env,{...account,access:token});}
   catch{return c.redirect('/?view=workers&github=retry');}

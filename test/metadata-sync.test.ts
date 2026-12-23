@@ -103,6 +103,17 @@ test('registered metadata recovers uncertain acknowledgements without crossing a
       }finally{globalThis.fetch=original;}
     }
   });
+  await t.test('pending enrichment cannot publish an outdated automatic title-derived description',async()=>{
+    const f=await fixture(),original=globalThis.fetch;
+    const metadata={...f.metadata,patch:{...f.metadata.patch,title:'An old excerpt',semanticDescription:'The full source title'},projectData:{...f.projectData,presentation:{language:'en',formatVersion:5},titleDisplay:{method:'source-excerpt',fullTitle:'The full source title'}}};
+    await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify(metadata),f.id).run();
+    await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,created_at) VALUES(?,?,'queued',?)").bind(crypto.randomUUID(),f.id,now()).run();
+    let requests=0;globalThis.fetch=async()=>{requests++;return Response.json(f.receipt);};
+    try{
+      await expect(await f.sync(),503);assert.equal(requests,0);
+      const row=await read(f.id);assert.equal(row.metadata_synced_version,-1);assert.equal(row.media_id,f.claim.media_id);assert.equal(row.asset_id,f.claim.asset_id);
+    }finally{globalThis.fetch=original;await db.prepare("UPDATE metadata_tasks SET status='review' WHERE job_id=?").bind(f.id).run();}
+  });
   await t.test('legacy manual approvals send tags and cast but never category updates or category provenance',async()=>{
     const f=await fixture(true),original=globalThis.fetch;
     await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify({...f.metadata,automatic:false}),f.id).run();

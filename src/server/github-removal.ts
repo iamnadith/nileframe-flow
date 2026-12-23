@@ -1,5 +1,5 @@
 import {HTTPException} from 'hono/http-exception';
-import {github,sourceId,type Account,type GitHubRun,type GitHubRepository,type GitHubContent} from './github-oauth';
+import {github,githubCleanup,sourceId,type Account,type GitHubRun,type GitHubRepository,type GitHubContent} from './github-oauth';
 import {now,random} from './security';
 import type {Env} from './types';
 
@@ -45,32 +45,33 @@ export async function removeAccount(env:Env,id:string){
   let warning:string|undefined;
   try{
     if(account.repository_id&&account.token){
+      const cleanup=githubCleanup(env,account,key);
       if(account.repository_id===sourceId)throw new Error('Upstream is never a worker target');
-      const repo=await github<GitHubRepository>(env,account,'/repositories/'+account.repository_id);
+      const repo=await cleanup<GitHubRepository>('/repositories/'+account.repository_id);
       if(String(repo.id)!==account.repository_id||String(repo.owner?.id)!==account.github_id)
         throw new Error('Repository ownership changed');
       await env.DB.prepare("UPDATE accounts SET repository=? WHERE id=? AND state='removed' AND sync_key=?")
         .bind(repo.full_name,id,key).run();
       account.repository=repo.full_name;
       const path='/repos/'+repo.full_name;
-      const marker=await github<GitHubContent>(env,account,path+'/contents/nileframe-flow-worker.json','GET',undefined,true);
+      const marker=await cleanup<GitHubContent>(path+'/contents/nileframe-flow-worker.json','GET',undefined,true);
       const enrollment=marker&&JSON.parse(atob(marker.content.replaceAll('\n','')));
       if(enrollment?.project!=='nileframe-flow'||enrollment.accountId!==id||enrollment.flowOrigin!==env.PUBLIC_ORIGIN)
         throw new Error('Repository enrollment changed');
-      await github(env,account,path+workflow+'/disable','PUT');
+      await cleanup(path+workflow+'/disable','PUT');
       const known=(await removedRuns(env)).filter(entry=>entry.repository===account.repository&&entry.run_id);
-      const listing=await github<{workflow_runs:GitHubRun[]}>(env,account,path+workflow+'/runs?per_page=100');
+      const listing=await cleanup<{workflow_runs:GitHubRun[]}>(path+workflow+'/runs?per_page=100');
       const ids=new Set<string>(known.map(entry=>entry.run_id!));
       for(const run of listing.workflow_runs){
         if(run.status!=='completed'&&/^Flow [0-9a-f-]+$/i.test(run.display_title??''))ids.add(String(run.id));
       }
       // Normal Flow capacity is five. Keep cleanup bounded if the repository has unrelated runs.
       const results=await Promise.allSettled([...ids].slice(0,5).map(async runId=>{
-        let run=await github<GitHubRun>(env,account,path+'/actions/runs/'+runId);
+        let run=await cleanup<GitHubRun>(path+'/actions/runs/'+runId);
         if(run.path!=='.github/workflows/flow-worker.yml')throw new Error('Unexpected workflow');
         if(run.status!=='completed'){
-          await github(env,account,path+'/actions/runs/'+runId+'/cancel','POST');
-          run=await github<GitHubRun>(env,account,path+'/actions/runs/'+runId);
+          await cleanup(path+'/actions/runs/'+runId+'/cancel','POST');
+          run=await cleanup<GitHubRun>(path+'/actions/runs/'+runId);
         }
         if(run.status==='completed'){
           const dispatch=/^Flow ([0-9a-f-]{36})$/.exec(run.display_title??'');

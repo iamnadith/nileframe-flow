@@ -50,7 +50,12 @@ try{
   assert.equal(await dialog.getByRole('combobox').first().isDisabled(),true);
   assert.equal(await challenge.getByRole('button',{name:'Check access',exact:true}).isDisabled(),false);
   assert.equal(await challenge.getByRole('button',{name:'Cancel',exact:true}).isDisabled(),false);
+  authorize=async()=>({...approval,approvalUrl:panel.origin+'/integrations/approve?request=renewed'});
+  await challenge.getByRole('button',{name:'Check access',exact:true}).click();
+  await page.waitForTimeout(100);
+  assert.equal(await challenge.getByRole('link',{name:'Open Media Panel',exact:true}).getAttribute('href'),panel.origin+'/integrations/approve?request=renewed');
   await challenge.getByRole('button',{name:'Cancel',exact:true}).click();
+  authorize=async()=>approval;
   assert.equal(await dialog.getByLabel('Title',{exact:true}).isDisabled(),false);
   assert.equal(await dialog.getByLabel('Title',{exact:true}).inputValue(),'Immutable sample title');
   assert.deepEqual(jobCalls,[]);
@@ -72,13 +77,12 @@ try{
   assert.equal(await challenge.getByText('Approve upload access',{exact:true}).isVisible(),true);
   assert.deepEqual(jobCalls,[],'A canceled verification cannot resume another approval challenge.');
   authorize=async()=>({authorized:true,recoveredJobs:0});
-  await challenge.getByRole('button',{name:'Check access',exact:true}).click();
-  await dialog.waitFor({state:'hidden'});
+  await dialog.waitFor({state:'hidden',timeout:12000});
   assert.equal(jobCalls.length,1);
   assert.equal(jobCalls[0].title,'Immutable sample title');
   assert.equal(jobCalls[0].sourceUrl,'https://jable.tv/videos/abc-001/');
   assert.equal(jobCalls[0].panelId,panel.id);
-  console.log('Concurrent focus checks do not duplicate verification, and stale consent responses cannot resume a canceled submission.');
+  console.log('Concurrent checks do not duplicate verification; saved approval automatically resumes the operation without another manual check.');
 
   await page.getByRole('link',{name:'Transfers',exact:true}).click();
   await page.getByRole('button',{name:'Load videos',exact:true}).click();

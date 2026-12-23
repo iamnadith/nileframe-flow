@@ -2,6 +2,7 @@ import { HTTPException } from 'hono/http-exception';
 import { github,conflict,source,sourceId,type Account,type GitHubRepository,type GitHubContent } from './github-oauth';
 import type { Env } from './types';
 import { digest,now,random } from './security';
+import {GitHubAuthenticationError} from './github-token';
 
 function validate(account:Account,repo:GitHubRepository|null|undefined,requireFork:boolean):asserts repo is GitHubRepository{
   if(!repo||String(repo.id)===sourceId||repo.archived||repo.disabled||
@@ -78,8 +79,8 @@ export async function synchronize(env:Env,a:Account,publish:(env:Env,a:Account,k
     return await publish(env,{...saved,access:a.access},key);
   }catch(error){
     const message=error instanceof HTTPException?error.message:'GitHub synchronization failed. Check the OAuth configuration and retry.';
-    await env.DB.prepare("UPDATE accounts SET sync_key=NULL,sync_until=NULL,state='needs_sync',last_error=? WHERE id=? AND sync_key=?")
-      .bind(message,a.id,key).run();
+    await env.DB.prepare('UPDATE accounts SET sync_key=NULL,sync_until=NULL,state=?,last_error=? WHERE id=? AND sync_key=?')
+      .bind(error instanceof GitHubAuthenticationError?'reconnect':'needs_sync',message,a.id,key).run();
     throw error;
   }
 }

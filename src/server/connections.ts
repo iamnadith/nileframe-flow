@@ -21,6 +21,7 @@ export async function getSettings(env: Env): Promise<Settings | null> {
 }
 export async function saveSettings(env: Env, input: z.infer<typeof settingsInput>) {
   const old=await getSettings(env); const value={...input,instanceId:old?.instanceId??input.instanceId??crypto.randomUUID(),dashboard:origin(env.NILEFRAME_DASHBOARD_URL||input.dashboard,env)};
+  if(value.clientId===undefined&&old?.dashboard===value.dashboard)value.clientId=old.clientId;
   if(!value.clientSecret && old && old.clientId===value.clientId && old.dashboard===value.dashboard) value.clientSecret=old.clientSecret;
   await env.DB.prepare('INSERT INTO settings(id,value,updated_at) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at')
     .bind(await seal(env,value,'settings'),now()).run();

@@ -77,7 +77,7 @@ export async function exchangeRunner(env:Env,raw:unknown){
       WHERE w.expires_at>? AND d.state='observed' AND w.run_id<>?
     ) INSERT INTO worker_credentials(hash,account_id,expires_at,run_id,purpose,last_seen,last_activity)
       SELECT ?,id,?,?,?,?,? FROM accounts WHERE id=? AND enabled=1 AND state='ready'
-      AND (SELECT count(*) FROM active)<5 AND (SELECT count(*) FROM active WHERE account_id=?)<max_workers`)
+      AND (SELECT count(*) FROM active WHERE account_id=?)<max_workers`)
       .bind(now(),String(payload.run_id),await digest(token),now()+21600,String(payload.run_id),confirmed.purpose,0,0,account.id,account.id)
   ]);
   if(!issued.meta.changes)throw new HTTPException(409,{message:'Worker capacity changed.'});

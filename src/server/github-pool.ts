@@ -4,10 +4,29 @@ import type { Env } from './types';
 import { HTTPException } from 'hono/http-exception';
 import {provision,workerVersion} from './github-provisioning';
 import {reconcileRemoved} from './github-removal';
+import {GitHubAuthenticationError} from './github-token';
 
 const workflow='/actions/workflows/flow-worker.yml';
 type Run={id:string;status:string;url:string};
 type Purpose='transfer'|'browse';
+type PoolAccount=Account&{sync_until:number|null};
+async function recordFailure(env:Env,a:Account,error:unknown){
+  const message=error instanceof HTTPException?error.message:'Cannot check GitHub Actions.';
+  await env.DB.prepare("UPDATE accounts SET last_error=?,state=CASE WHEN ? THEN 'reconnect' ELSE state END WHERE id=? AND token=? AND state<>'removed'")
+    .bind(message,error instanceof GitHubAuthenticationError,a.id,a.token).run();
+}
+// A failing account cannot lend its slots to another GitHub identity, but its
+// durable work still consumes demand until the run is confirmed finished.
+async function reserved(env:Env,a:Account){
+  const dispatches=(await env.DB.prepare(`SELECT run_id,purpose FROM dispatches WHERE account_id=? AND state<>'completed'
+    AND (run_id IS NOT NULL OR state IN ('dispatching','dispatched','uncertain') AND updated_at>?)`)
+    .bind(a.id,now()-21600).all<{run_id:string|null;purpose:Purpose}>()).results;
+  let runs:Run[]=[];
+  try{const value=JSON.parse(a.runs);if(Array.isArray(value))runs=value.filter(run=>run&&typeof run.id==='string'&&run.status!=='completed');}catch{}
+  const known=new Set(dispatches.map(dispatch=>dispatch.run_id));
+  const extra=runs.filter(run=>!known.has(run.id)).length;
+  return {used:dispatches.length+extra,transfers:dispatches.filter(dispatch=>dispatch.purpose!=='browse').length+extra};
+}
 async function inspect(env:Env,a:Account){
   const repo=await github<GitHubRepository>(env,a,'/repositories/'+a.repository_id);
   if(String(repo.id)!==a.repository_id||String(repo.owner.id)!==a.github_id||repo.private!==(a.visibility==='private'))
@@ -63,8 +82,9 @@ async function submit(env:Env,a:Account,key:string,purpose:Purpose){
   const reservation=await env.DB.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at,purpose)
     SELECT ?,id,'dispatching',?,?,? FROM accounts WHERE id=? AND enabled=1 AND state='ready' AND max_workers=?
     AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)
-    AND (?<>'browse' OR NOT EXISTS(SELECT 1 FROM dispatches WHERE purpose='browse' AND state<>'completed'
-      AND updated_at>?))`)
+    AND (?<>'browse' OR NOT EXISTS(SELECT 1 FROM dispatches d JOIN accounts a ON a.id=d.account_id
+      WHERE d.purpose='browse' AND d.state<>'completed'
+      AND (d.updated_at>? OR d.run_id IS NOT NULL AND a.state<>'removed')))`)
     .bind(id,now(),now(),purpose,a.id,a.max_workers,key,now()+16,purpose,now()-21600).run();
   if(!reservation.meta.changes)conflict('Worker capacity changed. Refresh the pool.');
   try{
@@ -84,29 +104,34 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     .bind(key,now()+150,now()).run();
   if(!lock.meta.changes)return {state:'pending',submitted:[]};
   try{
-    const accounts=(await env.DB.prepare("SELECT * FROM accounts WHERE state<>'removed' AND repository_id IS NOT NULL AND github_id IS NOT NULL ORDER BY updated_at,id").all<Account>()).results;
+    const accounts=(await env.DB.prepare(`SELECT * FROM accounts WHERE state<>'removed' AND github_id IS NOT NULL
+      AND (repository_id IS NOT NULL OR enabled=1 AND state IN ('connected','needs_sync','provisioning')) ORDER BY updated_at,id`).all<PoolAccount>()).results;
     if(target&&!accounts.some(a=>a.id===target&&a.enabled&&a.state==='ready'))conflict('Enable and sync this account first.');
-    let total=await reconcileRemoved(env,accounts.find(account=>account.enabled&&!!account.token)),blocked=false;
+    let total=await reconcileRemoved(env,accounts.find(account=>account.enabled&&!!account.token));
+    let unavailableTransfers=await env.DB.prepare(`SELECT count(*) AS n FROM dispatches d JOIN accounts a ON a.id=d.account_id
+      WHERE a.state='removed' AND d.state<>'completed' AND d.purpose='transfer' AND d.updated_at>?`)
+      .bind(now()-21600).first<number>('n')??0;
     const members=[];
     for(let account of accounts){
-      if(account.state!=='ready'&&!account.workflow_sha)continue;
       try{
-        if(account.enabled&&account.state==='ready'&&account.worker_version!==workerVersion){
+        if(account.enabled&&(account.state==='needs_sync'||account.state==='connected'||
+          account.state==='provisioning'&&(account.sync_until===null||account.sync_until<now())||
+          account.state==='ready'&&account.worker_version!==workerVersion)){
           await provision(env,account);
-          account=(await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(account.id).first<Account>())!;
+          account=(await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(account.id).first<PoolAccount>())!;
         }
+        if(!account.repository_id)continue;
         const member=await inspect(env,account);
         members.push(member);
         total+=member.used;
       }catch(error){
-        const message=error instanceof HTTPException?error.message:'Cannot check GitHub Actions.';
-        await env.DB.prepare('UPDATE accounts SET last_error=? WHERE id=?').bind(message,account.id).run();
+        await recordFailure(env,account,error);
         if(target===account.id)throw error;
-        if(account.enabled||JSON.parse(account.runs).length)blocked=true;
+        const held=await reserved(env,account);
+        total+=held.used;unavailableTransfers+=held.transfers;
       }
     }
     if(mode==='inspect')return {state:'checked',total,submitted:[]};
-    if(blocked)conflict('Could not verify every worker. Dispatch paused until GitHub responds.');
     const demand=mode==='auto'?await env.DB.prepare(`SELECT
       (SELECT count(*) FROM jobs WHERE
         (status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?) AND attempts<max_attempts) OR
@@ -117,32 +142,44 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     // Metadata for a transfer belongs to that file's existing worker demand.
     // A running worker still drains the queue, so it consumes demand as well as
     // capacity. Auxiliary metadata/scans only need one worker without files.
-    const due=demand?.files?Math.min(5,demand.files):demand?.auxiliary?1:0;
-    const desired=mode==='manual'?1:Math.max(0,due-members.reduce((sum,m)=>sum+m.transfers,0));
+    const due=demand?.files?demand.files:demand?.auxiliary?1:0;
+    const desired=mode==='manual'?1:Math.max(0,due-unavailableTransfers-members.reduce((sum,m)=>sum+m.transfers,0));
     // A single warm runner drains the interactive listing queue. Count its
     // durable intent even before GitHub's run list catches up, and keep counting
     // it after it starts or goes idle between page requests.
     const browse=(mode==='auto'||mode==='browse')&&await env.DB.prepare(`SELECT
       (? OR EXISTS(SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?))
         OR EXISTS(SELECT 1 FROM browse_runtime WHERE id=1 AND active_until>?))
-      AND NOT EXISTS(SELECT 1 FROM dispatches WHERE purpose='browse' AND state<>'completed'
-        AND updated_at>?) AS needed`)
+      AND NOT EXISTS(SELECT 1 FROM dispatches d JOIN accounts a ON a.id=d.account_id
+        WHERE d.purpose='browse' AND d.state<>'completed'
+        AND (d.updated_at>? OR d.run_id IS NOT NULL AND a.state<>'removed')) AS needed`)
       .bind(mode==='browse',now(),now(),now()-21600).first<boolean>('needed');
     // With just one configured slot a warm browser must not monopolize every
     // replacement. Its durable activity window remains for after files drain.
     // Explicit manual starts keep their existing semantics.
-    const usableCapacity=Math.min(5,members.reduce((sum,member)=>sum+
-      (member.account.enabled&&member.account.state==='ready'?member.account.max_workers:0),0));
+    const usableCapacity=members.reduce((sum,member)=>sum+
+      (member.account.enabled&&member.account.state==='ready'?member.account.max_workers:0),0);
     const filePriority=mode==='auto'&&usableCapacity===1&&Number(demand?.files??0)>0;
-    const requested:Purpose[]=[...(browse&&!filePriority?['browse' as const]:[]),...Array.from({length:Math.min(5,desired)},()=>'transfer' as const)];
+    const requested:Purpose[]=[...(browse&&!filePriority?['browse' as const]:[]),...Array.from({length:Math.min(usableCapacity,desired)},()=>'transfer' as const)];
     const submitted=[];
-    for(const purpose of requested){
-      if(total>=5)break;
-      const next=members.filter(m=>m.account.state==='ready'&&m.account.enabled&&(!target||m.account.id===target)&&m.used<m.account.max_workers)
-        .sort((a,b)=>a.used-b.used)[0];
-      if(!next)break;
-      submitted.push(await submit(env,next.account,key,purpose));
-      next.used++;total++;
+    const rejected=new Set<string>();
+    requests:for(const purpose of requested){
+      let rejectedError:unknown;
+      for(;;){
+        const next=members.filter(m=>!rejected.has(m.account.id)&&m.account.state==='ready'&&m.account.enabled&&(!target||m.account.id===target)&&m.used<m.account.max_workers)
+          .sort((a,b)=>a.used-b.used)[0];
+        if(!next){if(rejectedError)throw rejectedError;break requests;}
+        try{
+          submitted.push(await submit(env,next.account,key,purpose));
+          next.used++;total++;break;
+        }catch(error){
+          await recordFailure(env,next.account,error);
+          // Only an explicit rejection frees the reservation. An ambiguous POST
+          // retains its slot and must never be replayed on another account.
+          if(target||!(error instanceof HTTPException)||error.status!==409)throw error;
+          rejected.add(next.account.id);rejectedError=error;
+        }
+      }
     }
     return {state:submitted.length?'dispatched':'capacity',submitted,total};
   }finally{

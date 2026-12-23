@@ -231,6 +231,9 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
   if(!job.media_id||job.status!=='running'||job.metadata_revision===null)throw new HTTPException(409,{message:'Registration must be confirmed first.'});
   if(job.metadata_synced_version===job.metadata_version)return c.json({synced:true});
   const metadata=JSON.parse(job.metadata);
+  if(metadata.automatic===true&&Number(metadata.projectData?.presentation?.formatVersion??0)<7&&
+    await c.env.DB.prepare("SELECT id FROM metadata_tasks WHERE job_id=? AND status IN ('queued','running')").bind(job.id).first())
+    throw new HTTPException(503,{message:'Updated source metadata is being fetched. Retry synchronization shortly.'});
   // Flow synchronizes source genres as tags. Keep category evidence in the
   // stored/project metadata, but never author Media Panel categories, including
   // when replaying an approval saved before this policy existed.

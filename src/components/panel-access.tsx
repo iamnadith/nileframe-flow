@@ -33,7 +33,12 @@ export function usePanelAccess(){
       const result=await api<Access>('/panels/'+encodeURIComponent(current.panelId)+'/authorize',{},'POST',controller.signal);
       if(!mounted.current||generation.current!==version||active.current!==current)return;
       if(result.authorized){finish(true);toast.success('Panel access confirmed. Transfers can continue.');}
-      else if(manual)toast.info('Media Panel has not confirmed access for this connection. Check its connected applications using the same panel account.');
+      else{
+        if(result.approvalUrl&&result.approvalUrl!==current.approvalUrl){
+          const next={panelId:current.panelId,approvalUrl:result.approvalUrl};active.current=next;setChallenge(next);
+        }
+        if(manual)toast.info('Approval is still pending for this panel connection. Flow will check again automatically.');
+      }
     }catch(error){if(mounted.current&&!controller.signal.aborted&&generation.current===version)toast.error(error instanceof Error?error.message:'Panel access could not be checked.');}
     finally{if(verification.current===controller){verification.current=null;checkingNow.current=false;if(mounted.current)setChecking(false);}}
   }
@@ -46,7 +51,9 @@ export function usePanelAccess(){
     // Returning from the panel approval tab continues the original operation.
     const focus=()=>{if(document.visibilityState==='visible')void verify();};
     window.addEventListener('focus',focus);
-    return()=>window.removeEventListener('focus',focus);
+    document.addEventListener('visibilitychange',focus);
+    const timer=window.setInterval(focus,3000);
+    return()=>{window.removeEventListener('focus',focus);document.removeEventListener('visibilitychange',focus);window.clearInterval(timer);};
     // verify reads the current challenge through a ref.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   },[challenge]);
@@ -70,7 +77,7 @@ export function usePanelAccess(){
     return new Promise<boolean>(resolve=>{pending.current=resolve;});
   }
   const notice=challenge&&<Alert><ShieldCheck/><AlertTitle>Approve upload access</AlertTitle><AlertDescription>
-    <p>Media Panel needs your approval before Flow can transfer files. Your selection and media identities are preserved.</p>
+    <p>Waiting for approval from {new URL(challenge.approvalUrl).hostname}. Flow checks automatically when access is approved. Your selection and media identities are preserved.</p>
     <div className="flex flex-wrap gap-2">
       <Button variant="outline" size="sm" asChild><a href={challenge.approvalUrl} target="_blank" rel="noopener noreferrer">Open Media Panel<ExternalLink data-icon="inline-end"/></a></Button>
       <Button type="button" variant="outline" size="sm" disabled={checking} onClick={()=>void verify(true)}><RefreshCw data-icon="inline-start"/>Check access</Button>
