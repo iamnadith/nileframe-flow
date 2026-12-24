@@ -10,6 +10,19 @@ spec=importlib.util.spec_from_file_location('cast_runner',Path(__file__).with_na
 runner=importlib.util.module_from_spec(spec);spec.loader.exec_module(runner)
 
 class AllCast(unittest.TestCase):
+    def test_parenthesized_credit_requires_exact_verified_profile_and_unique_source_id(self):
+        credit={'kind':'performer','provider':'r18dev','sourceId':'1','name':'Stage Name (Profile Name)','originalName':'Native Credit','aliases':[]}
+        profile={'kind':'performer','provider':'javdb','sourceId':'profile','name':'Profile Name','originalName':'Other Credit','aliases':[],'identityEvidence':'profile'}
+        cast,ambiguous=runner.complete_cast([],{'credit':credit,'profile':profile},set())
+        self.assertEqual(len(cast),1);self.assertFalse(ambiguous)
+        unverified={k:v for k,v in profile.items() if k!='identityEvidence'}
+        cast,_=runner.complete_cast([],{'credit':credit,'profile':unverified},set())
+        self.assertEqual(len(cast),2)
+        cast,_=runner.complete_cast([],{'credit':{**credit,'name':'Stage Name (Profile)'},'profile':profile},set())
+        self.assertEqual(len(cast),2,'A substring is not profile proof')
+        cast,ambiguous=runner.complete_cast([],{'credit':credit,'second':{**credit,'sourceId':'2'},'profile':profile},set())
+        self.assertEqual(len(cast),3);self.assertTrue(ambiguous)
+
     def test_verified_profile_aliases_join_one_exact_source_identity(self):
         proof={'provider':'r18dev','referenceCode':'ABC-001','sourceUrl':'https://example.test/work','fetchedAt':'2026-12-24T00:00:00Z'}
         source={'provider':'r18dev','referenceCode':'ABC-001','patch':{'performers':['Credited Name']},'provenance':{'performers':proof},'projectData':{'entities':[{'kind':'performer','provider':'r18dev','sourceId':'101','name':'Credited Name','originalName':'Original Credit','aliases':[]}]}}

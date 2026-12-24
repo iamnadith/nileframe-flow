@@ -1034,12 +1034,20 @@ def complete_cast(candidates, entities, ambiguous_names):
         if not value and entity.get('provider') in {'r18dev','libredmm'}:value=entity.get('sourceId')
         return str(int(value)) if isinstance(value,str) and re.fullmatch(r'[0-9]{1,20}',value) and int(value)>0 else None
     performers=[entity for entity in entities.values() if entity.get('kind')=='performer']
+    verified_profile_names={name_key(value) for entity in performers if entity.get('identityEvidence')=='profile'
+                            for value in [entity['name'],entity.get('originalName',''),*entity.get('aliases',[])] if isinstance(value,str) and value.strip()}
     native_ids={}
     for entity in performers:
         native=entity.get('originalName') or entity['name'];identity=dmm_id(entity)
         if identity:
             for value in [native,entity['name'],*entity.get('aliases',[])]:
-                if isinstance(value,str) and value.strip():native_ids.setdefault(name_key(value),set()).add(identity)
+                if isinstance(value,str) and value.strip():
+                    native_ids.setdefault(name_key(value),set()).add(identity)
+                    # A terminal parenthesized alias is usable only when an
+                    # independently verified profile explicitly lists it.
+                    alias=re.fullmatch(r'.+\(([^()]+)\)',unicodedata.normalize('NFKC',value).strip())
+                    if alias and name_key(alias[1]) in verified_profile_names:
+                        native_ids.setdefault(name_key(alias[1]),set()).add(identity)
     for entity in performers:
         native=entity.get('originalName') or entity['name'];ids=native_ids.get(name_key(native),set())
         if entity.get('identityEvidence')=='profile':
