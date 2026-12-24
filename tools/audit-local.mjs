@@ -54,13 +54,30 @@ async function database(){
 }
 function processRun(name,entry,args,options={}){
   const child=spawn(entry,args,{windowsHide:true,stdio:['ignore','pipe','pipe'],...options});children.push(child);child.auditLog='';
-  const capture=chunk=>{child.auditLog=(child.auditLog+chunk).slice(-24000);};child.stdout.on('data',capture);child.stderr.on('data',capture);
+  const capture=chunk=>{child.auditLog=(child.auditLog+chunk).slice(-24000);if(process.env.FLOW_AUDIT_VERBOSE==='1')process.stdout.write('['+name+'] '+chunk);};child.stdout.on('data',capture);child.stderr.on('data',capture);
   child.done=once(child,'close').then(([code])=>code);return child;
 }
 async function waitHttp(url,child){const end=Date.now()+300000;while(Date.now()<end){if(child?.exitCode!==null&&child?.exitCode!==undefined)throw Error(child.auditLog);try{const response=await fetch(url,{redirect:'manual',signal:AbortSignal.timeout(20000)});if(response.status<500)return response;}catch{}await new Promise(resolve=>setTimeout(resolve,500));}throw Error('Server did not become ready: '+url+'\n'+(child?.auditLog??''));}
 async function expect(response,status){const text=await response.text();assert.equal(response.status,status,text.slice(0,1000));return text?JSON.parse(text):null;}
 async function scenario(name,run){const start=Date.now();await run();results.push({name,status:'passed',milliseconds:Date.now()-start});console.log('PASS '+name);}
-async function cleanup(){for(const child of children)if(child.exitCode===null)child.kill();await Promise.all(children.map(child=>child.done));if(storage)await new Promise(resolve=>storage.close(resolve));for(const socket of sockets)await socket.stop();for(const db of databases)await db.close();if(started)await pgTool('pg_ctl',['-D',cluster,'-m','fast','-w','stop']);}
+async function cleanup(){
+  for(const child of children)if(child.exitCode===null&&child.pid){
+    // Only terminate descendants of a process launched by this audit. On
+    // Windows, killing the shell alone leaves Next and its stdout open.
+    if(process.platform==='win32'){
+      const stop=spawn('taskkill',['/PID',String(child.pid),'/T','/F'],{stdio:'ignore',windowsHide:true});
+      await once(stop,'exit');
+    }else child.kill();
+  }
+  await Promise.all(children.map(child=>new Promise(resolve=>{
+    const deadline=setTimeout(()=>{child.stdout?.destroy();child.stderr?.destroy();console.error('Audit child output did not close after shutdown.');resolve();},3000);
+    child.done.then(()=>{clearTimeout(deadline);resolve();});
+  })));
+  if(storage)await new Promise(resolve=>storage.close(resolve));
+  for(const socket of sockets)await socket.stop();
+  for(const db of databases)await db.close();
+  if(started)await pgTool('pg_ctl',['-D',cluster,'-m','fast','-w','stop']);
+}
 function formAction(html,values){const action=html.match(/name="(\$ACTION_ID_[^"]+)"/);assert.ok(action,'Expected a rendered native consent form');const form=new FormData();for(const [key,value] of Object.entries({...values,[action[1]]:''}))form.set(key,value);return form;}
 if(process.argv.includes('--test-build')){
   try{
@@ -129,7 +146,7 @@ if(process.argv.includes('--test-build')){
   await access(join(panelRoot,'.git'));
   // The detached worktree has no .env file. Only integration files are copied;
   // the other session's current playback changes remain in its own checkout.
-  for(const path of ['src/integrations','app/api/v1/integrations','app/integrations'])await cp(resolve(root,'../media-panel',path),join(panelRoot,path),{recursive:true,force:true});
+  for(const path of ['src/integrations','src/processing','app/api/v1/integrations','app/integrations'])await cp(resolve(root,'../media-panel',path),join(panelRoot,path),{recursive:true,force:true});
   await copyFile(resolve(root,'../media-panel/src/access/uploads/jobs.ts'),join(panelRoot,'src/access/uploads/jobs.ts'));
   await copyFile(resolve(root,'../media-panel/src/access/config.ts'),join(panelRoot,'src/access/config.ts'));
   // Webpack also compiles instrumentation for edge. Keep the same Node-only
@@ -312,7 +329,7 @@ if(process.argv.includes('--test-build')){
     assert.equal((await panel.db.query('SELECT count(*)::int AS total FROM media')).rows[0].total,1);
     const receipt=await expect(await fetch(panelOrigin+'/api/v1/integrations/uploads/'+job.upload_id,{headers:panelHeaders}),200);assert.equal(receipt.mediaId,job.media_id);
   });
-  await scenario('A verified exact-code match automatically syncs metadata to its registered media',async()=>{
+  await scenario('Manual exact-code lookup requires Apply, then syncs to its registered media',async()=>{
     await expect(await flowCall('/jobs/'+job.id+'/metadata/enrich',{}),200);
     const workerCall=(path,data)=>fetch(flowOrigin+'/api/worker'+path,{method:'POST',headers:{authorization:'Bearer '+workerToken,'Content-Type':'application/json'},body:JSON.stringify(data)});
     const {task}=await expect(await workerCall('/metadata/claim',{}),200);
@@ -324,7 +341,13 @@ if(process.argv.includes('--test-build')){
       performerLookups:[{provider:'javtrailers',sourceId:'fixture-actor',name:'Verified sample performer',originalName:'Original performer',sourceUrl:'https://javtrailers.com/casts/fixture-actor',status:'verified',fetchedAt:new Date().toISOString()}],
       cast:credits.map(name=>({name,originalNames:[],aliases:[],sources:[provenance.performers]})),castSummary:{count:credits.length,englishNames:127,needsIdentityReview:false},
       entities:credits.map((name,index)=>({kind:'performer',provider:'javtrailers',sourceId:index===0?'fixture-actor':'fixture-actor-'+(index+1),name,sourceUrl:'https://javtrailers.com/casts/'+(index===0?'fixture-actor':'fixture-actor-'+(index+1))}))}}]}),200);
-    assert.equal(result.autoApproved,true);
+    assert.equal(result.autoApproved,undefined,'Manual Fetch must not apply metadata.');
+    const review=await expect(await flowCall('/jobs/'+job.id+'/metadata'),200);
+    assert.equal(review.task.require_review,1);
+    const chosen=review.candidates.find(candidate=>candidate.status==='review');assert.ok(chosen);
+    const decode=value=>typeof value==='string'?JSON.parse(value):value;
+    const authored=decode(chosen.data);
+    await expect(await flowCall('/jobs/'+job.id+'/metadata/approve',{candidateId:chosen.id,expectedVersion:Number(review.job.metadata_version),patch:authored.patch,provenance:decode(chosen.provenance),projectData:authored.projectData}),200);
     const before=puts;
     await panel.db.query('UPDATE media SET categories=$2 WHERE id=$1',[job.media_id,['Panel category']]);
     await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);

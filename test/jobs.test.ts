@@ -778,6 +778,17 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/worker/browse/'+ownPage.id+'/result',{claimToken:ownPageClaim.claimToken,items:[],hasNext:false},tokens.otherBrowse),409);
     await expect(await call('/worker/jobs/'+other.id+'/heartbeat',{claimToken:otherClaim.claimToken,generation:otherClaim.generation},tokens.other),200);
   });
+  await t.test('manual Apply retains large cast evidence within its explicit one-megabyte budget',async()=>{
+    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/large-apply-evidence/',panelId:'panel',title:'Large cast evidence',referenceCode:'CAST-128'}),201)).job;
+    const performers=Array.from({length:128},(_,index)=>'Credited performer '+(index+1));
+    const input={expectedVersion:0,patch:{referenceCode:'CAST-128',title:'Distinct fixture title',performers},projectData:{evidence:'x'.repeat(40000)}};
+    await expect(await call('/jobs/'+job.id+'/metadata/approve',input),200);
+    const saved=await db.prepare('SELECT metadata FROM jobs WHERE id=?').bind(job.id).first<string>('metadata');
+    assert.deepEqual(JSON.parse(saved!).patch.performers,performers);
+    assert.equal(JSON.parse(saved!).projectData.evidence.length,40000);
+    await expect(await call('/jobs/'+job.id+'/metadata/approve',{...input,expectedVersion:1,projectData:{evidence:'x'.repeat(1_000_001)}}),413);
+    assert.equal(await db.prepare('SELECT metadata_version FROM jobs WHERE id=?').bind(job.id).first('metadata_version'),1);
+  });
   await t.test('revoking a runner prevents further claims without affecting browser sessions',async()=>{
     await db.prepare('UPDATE accounts SET enabled=0 WHERE id=?').bind('account').run();
     await expect(await call('/worker/claim',{workerId:'revoked'},workerToken),401);

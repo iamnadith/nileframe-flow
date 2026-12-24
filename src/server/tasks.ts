@@ -148,7 +148,7 @@ metadataRoutes.get('/jobs/:id/metadata',async c=>c.json({candidates:(await c.env
   job:await c.env.DB.prepare('SELECT reference_code,metadata,metadata_status,metadata_receipt,metadata_version,metadata_synced_version FROM jobs WHERE id=?').bind(c.req.param('id')).first(),
   task:await c.env.DB.prepare('SELECT status,error,require_review FROM metadata_tasks WHERE job_id=?').bind(c.req.param('id')).first()}));
 metadataRoutes.post('/jobs/:id/metadata/approve',async c=>{
-  const input=z.object({candidateId:z.uuid().optional(),expectedVersion:z.number().int().nonnegative().optional(),patch:editorialPatch,provenance:provenance.default({}),projectData:z.record(z.string(),z.unknown()).default({})}).parse(await boundedJson(c.req.raw));
+  const input=z.object({candidateId:z.uuid().optional(),expectedVersion:z.number().int().nonnegative().optional(),patch:editorialPatch,provenance:provenance.default({}),projectData:z.record(z.string(),z.unknown()).default({})}).parse(await boundedJson(c.req.raw,1_000_000));
   const job=await c.env.DB.prepare('SELECT id,reference_code,metadata_version FROM jobs WHERE id=?').bind(c.req.param('id')).first<{id:string;reference_code:string;metadata_version:number}>();
   if(!job)throw new HTTPException(404,{message:'Job not found.'});
   if(input.patch.referenceCode&&normalized(input.patch.referenceCode)!==normalized(job.reference_code))throw new HTTPException(409,{message:'The metadata reference code does not match this asset.'});
