@@ -113,7 +113,15 @@ test('database deadlines and lost sockets recover without terminating unrelated 
     assert.equal((await control.unsafe('SELECT count(*)::integer AS n FROM writes_fixture'))[0].n,0,'Neither pre-timeout nor later batch writes may commit');
     assert.equal(await db.prepare('INSERT INTO writes_fixture VALUES(?) RETURNING id').bind(9).first('id'),9);
   });
-  await t.test('pool retirement classifies interrupted siblings and fresh reads recover without replay',async()=>{
+  await t.test('a stalled socket does not retire an unrelated healthy pool connection',async()=>{
+    const db=database(url.href,2,{queryTimeoutMs:2000});connections.push(db);
+    await Promise.all([db.prepare('SELECT pg_sleep(0.02)').run(),db.prepare('SELECT pg_sleep(0.02)').run()]);
+    const stalled=db.prepare('SELECT pg_sleep(5)').run();
+    const healthy=await db.prepare('SELECT pg_backend_pid() AS pid').first<number>('pid');
+    await assert.rejects(stalled,isTimeout);
+    assert.equal(await db.prepare('SELECT pg_backend_pid() AS pid').first('pid'),healthy,'The healthy socket must survive the other socket deadline');
+  });
+  await t.test('concurrent deadlines settle and fresh reads recover without replay',async()=>{
     const db=database(url.href,2,{queryTimeoutMs:500,transactionTimeoutMs:1000});connections.push(db);
     await db.prepare('SELECT 1').run();
     const first=db.prepare('SELECT pg_sleep(5)').run().catch(error=>error);

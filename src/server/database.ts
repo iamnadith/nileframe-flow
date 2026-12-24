@@ -1,4 +1,5 @@
 import postgres from 'postgres';
+import {Pool,types,type PoolClient} from 'pg';
 import { databaseTLS } from './database-tls';
 
 export function connect(url:string, max=1) {
@@ -16,7 +17,7 @@ export function connect(url:string, max=1) {
   return postgres(url,config);
 }
 
-type Client=Pick<ReturnType<typeof connect>,'unsafe'>;
+type Client=PoolClient;
 type Value=string|number|boolean|null;
 type Result<T>={results:T[];meta:{changes:number}};
 type Execute=<T>(query:string,values:Value[],transaction?:Client)=>Promise<Result<T>>;
@@ -54,62 +55,70 @@ class Statement {
 }
 
 export function database(url:string,max=1,options:{queryTimeoutMs?:number;transactionTimeoutMs?:number}={}){
-  let sql=connect(url,max),closed=false;
+  const address=new URL(url),ssl=databaseTLS(address.hostname);
+  const searchPath=address.searchParams.get('search_path');
+  if(searchPath&&!/^[a-zA-Z0-9_,]+$/.test(searchPath))throw new Error('Invalid database search path');
+  // URL SSL parameters must not override our verified CA configuration.
+  for(const key of ['sslmode','sslcert','sslkey','sslrootcert'])address.searchParams.delete(key);
+  const pool=new Pool({connectionString:address.href,max,idleTimeoutMillis:60000,connectionTimeoutMillis:10000,ssl,
+    ...(searchPath?{options:'-c search_path='+searchPath}:{}),
+    types:{getTypeParser:(oid:number,format?:'text'|'binary')=>{
+      if(format!=='binary'&&[20,1700].includes(oid))return (value:string)=>{
+        const number=Number(value);if(!Number.isSafeInteger(number))throw new RangeError('Integer outside safe range');return number;
+      };
+      return types.getTypeParser(oid,format);
+    }}});
+  pool.on('error',error=>console.warn('Idle Flow database connection closed',{code:(error as {code?:string}).code??error.name}));
   const queryTimeout=options.queryTimeoutMs??8000,transactionTimeout=options.transactionTimeoutMs??20000;
-  function retire(owner:ReturnType<typeof connect>){
-    if(!closed&&sql===owner){sql=connect(url,max);void owner.end({timeout:0}).catch(()=>{});}
+  let closed=false;
+  async function acquire(){
+    try{return await pool.connect();}
+    catch(error){
+      // No query has been sent when Supavisor rejects socket authentication.
+      if((error as {code?:string}).code==='08006'&&error instanceof Error&&error.message.startsWith('(EAUTHTIMEOUT)'))return pool.connect();
+      throw error;
+    }
   }
-  async function bounded<T>(work:PromiseLike<T>,owner:ReturnType<typeof connect>,timeout:number):Promise<T>{
-    let timer:ReturnType<typeof setTimeout>|undefined;
+  async function run<T>(timeout:number,work:(client:PoolClient)=>Promise<T>):Promise<T>{
+    if(closed)throw new DatabaseConnectionError('CONNECTION_ENDED');
+    let client:PoolClient|undefined,timer:ReturnType<typeof setTimeout>|undefined,expired=false,released=false;
+    const release=(destroy=false)=>{if(client&&!released){released=true;client.release(destroy);}};
+    const operation=(async()=>{
+      client=await acquire();
+      if(expired){release(true);throw new DatabaseTimeoutError();}
+      return work(client);
+    })();
     try{
-      return await Promise.race([work,new Promise<never>((_,reject)=>{
-        timer=setTimeout(()=>{
-          reject(new DatabaseTimeoutError());
-          // A canceled HTTP request does not release a stalled driver socket.
-          // Retire only this application's pool and lazily reconnect. Existing
-          // transactions roll back when their sockets close.
-          retire(owner);
-        },timeout);
+      return await Promise.race([operation,new Promise<never>((_,reject)=>{
+        timer=setTimeout(()=>{expired=true;release(true);reject(new DatabaseTimeoutError());},timeout);
       })]);
     }catch(error){
-      // Pool retirement also rejects sibling operations before their own timer.
-      // Surface these as connection failures, without replaying an ambiguous
-      // statement/COMMIT or masking real SQL/constraint errors.
       const code=connectionFailure(error);
-      if(code){retire(owner);throw new DatabaseConnectionError(code);}
+      if(code){release(true);throw new DatabaseConnectionError(code);}
+      if(error instanceof DatabaseTimeoutError)release(true);
       throw error;
-    }finally{clearTimeout(timer);}
+    }finally{clearTimeout(timer);if(!expired)release();}
   }
   const execute:Execute=async<T>(query:string,values:Value[],transaction?:Client)=>{
-    const owner=sql;
-    const operation=(transaction??owner).unsafe(query,values);
-    const rows=transaction?await operation:await bounded(operation,owner,queryTimeout);
-    return {results:Array.from(rows) as T[],meta:{changes:rows.count}};
+    const queryClient=async(client:PoolClient)=>{
+      const result=await client.query(query,values);
+      return {results:result.rows as T[],meta:{changes:result.rowCount??0}};
+    };
+    return transaction?queryClient(transaction):run(queryTimeout,queryClient);
   };
   return {
     prepare:(query:string)=>new Statement(execute,query),
-    batch:(statements:Statement[])=>{
-      const owner=sql;
-      return bounded((async()=>{
-        // reserve waits for ReadyForQuery after a previous statement error.
-        // A subsequent begin() can otherwise race that driver state when
-        // max_pipeline is one behind a transaction pooler.
-        // Warm a new socket as well: postgres 3.4.7 does not resolve a cold
-        // reserve with fetch_types disabled until a normal query has run.
-        await owner.unsafe('SELECT 1').simple();
-        const tx=await owner.reserve();
-        try{
-          await tx.unsafe('BEGIN').simple();
-          const results=[];
-          for(const statement of statements)results.push(await statement.execute(tx));
-          await tx.unsafe('COMMIT').simple();
-          return results;
-        }catch(error){
-          if(!connectionFailure(error))await tx.unsafe('ROLLBACK').simple().catch(()=>{});
-          throw error;
-        }finally{tx.release();}
-      })(),owner,transactionTimeout);
-    },
-    close:()=>{closed=true;return sql.end({timeout:1});}
+    batch:(statements:Statement[])=>run(transactionTimeout,async client=>{
+      await client.query('BEGIN');
+      try{
+        const results=[];
+        for(const statement of statements)results.push(await statement.execute(client));
+        await client.query('COMMIT');return results;
+      }catch(error){
+        if(!connectionFailure(error))await client.query('ROLLBACK').catch(()=>{});
+        throw error;
+      }
+    }),
+    close:()=>{closed=true;return pool.end();}
   };
 }
