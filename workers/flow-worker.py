@@ -34,16 +34,17 @@ _libredmm_last_request=None
 _metadata_deadline=ContextVar('flow_metadata_deadline',default=None)
 
 def infer_reference_code(*values):
-    texts = [re.sub('[\u2010\u2011\u2013\u2014_]', '-', unicodedata.normalize('NFKC', urllib.parse.unquote(str(value or ''))).upper()) for value in values]
-    # Prefer a full FC2 identifier across both title and URL before generic prefixes.
-    for text in texts:
-        found = re.search(r'(?:^|[^A-Z0-9])FC2[-\s]*(?:PPV[-\s]*)?(\d{5,10})(?![A-Z0-9])', text)
-        if found:
-            return 'FC2-PPV-' + found.group(1)
-    for text in texts:
-        found = re.search(r'(?:^|[^A-Z0-9])([A-Z]{2,12})[-\s]?(\d{2,8})(?![A-Z0-9])', text)
-        if found:
-            return found.group(1) + '-' + found.group(2)
+    ordered = sorted(values, key=lambda value: bool(re.match(r'https?://', str(value or ''), re.I)))
+    for value in ordered:
+        value = str(value or '')
+        if re.match(r'https?://', value, re.I):
+            value = urllib.parse.urlsplit(value).path
+        text = re.sub('[\u2010\u2011\u2013\u2014_]', '-', unicodedata.normalize('NFKC', urllib.parse.unquote(value)).upper())
+        codes = {'FC2-PPV-' + match for match in re.findall(r'(?:^|[^A-Z0-9])FC2[-\s]*(?:PPV[-\s]*)?(\d{5,10})(?![A-Z0-9])', text)}
+        text = re.sub(r'(?:^|[^A-Z0-9])FC2[-\s]*(?:PPV[-\s]*)?(\d{5,10})(?![A-Z0-9])', ' ', text)
+        codes.update({prefix + '-' + number for prefix, number in re.findall(r'(?:^|[^A-Z0-9])([A-Z]{2,12})[-\s]?(\d{2,8})(?![A-Z0-9])', text) if prefix not in {'HD','UHD','FHD','EP','VOL','PART','VIDEO','HEVC','AVC','MP'}})
+        if codes:
+            return next(iter(codes)) if len(codes) == 1 else ''
     return ''
 
 

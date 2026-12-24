@@ -1,3 +1,4 @@
+import {inferReferenceCode} from '../lib/reference-code';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
@@ -332,7 +333,7 @@ workerTasks.post('/scans/:id/result',async c=>{
     const state=item.publishedAt===null?'date_review':item.publishedAt<watcher.baseline?'history':item.publishedAt>now()+86400?'date_review':'queued';
     await c.env.DB.prepare('INSERT INTO discoveries(watcher_id,source_url,data,state,first_seen) VALUES(?,?,?,?,?) ON CONFLICT(watcher_id,source_url) DO UPDATE SET data=excluded.data,state=excluded.state')
       .bind(watcher.id,item.url,JSON.stringify(item),state,now()).run();
-    if(state==='queued'){await createJob(c.env,jobInput.parse({sourceUrl:item.url,title:item.title,panelId:watcher.panel_id,referenceCode:item.referenceCode}),watcher.id,await digest(input.claimToken));queued++;}
+    if(state==='queued'){await createJob(c.env,jobInput.parse({sourceUrl:item.url,title:item.title,panelId:watcher.panel_id,referenceCode:inferReferenceCode(item.title,item.url)}),watcher.id,await digest(input.claimToken));queued++;}
     if(state==='date_review')review++;
   }
   await c.env.DB.prepare(`UPDATE watchers SET last_scan=CASE WHEN ?=1 AND ?::text IS NULL THEN ? ELSE last_scan END,next_scan=CASE WHEN ?=1 THEN ? ELSE next_scan END,

@@ -3,7 +3,7 @@ import {HTTPException} from 'hono/http-exception';
 import {z} from 'zod';
 import {sourceCatalog} from '../lib/source-catalog';
 import {boundedJson,digest,now,random} from './security';
-import {referenceCode} from '../lib/reference-code';
+import {inferReferenceCode} from '../lib/reference-code';
 import {jobInput,publicJob,sourceUrl} from './jobs';
 import type {ContextEnv,Env,Job} from './types';
 import {browseActivity} from './browse-runtime';
@@ -22,7 +22,7 @@ const providerHosts:Record<string,string[]>={
 };
 function pageResponse(row:Page){
   return {id:row.id,provider:row.provider,category:row.category,query:row.search_query,page:row.page_number,offset:row.page_offset,
-    status:row.status,items:JSON.parse(row.items) as BrowseVideo[],hasNext:row.has_next,nextOffset:row.next_offset,
+    status:row.status,items:(JSON.parse(row.items) as BrowseVideo[]).map(item=>({...item,referenceCode:inferReferenceCode(item.title,item.url)})),hasNext:row.has_next,nextOffset:row.next_offset,
     error:row.error,updatedAt:row.updated_at};
 }
 function thumbnail(value:string){
@@ -77,7 +77,7 @@ browseRoutes.post('/browse/transfers',async c=>{
   }
   const rows=await Promise.all([...videos.values()].map(async value=>({
     id:crypto.randomUUID(),asset_id:crypto.randomUUID(),upload_id:crypto.randomUUID(),metadata_id:crypto.randomUUID(),
-    source_key:await digest(sourceUrl(value.url,c.env)),source_url:value.url,title:value.title,reference_code:referenceCode(value.referenceCode,value.url,value.title),
+    source_key:await digest(sourceUrl(value.url,c.env)),source_url:value.url,title:value.title,reference_code:inferReferenceCode(value.title,value.url),
   })));
   const payload=JSON.stringify(rows);
   const [panel,,,,jobs]=await c.env.DB.batch([

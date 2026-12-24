@@ -13,6 +13,13 @@ test('reference inference recognizes release URLs and filenames without joining 
 });
 test('explicit reference codes remain authoritative over inferred file and URL hints',()=>{
   assert.equal(referenceCode('custom-009','ABC-001.mp4'),'custom-009');
-  assert.equal(referenceCode('','https://missav.ws/en/ABC-001/','DEF-002'),'ABC-001');
+  assert.equal(referenceCode('','https://missav.ws/en/ABC-001/','DEF-002'),'DEF-002');
   assert.equal(normalizeReferenceCode('  abc_001 '),'ABC-001');
+});
+
+test('title codes outrank URL identifiers and ambiguous compilations remain unresolved',()=>{
+  for(const [title,expected] of [['IPTD-318 Example','IPTD-318'],['FSET-335 Example','FSET-335'],['PSD-309 Example','PSD-309'],['KIBD-016 Example','KIBD-016']])assert.equal(inferReferenceCode('https://example.test/dm-13',title),expected);
+  assert.equal(inferReferenceCode('ABC-001 DEF-002','https://example.test/dm-13'),'');
+  assert.equal(inferReferenceCode('EP 10 HD1080 Example'),'');
+  assert.equal(inferReferenceCode('https://cdn-dm-13.example.test/watch?id=ABC-001'),'');
 });

@@ -1017,6 +1017,12 @@ class UavContract(unittest.TestCase):
 
 
 class BrowseContract(unittest.TestCase):
+    def test_title_code_wins_over_internal_url_and_compilations_stay_unresolved(self):
+        self.assertEqual(runner.infer_reference_code('https://example.test/dm-13', 'FSET-335 Example'), 'FSET-335')
+        self.assertEqual(runner.infer_reference_code('ABC-001 DEF-002', 'https://example.test/dm-13'), '')
+        self.assertEqual(runner.infer_reference_code('EP 10 HD1080 Example'), '')
+        self.assertEqual(runner.infer_reference_code('https://cdn-dm-13.example.test/watch?id=ABC-001'), '')
+
     @staticmethod
     def task(provider='JableTV', **values):
         return {'id': 'browse-fixture', 'provider': provider, 'category': 'latest', 'page': 1,
