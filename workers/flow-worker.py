@@ -323,6 +323,14 @@ def wikidata_performer(native, search=None, records=None):
     if len(matches)!=1:raise ValueError('Performer profile is missing or ambiguous')
     return matches[0]
 
+def reuse_identity_hints(candidates, hints):
+    """Only reuse server-validated evidence for names credited in this lookup."""
+    if not candidates or not isinstance(hints,list):return
+    credited={entity.get('originalName') or entity.get('name') for candidate in candidates for entity in candidate.get('projectData',{}).get('entities',[]) if entity.get('kind')=='performer'}
+    for hint in hints[:1024]:
+        if isinstance(hint,dict) and hint.get('status')=='verified' and hint.get('originalName') in credited and latin_text(hint.get('name')):
+            candidates[0].setdefault('projectData',{}).setdefault('performerLookups',[]).append(hint.copy())
+
 def enrich_cast_profiles(candidates):
     known={item.get('originalName') for candidate in candidates for item in candidate.get('projectData',{}).get('performerLookups',[]) if item.get('status')=='verified'}
     attempted=set()
@@ -2104,6 +2112,7 @@ class Worker:
             try:
                 profile_budget = _metadata_deadline.set(overall_deadline - 35 if overall_deadline is not None else time.monotonic() + 30)
                 try:
+                    reuse_identity_hints(candidates,task.get('identityHints',[]))
                     enrich_cast_profiles(candidates)
                 finally:
                     _metadata_deadline.reset(profile_budget)

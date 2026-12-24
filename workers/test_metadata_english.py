@@ -39,6 +39,14 @@ class WikidataIdentity(unittest.TestCase):
             runner.enrich_cast_profiles([candidate])
         self.assertEqual(lookup.call_count,20)
         self.assertEqual(sum(item['status']=='verified' for item in candidate['projectData']['performerLookups']),20)
+    def test_continuation_skips_resolved_and_only_reuses_current_credits(self):
+        native=self.native;candidate={'projectData':{'entities':[{'kind':'performer','name':native},{'kind':'performer','name':'\u5225\u540d'}]}}
+        proof={'provider':'wikidata','status':'verified','originalName':native,'name':'Ryo Natsume'}
+        runner.reuse_identity_hints([candidate],[proof,{**proof,'originalName':'Uncredited person'}])
+        with patch.object(runner,'releaseindex_performer',return_value={**proof,'originalName':'\u5225\u540d'}) as lookup:runner.enrich_cast_profiles([candidate])
+        lookup.assert_called_once_with('\u5225\u540d')
+        self.assertEqual(len(candidate['projectData']['performerLookups']),2)
+
     def test_budget_exhaustion_is_visible(self):
         candidate={'projectData':{'entities':[{'kind':'performer','name':self.native}]}}
         token=runner._metadata_deadline.set(0)
