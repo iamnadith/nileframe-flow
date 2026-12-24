@@ -54,3 +54,28 @@ The inspected Javinizer-Go JavDB parser explicitly filters male actors from its 
 Raw temporary results are in ignored .runtime/every-release-audit.json; no credentials were used for these public-source checks. Existing production metadata has not been overwritten.
 
 The detail-hint implementation passed 163 Python tests, the focused hint trust/code test, 32 PostgreSQL transfer/API cases, scoped ESLint, and the production build at 2026-12-24T21:20:34Z. A fresh local MNT-010 repair preview combined the recovered JavDB detail with the matched R18 record and resolved exactly two English credited identities: Saki Koto and Ry? Natsume. This preview did not overwrite the live asset.
+
+
+## Expanded ten-catalog pass and live queue snapshot
+
+All eleven releases completed an additional JavDatabase, JavMost, JavBus, JavLibrary and JavGuru pass: 110 attempts across all ten configured catalogs. Errors and missing pages count as checked outcomes, not successful metadata evidence.
+
+| Code | Additional matching catalogs and credited-name counts |
+| --- | --- |
+| FSET-335 | javguru: 2 |
+| IPTD-306 | javdatabase: 1, javmost: 0, javguru: 1 |
+| IPTD-318 | javmost: 0, javguru: 1 |
+| JPDRS-1665 | javdatabase: 0 |
+| JUR-944 | javdatabase: 1, javmost: 1 |
+| KIBD-016 | javdatabase: 10 |
+| MNT-010 | javmost: 0 |
+| NACT-231 | javdatabase: 1, javmost: 1, javguru: 1 |
+| ROE-503 | javdatabase: 1, javguru: 1 |
+| URAD-056 | javdatabase: 1 |
+| WNZ-305 | javdatabase: 1 |
+
+Important disagreements remain evidence, not extra verified actors: e.g. JavMost returned a different English cast spelling for NACT-231. English-only catalog credits require independent native identity proof before they can supplement an already verified cast. Flow already retains unmatched credits separately rather than treating every catalog name as another person.
+
+Live read-only verification after deployment 8830363974: migration 0029 is installed; all eleven jobs have status/stage completed; all eleven metadata tasks are approved, with zero queued/running tasks. The enabled account remains protocol 0/draining. Outstanding ownership includes one unconfirmed older dispatch and the positively observed legacy browsing run 51667478898. The full public workflow history returned 35 runs and no match for the unconfirmed dispatch; absence is not a terminal receipt, so it was not deleted or released. This is an operational migration hold, not a failed transfer or metadata task loop.
+
+Production metadata refresh/application remains unverified; no authenticated browser surface was available to this session. The missing cast, English synopsis, source disagreement and bounded-enrichment continuation work remains open.
