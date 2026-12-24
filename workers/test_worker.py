@@ -1017,6 +1017,11 @@ class UavContract(unittest.TestCase):
 
 
 class BrowseContract(unittest.TestCase):
+    def test_distribution_tags_are_not_genres(self):
+        for tag in ['LTX Crack', 'LTX\u7834\u89e3']:
+            self.assertEqual(runner.non_content_tag_reason(tag), 'technical_format')
+        self.assertIsNone(runner.non_content_tag_reason('Crack of Dawn'))
+
     def test_title_code_wins_over_internal_url_and_compilations_stay_unresolved(self):
         self.assertEqual(runner.infer_reference_code('https://example.test/dm-13', 'FSET-335 Example'), 'FSET-335')
         self.assertEqual(runner.infer_reference_code('ABC-001 DEF-002', 'https://example.test/dm-13'), '')

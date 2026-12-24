@@ -1100,7 +1100,7 @@ def non_content_tag_reason(value):
     """Conservative whole-label policy; never classify by substring."""
     if not isinstance(value,str):return None
     key=re.sub(r'[\s\-_.・]+','',unicodedata.normalize('NFKC',value).casefold()).strip()
-    formats={'4k','8k','hd','uhd','fhd','fullhd','fullhighdefinition','hidef','highdefinition','ultrahd','ultrahighdefinition','1080p','2160p','dvd','bluray','bd','dod','bod','discondemand','blurayondemand','ハイビジョン','フルハイビジョン','高画質','超高画質','ブルーレイ','ディスクオンデマンド','dvd版','bluray版','ブルーレイ版','4k配信','4k対応','hd配信'}
+    formats={'ltxcrack','ltx\u7834\u89e3','4k','8k','hd','uhd','fhd','fullhd','fullhighdefinition','hidef','highdefinition','ultrahd','ultrahighdefinition','1080p','2160p','dvd','bluray','bd','dod','bod','discondemand','blurayondemand','ハイビジョン','フルハイビジョン','高画質','超高画質','ブルーレイ','ディスクオンデマンド','dvd版','bluray版','ブルーレイ版','4k配信','4k対応','hd配信'}
     retail={'exclusivedistribution','exclusive配信','独占配信','単独配信','配信限定','限定配信','先行配信','期間限定配信','downloadonly','downloadexclusive','digitalexclusive','digitaldownload','downloadsale','dvdondemand','サンプル','サンプル動画','sample','samplevideo','trailer','preview','予告編','特典','特典映像','bonusvideo','bonusdisc','bonusdvd','bonusbundle','bundleset','dvdset','dvdセット','セット商品','セット販売'}
     if key in formats or re.fullmatch(r'(?:(?:\d{2,4})?年代|(?:19|20)\d{2}s)\((?:dod|bod)\)',key):return 'technical_format'
     if key in retail:return 'retail_or_preview'

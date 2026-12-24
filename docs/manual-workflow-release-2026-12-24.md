@@ -26,3 +26,9 @@ The large-cast manual Apply scenario then exposed an additional 32 KB approval-r
 The harness now supports opt-in child output and terminates only its own tracked Windows process trees. Output-drain waits are bounded after shutdown. The focused four-test preference suite passed with this cleanup path.
 
 Authenticated production interactions, queued tag cleanup receipts, full worker lifecycle and the separately owned Media Panel Workers page remain open. No production credentials or private connection material are included here.
+
+## Subsequent verification
+
+Read-only destination inspection confirmed all three original media ready with matching synced title/description/cast, distinct title and description, no pending translations and no 4K/Hi-Def/DOD tags. NACT-231 still carries a cast-review flag. Exact whole-label `LTX Crack` / `LTX破解` distribution markers have now been added to the automatic tag exclusion policy; existing approved/manual values have not been silently rewritten. Two TypeScript policy tests and 116 offline Python worker tests pass.
+
+The combined isolated HTTP run passed actual transfer, registration, no-duplicate reconciliation and manual review/Apply sync of 128 names, tags, caption and description to the precise registered media. It then terminated on local Media Panel process memory exhaustion before the remaining groups/processor/revocation phases. This supersedes the earlier Apply-body-limit failure but is still not a complete end-to-end pass. The harness is being adjusted to restart only its isolated Panel process between phases while preserving its database, storage and exact identities.
