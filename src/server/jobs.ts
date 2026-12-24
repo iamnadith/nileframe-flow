@@ -30,7 +30,7 @@ export async function createJob(env: Env, input: z.infer<typeof jobInput>, watch
   let job=(await env.DB.prepare('SELECT * FROM jobs WHERE source_key=? AND quality=? AND panel_id=?').bind(sourceKey,input.quality,input.panelId).first<Job>())!;
   if(!job) throw new HTTPException(409,{message:'This watcher stopped or the scan expired.'});
   if(job.id===id) await appendEvent(env,id,'queued',{assetId:job.asset_id,uploadId:job.upload_id},'created:'+id);
-  if(job.id===id&&input.referenceCode)await queueInitialMetadata(env,id);
+  if(job.id===id)await queueInitialMetadata(env,id);
   if(job.id!==id&&!job.reference_code&&input.referenceCode){
     try{job=await updateReferenceCode(env,job.id,input.referenceCode,job.metadata_version,'');}
     catch(error){
@@ -66,7 +66,7 @@ export async function appendEvent(env: Env, jobId: string, kind: string, data: u
     .bind(jobId,kind,JSON.stringify(data),dedupe,now()).run();
 }
 // Registered media processing is observed by Flow, not by idle Actions runs.
-export const workerTransferDue="(media_id IS NULL OR stage NOT IN ('registered','processing','completed') OR (metadata_version>0 AND metadata_version<>metadata_synced_version AND NOT EXISTS(SELECT 1 FROM metadata_tasks review WHERE review.job_id=jobs.id AND review.require_review=1)))";
+export const workerTransferDue="panel_deleted_at=0 AND (media_id IS NULL OR stage NOT IN ('registered','processing','completed') OR (metadata_version>0 AND metadata_version<>metadata_synced_version AND NOT EXISTS(SELECT 1 FROM metadata_tasks review WHERE review.job_id=jobs.id AND review.require_review=1)))";
 export async function claimJob(env: Env, account: string, worker: string) {
   const claim=random(), hash=await digest(claim);
   // A single conditional UPDATE is the serialization point across all runners.

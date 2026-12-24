@@ -114,20 +114,26 @@ app.delete('/api/connections/:id',async c=>{
 });
 app.get('/api/overview',async c=>{
   const [counts,recent,workers,watchers]=await c.env.DB.batch([
-    c.env.DB.prepare(`SELECT CASE WHEN media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' THEN 'transferred' ELSE status END AS status,count(*) AS total,sum(bytes) AS bytes,sum(uploaded_bytes) AS uploaded_bytes FROM jobs GROUP BY 1
-      UNION ALL SELECT 'followup_attention',count(*),0,0 FROM jobs WHERE media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' AND (error IS NOT NULL OR status IN ('failed','blocked'))`),
-    c.env.DB.prepare('SELECT id,title,status,stage,bytes,uploaded_bytes,total_bytes,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id,error,panel_id FROM jobs ORDER BY updated_at DESC LIMIT 12'),
+    c.env.DB.prepare(`SELECT CASE WHEN media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' THEN 'transferred' ELSE status END AS status,count(*) AS total,sum(bytes) AS bytes,sum(uploaded_bytes) AS uploaded_bytes FROM jobs WHERE panel_deleted_at=0 GROUP BY 1
+      UNION ALL SELECT 'followup_attention',count(*),0,0 FROM jobs WHERE media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' AND panel_deleted_at=0 AND (error IS NOT NULL OR status IN ('failed','blocked'))`),
+    c.env.DB.prepare('SELECT id,title,status,stage,bytes,uploaded_bytes,total_bytes,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id,error,panel_id FROM jobs WHERE panel_deleted_at=0 ORDER BY updated_at DESC LIMIT 12'),
     c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed'"),
     c.env.DB.prepare('SELECT count(*) AS total,sum(enabled) AS enabled FROM watchers')]);
   return c.json({counts:counts.results,recent:recent.results,workers:workers.results,watchers:watchers.results[0]});
 });
 app.get('/api/jobs',async c=>{
   const cursor=Number(c.req.query('before')??Number.MAX_SAFE_INTEGER); if(!Number.isSafeInteger(cursor)) throw new HTTPException(400,{message:'Invalid cursor.'});
-  return c.json({jobs:(await c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,t.status AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE j.created_at<=? ORDER BY j.created_at DESC,j.id LIMIT 100`).bind(cursor).all()).results});
+  return c.json({jobs:(await c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,t.status AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE j.panel_deleted_at=0 ${c.req.query('scope')==='metadata'?"AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed')":''} AND j.created_at<=? ORDER BY j.created_at DESC,j.id LIMIT 100`).bind(cursor).all()).results});
 });
 app.post('/api/jobs',async c=>{ const job=await createJob(c.env,jobInput.parse(await boundedJson(c.req.raw))); return c.json({job},201); });
 app.get('/api/jobs/:id',async c=>{
-  const job=await c.env.DB.prepare('SELECT * FROM jobs WHERE id=?').bind(c.req.param('id')).first(); if(!job) throw new HTTPException(404,{message:'Job not found.'});
+  const job=await c.env.DB.prepare('SELECT * FROM jobs WHERE id=?').bind(c.req.param('id')).first();
+  if(!job){
+    const archived=await c.env.DB.prepare('SELECT retired_at,audit FROM retired_media_audits WHERE job_id=?').bind(c.req.param('id')).first<{retired_at:number;audit:{job:Record<string,unknown>;events:Record<string,unknown>[]}}>();
+    if(!archived)throw new HTTPException(404,{message:'Job not found.'});
+    const after=Number(c.req.query('after')??0);if(!Number.isSafeInteger(after)||after<0)throw new HTTPException(400,{message:'Invalid event cursor.'});
+    return c.json({archived:true,deletedAt:archived.retired_at,job:{...archived.audit.job,status:'deleted',error:null},events:archived.audit.events.filter(event=>Number(event.id)>after).slice(0,200)});
+  }
   delete job.claim_hash;
   const after=Number(c.req.query('after')??0); if(!Number.isSafeInteger(after)||after<0) throw new HTTPException(400,{message:'Invalid event cursor.'});
   const events=await c.env.DB.prepare('SELECT id,kind,data,created_at FROM events WHERE job_id=? AND id>? ORDER BY id LIMIT 200').bind(c.req.param('id'),after).all();
@@ -186,7 +192,7 @@ app.get('/api/worker/work-state',async c=>{
   const ready=await c.env.DB.prepare(`SELECT
     EXISTS(SELECT 1 FROM jobs WHERE ${workerTransferDue} AND ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
     EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
-      WHERE j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
+      WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
       AND t.next_retry_at<=? AND (t.status='queued' OR t.status='running' AND t.lease_until<?)) OR
     EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready`)
     .bind(now(),now()+90,now(),now(),now(),now(),now()).first<{ready:boolean}>();return c.json({hasWork:!!ready?.ready,purpose:'transfer'});
@@ -223,7 +229,7 @@ app.post('/api/worker/claim',async c=>{
   const pending=await c.env.DB.prepare(`SELECT
     (SELECT min(available_at) FROM jobs WHERE ${workerTransferDue} AND status='queued' AND stage='processing' AND attempts<max_attempts AND available_at>? AND available_at<=?) AS "nextWakeAt",
     EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
-      WHERE j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
+      WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
       AND t.next_retry_at<=? AND (t.status='queued' OR t.status='running' AND t.lease_until<?)) OR EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS "hasAuxiliary"`)
     .bind(now(),now()+90,now(),now(),now(),now()).first<{nextWakeAt:number|null;hasAuxiliary:boolean}>();
   return c.json({job:null,...pending});

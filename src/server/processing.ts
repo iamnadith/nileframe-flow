@@ -6,7 +6,7 @@ import {externalJson,now} from './security';
 // lease, advance its generation, or register/upload media from this observer.
 export async function reconcileProcessing(env:Env){
   const jobs=(await env.DB.prepare(`UPDATE jobs SET processing_checked_at=? WHERE id IN (
-    SELECT id FROM jobs WHERE (status='queued' OR status='failed' AND error IN ('request_failed','The retry limit was reached.','The worker lease expired.'))
+    SELECT id FROM jobs WHERE panel_deleted_at=0 AND (status IN ('queued','completed','paused') OR status='failed' AND error IN ('request_failed','metadata_sync_pending','The retry limit was reached.','The worker lease expired.'))
     AND stage IN ('registered','processing','completed')
     AND media_id IS NOT NULL AND processing_checked_at<=? ORDER BY processing_checked_at,id
     LIMIT 8 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(now(),now()-30).all<Job&{processing_checked_at:number}>()).results;
@@ -19,7 +19,28 @@ export async function reconcileProcessing(env:Env){
       if(receipt.status!=='registered'||receipt.assetId!==job.asset_id||receipt.workId!==job.id||
         receipt.uploadId!==job.upload_id||receipt.installationId!==panel.installationId||receipt.generation!==job.generation||
         !job.sha256||receipt.declaredSha256!==job.sha256||!job.object_key||receipt.objectKey!==job.object_key||receipt.mediaId!==job.media_id)return;
-      if(!['ready','failed'].includes(receipt.processorStatus))return;
+      if(receipt.mediaState==='deleted'){
+        const entities=(await env.DB.prepare('SELECT l.entity_id FROM library_asset_entities l JOIN library_assets a ON a.asset_id=l.asset_id WHERE a.job_id=?').bind(job.id).all<{entity_id:string}>()).results.map(row=>row.entity_id);
+        const marked='EXISTS(SELECT 1 FROM jobs WHERE id=? AND panel_deleted_at>0)';
+        await env.DB.batch([
+          env.DB.prepare(`UPDATE jobs SET panel_deleted_at=? WHERE id=? AND panel_deleted_at=0 AND status=? AND generation=? AND asset_id=? AND media_id=? AND upload_id=? AND sha256=? AND object_key=? AND processing_checked_at=?`)
+            .bind(now(),job.id,job.status,job.generation,job.asset_id,job.media_id,job.upload_id,job.sha256,job.object_key,job.processing_checked_at),
+          env.DB.prepare(`INSERT INTO retired_media_audits(job_id,asset_id,panel_id,media_id,retired_at,audit)
+            SELECT j.id,j.asset_id,j.panel_id,j.media_id,?,jsonb_build_object(
+              'reason','panel_media_deleted','job',to_jsonb(j)-'claim_hash'-'panel_deleted_at',
+              'events',coalesce((SELECT jsonb_agg(to_jsonb(e)-'job_id' ORDER BY e.id) FROM events e WHERE e.job_id=j.id),'[]'::jsonb),
+              'candidates',coalesce((SELECT jsonb_agg(to_jsonb(c)-'job_id') FROM metadata_candidates c WHERE c.job_id=j.id),'[]'::jsonb))
+            FROM jobs j WHERE j.id=? AND j.panel_deleted_at>0 ON CONFLICT(job_id) DO NOTHING`).bind(now(),job.id),
+          env.DB.prepare('DELETE FROM events WHERE job_id=? AND '+marked).bind(job.id,job.id),
+          env.DB.prepare('DELETE FROM metadata_candidates WHERE job_id=? AND '+marked).bind(job.id,job.id),
+          env.DB.prepare('DELETE FROM metadata_tasks WHERE job_id=? AND '+marked).bind(job.id,job.id),
+          env.DB.prepare('DELETE FROM jobs WHERE id=? AND panel_deleted_at>0').bind(job.id),
+          env.DB.prepare('DELETE FROM library_movies WHERE reference_code=? AND NOT EXISTS(SELECT 1 FROM library_assets WHERE reference_code=library_movies.reference_code) AND NOT EXISTS(SELECT 1 FROM jobs WHERE id=?)').bind(job.reference_code,job.id),
+          env.DB.prepare('DELETE FROM library_entities WHERE id IN (SELECT jsonb_array_elements_text(?::text::jsonb)) AND NOT EXISTS(SELECT 1 FROM library_asset_entities WHERE entity_id=library_entities.id) AND NOT EXISTS(SELECT 1 FROM jobs WHERE id=?)').bind(JSON.stringify(entities),job.id),
+        ]);
+        return;
+      }
+      if(!['ready','failed'].includes(receipt.processorStatus)||job.status==='paused')return;
       const ready=receipt.processorStatus==='ready';
       const synced=job.metadata_version===job.metadata_synced_version||job.metadata_version===0&&!job.reference_code;
       const status=ready?(synced?'completed':job.status):'failed',stage=ready?'completed':job.stage;

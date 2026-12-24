@@ -18,7 +18,7 @@ metadataPreferenceRoutes.put('/metadata/preferences',async c=>{
 // Only explicit opt-in schedules initial lookups; this never resets an existing task.
 export async function queueInitialMetadata(env:Env,jobId:string){
   return env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at)
-    SELECT ?,j.id,? FROM jobs j WHERE j.id=? AND j.reference_code<>''
+    SELECT ?,j.id,? FROM jobs j WHERE j.id=? AND (j.reference_code<>'' OR j.kind='download') AND j.panel_deleted_at=0
     AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)
     ON CONFLICT(job_id) DO NOTHING`).bind(crypto.randomUUID(),now(),jobId).run();
 }

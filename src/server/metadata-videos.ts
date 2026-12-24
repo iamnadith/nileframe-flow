@@ -27,7 +27,7 @@ metadataVideoRoutes.get('/library/videos',async c=>{
       CASE WHEN m.value#>>'{projectData,releaseDate}' ~ '^\\d{4}-' THEN left(m.value#>>'{projectData,releaseDate}',4)::integer END AS release_year,
       j.status,j.stage,j.metadata_status,j.updated_at
     FROM jobs j JOIN panels p ON p.id=j.panel_id
-    CROSS JOIN LATERAL(SELECT CASE WHEN j.metadata IS JSON OBJECT THEN j.metadata::jsonb ELSE '{}'::jsonb END AS value) m
+    CROSS JOIN LATERAL(SELECT CASE WHEN j.metadata IS JSON OBJECT THEN j.metadata::jsonb ELSE '{}'::jsonb END AS value) m WHERE j.panel_deleted_at=0
   ),tag_values AS MATERIALIZED (
     SELECT r.id,r.automatic,trim(label) label,
       trim(regexp_replace(regexp_replace(regexp_replace(lower(normalize(label,NFKC)),'[\u2010-\u2015\u2212]','-','g'),'[[:space:]]+',' ','g'),'[[:space:]]*-[[:space:]]*','-','g')) tag_key,

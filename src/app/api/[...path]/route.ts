@@ -31,7 +31,7 @@ async function handle(request:Request) {
       try{await maintain(env);await pool(env,'auto');}catch{console.warn('Worker dispatch after connection deferred.');}
     });
   }
-  if(response.ok&&request.method==='GET'&&['/api/jobs','/api/overview','/api/worker/work-state'].includes(path))after(async()=>{
+  if(response.ok&&request.method==='GET'&&['/api/jobs','/api/overview','/api/library','/api/library/videos','/api/worker/work-state'].includes(path))after(async()=>{
     try{await reconcilePanelAccess(env);}catch{console.warn('Panel access refresh deferred.');}
     try{await reconcileProcessing(env);}catch{console.warn('Processing status refresh deferred.');}
     try{await wakeWorkerPool(env);}catch{console.warn('Worker dispatch refresh deferred.');}

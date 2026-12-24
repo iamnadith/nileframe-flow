@@ -110,6 +110,35 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
       await db.prepare("UPDATE jobs SET status='completed' WHERE id=?").bind(job.id).run();
     }finally{globalThis.fetch=original;}
   });
+  await t.test('confirmed Panel deletion purges only the exact bound media and normal lists exclude it',async()=>{
+    const original=globalThis.fetch;
+    await db.prepare("UPDATE jobs SET status='completed',stage='completed',processing_checked_at=0 WHERE id=?").bind(job.id).run();
+    const bound=await read(job.id);
+    const pending=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/not-registered-yet/',panelId:'panel',title:'Not registered yet'}),201)).job;
+    const visibleBefore=(await expect(await call('/jobs?scope=metadata'),200)).jobs;
+    assert.equal(visibleBefore.some((row:{id:string})=>row.id===bound.id),true);assert.equal(visibleBefore.some((row:{id:string})=>row.id===pending.id),false);
+    await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,created_at) VALUES(?,?,'queued',?) ON CONFLICT(job_id) DO UPDATE SET status='queued'").bind(crypto.randomUUID(),job.id,now()).run();
+    await db.prepare("INSERT INTO metadata_candidates(id,job_id,provider,reference_code,data,provenance,created_at) VALUES(?,?,'fixture','SAMPLE-001','{}','{}',?)").bind(crypto.randomUUID(),job.id,now()).run();
+    const receipt={status:'registered',assetId:bound.asset_id,workId:bound.id,uploadId:bound.upload_id,installationId,generation:bound.generation,declaredSha256:bound.sha256,objectKey:bound.object_key,mediaId:bound.media_id,processorStatus:null};
+    try{
+      for(const mode of ['unavailable','unknown','wrong-media']){
+        await db.prepare('UPDATE jobs SET processing_checked_at=0 WHERE id=?').bind(job.id).run();
+        globalThis.fetch=async()=>mode==='unavailable'?Response.json({error:'Unavailable'},{status:503}):Response.json({...receipt,mediaState:mode==='unknown'?null:'deleted',...(mode==='wrong-media'?{mediaId:'other-media'}:{})});
+        await reconcileProcessing(env);
+        assert.ok(await db.prepare('SELECT id FROM jobs WHERE id=?').bind(job.id).first(),mode);
+      }
+      await db.prepare('UPDATE jobs SET processing_checked_at=0 WHERE id=?').bind(job.id).run();
+      globalThis.fetch=async()=>Response.json({...receipt,mediaState:'deleted'});
+      await reconcileProcessing(env);
+      assert.equal(await db.prepare('SELECT id FROM jobs WHERE id=?').bind(job.id).first(),null);
+      const archive=await db.prepare('SELECT audit FROM retired_media_audits WHERE job_id=?').bind(job.id).first<{reason:string;job:Record<string,unknown>;events:unknown[];candidates:unknown[]}>('audit');
+      assert.equal(archive?.reason,'panel_media_deleted');assert.equal(archive?.job.asset_id,bound.asset_id);assert.equal(archive?.job.claim_hash,undefined);assert.ok(archive!.events.length>0);assert.equal(archive?.candidates.length,1);
+      assert.equal(await db.prepare('SELECT count(*) AS n FROM events WHERE job_id=?').bind(job.id).first('n'),0);
+      assert.equal(await db.prepare('SELECT count(*) AS n FROM metadata_tasks WHERE job_id=?').bind(job.id).first('n'),0);
+      assert.equal((await expect(await call('/jobs?scope=metadata'),200)).jobs.some((row:{id:string})=>row.id===job.id),false);
+      const archivedTrace=await expect(await call('/jobs/'+job.id),200);assert.equal(archivedTrace.archived,true);assert.equal(archivedTrace.job.status,'deleted');
+    }finally{globalThis.fetch=original;}
+  });
   await t.test('browser part acknowledgments are protected, monotonic, and cannot register media',async()=>{
     const id=crypto.randomUUID(),assetId=crypto.randomUUID(),uploadId=crypto.randomUUID();
     await db.prepare("INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,panel_id,kind,status,stage,generation,total_bytes,available_at,created_at,updated_at) VALUES(?,?,?,?,'','original','Browser fixture','panel','file','manual_upload','uploading',2,128,?,?,?)")

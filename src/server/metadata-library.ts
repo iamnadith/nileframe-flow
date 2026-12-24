@@ -224,7 +224,7 @@ function approvedEntity(entity:z.infer<typeof entityInput>,metadata:Metadata){
   const allowed=approved.filter((value):value is string=>typeof value==='string').map(value=>value.trim().normalize('NFKC').toLowerCase());
   return [entity.name,entity.originalName,...entity.aliases].some(value=>value&&allowed.includes(value.trim().normalize('NFKC').toLowerCase()));
 }
-const valid="j.metadata_version=a.indexed_version";
+const valid="j.panel_deleted_at=0 AND j.metadata_version=a.indexed_version";
 const approved="j.metadata_version>0 AND j.metadata_status IN ('approved','synced','partial','conflict')";
 
 export async function indexMetadata(env:Env,jobId:string,metadata?:Metadata,expectedVersion?:number){

@@ -26,12 +26,25 @@ test('metadata collection defaults to deliberate requests and preserves exact me
   assert.deepEqual(await (await call()).json(),{autoFetchNew:false});
   const manual=await createJob(env,input('manual'));assert.equal(await tasks(manual.id),null);
   assert.equal((await call('PUT',{autoFetchNew:true})).status,200);
+  const unidentified=await createJob(env,{...input('unidentified'),referenceCode:''});assert.equal(unidentified.reference_code,'');assert.equal((await tasks(unidentified.id))?.status,'queued');
   const automatic=await createJob(env,input('automatic'));assert.equal((await tasks(automatic.id))?.status,'queued');
   await db.prepare("UPDATE metadata_tasks SET status='approved',attempts=2 WHERE job_id=?").bind(automatic.id).run();
   await Promise.all(Array.from({length:6},()=>queueInitialMetadata(env,automatic.id)));
   assert.equal((await tasks(automatic.id))?.status,'approved');assert.equal((await tasks(automatic.id))?.attempts,2);
   await call('PUT',{autoFetchNew:false});
   const next=await createJob(env,input('manual-again'));assert.equal(await tasks(next.id),null);
+ });
+ await t.test('backlog recovery queues missing initial work once and respects terminal tasks and opt-out',async()=>{
+  const missing=await createJob(env,{...input('backlog-missing'),referenceCode:''});
+  const approved=await createJob(env,input('backlog-approved'));
+  await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,created_at) VALUES(?,?,'approved',0)").bind(crypto.randomUUID(),approved.id).run();
+  const script=await readFile(new URL('../migrations/0027_initial_metadata_backlog.sql',import.meta.url),'utf8');
+  await migration.unsafe(script);assert.equal(await tasks(missing.id),null);
+  await call('PUT',{autoFetchNew:true});await migration.unsafe(script);
+  assert.equal((await tasks(missing.id))?.status,'queued');assert.equal((await tasks(approved.id))?.status,'approved');
+  await db.prepare("UPDATE metadata_tasks SET status='no_match' WHERE job_id=?").bind(missing.id).run();
+  await migration.unsafe(script);assert.equal((await tasks(missing.id))?.status,'no_match');
+  await call('PUT',{autoFetchNew:false});
  });
  await t.test('editing a code invalidates old lookup claims without dispatching a replacement',async()=>{
   const job=await createJob(env,input('code-change'));
@@ -48,7 +61,9 @@ test('metadata collection defaults to deliberate requests and preserves exact me
   await call('PUT',{autoFetchNew:true});
   await db.prepare("INSERT INTO flow_operator VALUES(1,'fixture','fixture-hash','fixture-salt')").run();
   await db.prepare("INSERT INTO sessions(hash,expires_at) VALUES('fixture-session',?)").bind(Math.floor(Date.now()/1000)+3600).run();
+  await db.prepare("INSERT INTO retired_media_audits VALUES('retired-job','retired-asset','panel','media',0,'{}')").run();
   await db.prepare("SELECT flow_reset_workspace('workspace','fixture-session','fixture-hash')").run();
+  assert.equal(await db.prepare('SELECT count(*) AS n FROM retired_media_audits').first('n'),0);
   assert.deepEqual(await (await call()).json(),{autoFetchNew:true});
   await db.prepare("SELECT flow_reset_workspace('factory','fixture-session','fixture-hash')").run();
   assert.deepEqual(await (await call()).json(),{autoFetchNew:false});
