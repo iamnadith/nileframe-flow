@@ -61,7 +61,7 @@ app.use('/api/*',async(c,next)=>{
 app.route('/api',operator);
 app.get('/api/health',async c=>{
   await c.env.DB.prepare('SELECT 1 AS ready').first();
-  return c.json({name:'Nileframe Flow',version:1,release:'manual-metadata-video-library',status:'ok',database:'ready'});
+  return c.json({name:'Nileframe Flow',version:1,release:'pg-client-pool-title-reference',status:'ok',database:'ready'});
 });
 app.route('/api/github',githubRoutes);
 app.route('/api',browseRoutes);
