@@ -1,3 +1,4 @@
+import {workerTransferDue} from './jobs';
 import { github,conflict,type Account,type GitHubRepository,type GitHubRun } from './github-oauth';
 import { now,random } from './security';
 import type { Env } from './types';
@@ -135,10 +136,10 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     if(mode==='inspect')return {state:'checked',total,submitted:[]};
     const demand=mode==='auto'?await env.DB.prepare(`SELECT
       (SELECT count(*) FROM jobs WHERE
-        (status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?) AND attempts<max_attempts) OR
-        (status='running' AND (lease_until>=? OR attempts<max_attempts))) AS files,
+        ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?) AND attempts<max_attempts) OR
+        (status='running' AND (lease_until>=? OR attempts<max_attempts))) AND ${workerTransferDue}) AS files,
       EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
-        WHERE j.status NOT IN ('cancelled','paused','pause_requested','cancel_requested') AND t.attempts<${metadataRetryLimit}
+        WHERE j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
         AND t.next_retry_at<=? AND (t.status='queued' OR t.status='running' AND t.lease_until<?)) OR
       EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS auxiliary`)
       .bind(now(),now()+90,now(),now(),now(),now(),now()).first<{files:number;auxiliary:boolean}>():null;

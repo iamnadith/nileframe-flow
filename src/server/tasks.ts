@@ -136,15 +136,17 @@ metadataRoutes.post('/jobs/:id/reference-code',async c=>{
 metadataRoutes.post('/jobs/:id/metadata/enrich',async c=>{
   const job=await c.env.DB.prepare('SELECT id,reference_code FROM jobs WHERE id=?').bind(c.req.param('id')).first<{id:string;reference_code:string}>();
   if(!job?.reference_code)throw new HTTPException(409,{message:'Add a reference code before requesting metadata.'});
-  await c.env.DB.batch([
-    c.env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at) VALUES(?,?,?) ON CONFLICT(job_id) DO UPDATE SET status='queued',error=NULL,claim_hash=NULL,account_id=NULL,lease_until=NULL,attempts=0,next_retry_at=0,created_at=excluded.created_at`).bind(crypto.randomUUID(),job.id,now()),
+  const queued=await c.env.DB.batch([
+    c.env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at,require_review) VALUES(?,?,?,1) ON CONFLICT(job_id) DO UPDATE SET require_review=1,status='queued',error=NULL,claim_hash=NULL,account_id=NULL,lease_until=NULL,attempts=0,next_retry_at=0,created_at=excluded.created_at
+      WHERE metadata_tasks.status<>'queued' AND (metadata_tasks.status<>'running' OR coalesce(metadata_tasks.lease_until,0)<?)`).bind(crypto.randomUUID(),job.id,now(),now()),
     c.env.DB.prepare("UPDATE jobs SET metadata_status=CASE WHEN metadata_status IN ('approved','synced','conflict','partial') THEN metadata_status ELSE 'pending' END WHERE id=? AND reference_code=?").bind(job.id,job.reference_code),
   ]);
+  if(!queued[0].meta.changes)return c.json({queued:true,alreadyQueued:true});
   await appendEvent(c.env,job.id,'metadata_lookup_requested',{referenceCode:job.reference_code},crypto.randomUUID());return c.json({queued:true});
 });
 metadataRoutes.get('/jobs/:id/metadata',async c=>c.json({candidates:(await c.env.DB.prepare('SELECT * FROM metadata_candidates WHERE job_id=? ORDER BY created_at DESC LIMIT 20').bind(c.req.param('id')).all()).results,
   job:await c.env.DB.prepare('SELECT reference_code,metadata,metadata_status,metadata_receipt,metadata_version,metadata_synced_version FROM jobs WHERE id=?').bind(c.req.param('id')).first(),
-  task:await c.env.DB.prepare('SELECT status,error FROM metadata_tasks WHERE job_id=?').bind(c.req.param('id')).first()}));
+  task:await c.env.DB.prepare('SELECT status,error,require_review FROM metadata_tasks WHERE job_id=?').bind(c.req.param('id')).first()}));
 metadataRoutes.post('/jobs/:id/metadata/approve',async c=>{
   const input=z.object({candidateId:z.uuid().optional(),expectedVersion:z.number().int().nonnegative().optional(),patch:editorialPatch,provenance:provenance.default({}),projectData:z.record(z.string(),z.unknown()).default({})}).parse(await boundedJson(c.req.raw));
   const job=await c.env.DB.prepare('SELECT id,reference_code,metadata_version FROM jobs WHERE id=?').bind(c.req.param('id')).first<{id:string;reference_code:string;metadata_version:number}>();
@@ -156,8 +158,11 @@ metadataRoutes.post('/jobs/:id/metadata/approve',async c=>{
     if(!selected)throw new HTTPException(404,{message:'This candidate belongs to another asset.'});
     if(selected.status==='rejected'||normalized(selected.reference_code)!==normalized(job.reference_code))throw new HTTPException(409,{message:'This metadata candidate is no longer valid for this asset and reference code.'});
   }
-  const changed=await c.env.DB.prepare("UPDATE jobs SET metadata=?,metadata_version=metadata_version+1,metadata_status='approved',status=CASE WHEN status='failed' AND error='panel_approval_required' THEN 'blocked' WHEN status IN ('completed','failed') THEN 'queued' ELSE status END,attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,updated_at=?,available_at=? WHERE id=? AND metadata_version=? AND reference_code=?")
-    .bind(JSON.stringify({requestId:crypto.randomUUID(),patch:input.patch,provenance:input.provenance,projectData:input.projectData}),now(),now(),job.id,input.expectedVersion??job.metadata_version,job.reference_code).run();
+  const appliedMetadata=JSON.stringify({requestId:crypto.randomUUID(),patch:input.patch,provenance:input.provenance,projectData:input.projectData});
+  const applied=await c.env.DB.batch([c.env.DB.prepare("UPDATE jobs SET metadata=?,metadata_version=metadata_version+1,metadata_status='approved',status=CASE WHEN status='failed' AND error='panel_approval_required' THEN 'blocked' WHEN status IN ('completed','failed') THEN 'queued' ELSE status END,attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,updated_at=?,available_at=? WHERE id=? AND metadata_version=? AND reference_code=?")
+    .bind(appliedMetadata,now(),now(),job.id,input.expectedVersion??job.metadata_version,job.reference_code),
+    c.env.DB.prepare("UPDATE metadata_tasks SET require_review=0,status='approved',claim_hash=NULL,lease_until=NULL WHERE job_id=? AND require_review=1 AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)").bind(job.id,job.id,appliedMetadata)]);
+  const changed=applied[0];
   if(!changed.meta.changes) throw new HTTPException(409,{message:'Another edit was approved. Reopen the review before saving.'});
   if(input.candidateId)await c.env.DB.prepare("UPDATE metadata_candidates SET status='approved' WHERE id=?").bind(input.candidateId).run();
   await appendEvent(c.env,job.id,'metadata_approved',{fields:Object.keys(input.patch),candidateId:input.candidateId},crypto.randomUUID());
@@ -168,7 +173,7 @@ workerTasks.post('/metadata/claim',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
   const token=random();
   const task=await c.env.DB.prepare(`UPDATE metadata_tasks SET status='running',claim_hash=?,account_id=?,lease_until=?,attempts=attempts+1,run_id=?
-    WHERE id=(SELECT t.id FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.attempts<${metadataRetryLimit} AND t.next_retry_at<=? AND j.status NOT IN ('paused','pause_requested','cancelled','cancel_requested') AND (t.status='queued' OR (t.status='running' AND t.lease_until<?)) ORDER BY t.created_at LIMIT 1 FOR UPDATE OF t SKIP LOCKED) RETURNING *`)
+    WHERE id=(SELECT t.id FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.attempts<${metadataRetryLimit} AND t.next_retry_at<=? AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND (t.status='queued' OR (t.status='running' AND t.lease_until<?)) ORDER BY t.created_at LIMIT 1 FOR UPDATE OF t SKIP LOCKED) RETURNING *`)
     .bind(await digest(token),c.get('account'),now()+240,c.get('workerRun'),now(),now()).first<{id:string;job_id:string}>();
   if(!task)return c.json({task:null});
   const job=await c.env.DB.prepare('SELECT reference_code,title FROM jobs WHERE id=?').bind(task.job_id).first<{reference_code:string;title:string}>();
@@ -176,8 +181,8 @@ workerTasks.post('/metadata/claim',async c=>{
 });
 workerTasks.post('/metadata/:id/result',async c=>{
   const input=z.object({claimToken:z.string().length(43),candidates:z.array(candidate).max(10),errors:z.array(z.object({provider:z.string().max(100),error:z.string().max(200)})).max(10).default([])}).parse(await boundedJson(c.req.raw,1_000_000));
-  const task=await c.env.DB.prepare("SELECT t.job_id,t.attempts,j.reference_code,j.metadata FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND t.status='running' AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?")
-    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;metadata:string}>();
+  const task=await c.env.DB.prepare("SELECT t.job_id,t.attempts,t.require_review,j.reference_code,j.metadata FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND t.status='running' AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?")
+    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;metadata:string;require_review:number}>();
   if(!task)throw new HTTPException(409,{message:'The metadata claim expired.'});
   const accepted=input.candidates.filter(value=>normalized(value.referenceCode)===normalized(task.reference_code)&&(!value.patch.referenceCode||normalized(value.patch.referenceCode)===normalized(task.reference_code))).map(value=>{
     if(value.patch.title&&normalized(value.patch.title)===normalized(task.reference_code)){
@@ -195,7 +200,7 @@ workerTasks.post('/metadata/:id/result',async c=>{
   const status=accepted.length?'review':input.errors.length?'lookup_failed':'no_match';
   const editable="(metadata::jsonb->>'automatic'='true' OR ((metadata_version=0 OR metadata::jsonb->>'referenceOnly'='true') AND (metadata::jsonb->'patch' IS NULL OR metadata::jsonb->'patch'='{}'::jsonb)))";
   statements.push(c.env.DB.prepare(`UPDATE jobs SET metadata_status=? WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) AND metadata_status NOT IN ('approved','synced','conflict','partial') AND ${editable}`).bind(status,...args));
-  const exact=candidates.length===1&&verifiedCandidate(candidates[0].value,task.reference_code)?candidates[0]:null;
+  const exact=task.require_review===0&&candidates.length===1&&verifiedCandidate(candidates[0].value,task.reference_code)?candidates[0]:null;
   const requestId=crypto.randomUUID();
   const approved=exact?JSON.stringify({requestId,patch:exact.value.patch,provenance:exact.value.provenance,projectData:exact.value.projectData,automatic:true}):'';
   let approvalIndex=-1;
@@ -233,6 +238,7 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
   const input=z.object({claimToken:z.string().length(43),generation:z.number().int().positive()}).strict().parse(await boundedJson(c.req.raw));
   const job=await requireClaim(c.env,c.req.param('id'),c.get('account'),input.claimToken,input.generation);
   if(!job.media_id||job.status!=='running'||job.metadata_revision===null)throw new HTTPException(409,{message:'Registration must be confirmed first.'});
+  if(await c.env.DB.prepare('SELECT id FROM metadata_tasks WHERE job_id=? AND require_review=1').bind(job.id).first())return c.json({synced:false,reviewRequired:true});
   if(job.metadata_synced_version===job.metadata_version)return c.json({synced:true});
   const metadata=JSON.parse(job.metadata);
   if(metadata.automatic===true&&Number(metadata.projectData?.presentation?.formatVersion??0)<7&&

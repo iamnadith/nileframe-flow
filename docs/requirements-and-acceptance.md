@@ -10,7 +10,7 @@ This records the user's requested end state. Passing a local check is not a clai
 - Remove explicit technical/retail tag labels, including 4K, Hi-Def and DOD, from automatic genre tags. Preserve unknown/content labels, original evidence and manual edits. An older runner must not restore a retired tag policy.
 - Partial provider availability belongs in collapsed diagnostics when a matching record exists. Missing/conflicting fields and total lookup failure remain actionable.
 
-## Metadata workflow redesign — pending
+## Metadata workflow redesign - implemented locally, release verification pending
 
 - Reference code first in a media list; clear title, coverage and synchronization states.
 - Deliberate per-media and selected-media Fetch actions; no recurring fetching merely because optional fields are unavailable.
@@ -18,7 +18,7 @@ This records the user's requested end state. Passing a local check is not a clai
 - Distinct English title and description/caption. Show published versus machine-translated provenance and unresolved fields honestly.
 - Preserve every credited performer, including men and ensembles. Tests cover 32 and 128 credited performers, ambiguous homonyms and additional unresolved credits. Media Panel accepts 128 names; larger lists must remain complete in evidence and require review rather than silently sending a truncated list.
 
-## Library redesign — pending
+## Library redesign - implemented locally, release verification pending
 
 - Video-first list with exact asset rows; do not mix people, studios and source entities into the default results.
 - Search and combined filters for tags, performers, studios, year, destination and status; clear/reset filters, bounded pagination and responsive layouts without horizontal scrolling.
@@ -38,3 +38,44 @@ This records the user's requested end state. Passing a local check is not a clai
 The three actual references are JUR-944, NACT-231 and ROE-503. A live audit on 2026-12-24 confirmed completed jobs, matching synchronized metadata versions, registered ready Media Panel records, distinct English titles/descriptions and the newly credited cast. This does not prove every optional field is available. Later tag cleanup and UI changes still require deployment verification.
 
 Local evidence includes database recovery, Actions demand, metadata/receipt fencing, large-cast, tag-policy and browser regression logs in ignored runtime artifacts. The expanded three-service sample audit passed migration/setup/enrollment but stalled at its local Media Panel startup; it is not counted as a completed transfer audit. Keep local, pushed, deployed and live behavior distinct in release reports.
+
+## Complete request register - 2026-12-24
+
+This is an acceptance register consolidated from the conversation, including superseded decisions. It is not a verbatim chat export. Repeated complaints remain open acceptance criteria until their affected behavior is checked; earlier code or deployment does not establish current correctness.
+
+| ID | Requested outcome and current decision | Evidence / remaining acceptance |
+| --- | --- | --- |
+| R01 | Inspect UAV/JAV downloader projects and run their GUI locally. Keep local downloads to a chosen E: folder. | Historical setup; GUI behavior is separate from current Flow publication. |
+| R02 | Watchers start and stop manually; automatically discover new releases from today onward. Older history is manually selected. | Preserve watcher tests and audit actual dispatch/stop behavior. This supersedes the earlier full-history request. |
+| R03 | Independent named Flow repository; remove only the explicitly approved downloader fork. Repository was subsequently approved public for cross-account worker forks. | Historical repository actions must not be repeated against other repos. |
+| R04 | Standard Next.js using pnpm, deployable on ordinary Node hosts; PostgreSQL with Supabase transaction pooling; migrations run with build. | Production build plus migrations passed locally. TLS and transient/statement-timeout recovery require continued deployment observation. No Hyperdrive/Wrangler requirement. |
+| R05 | Universal Dashboard hub and versioned integration endpoints for web/desktop/mobile clients. Dashboard origin configurable, selected or all panel access. | Preserve discovery, OAuth enrollment and authorization contracts. Main Dashboard changes remain separately owned. |
+| R06 | Automatically enrolled clients and durable panel approval until explicit revocation; show connected applications in Media Panel. | Consent lifetime is distinct from expiring access tokens. Refresh, revocation, account mismatch and interrupted authorization must remain distinguishable. Verify live account connection and consent separately. |
+| R07 | Protect Flow with login/setup authentication and encryption-key configuration. | Existing protection retained; audit unauthorized pages/API and configuration diagnostics. Never archive credentials. |
+| R08 | GitHub OAuth App, database-backed runtime integration settings, callback URL and no mandatory webhook/private-key setup for OAuth. | Preserve established auth flow and refresh concurrency tests; verify current token and workers without unnecessary reconnect prompts. |
+| R09 | Multiple GitHub accounts; discover renamed/duplicate eligible repositories, reuse or fork canonical source, remove accounts safely. | Existing pool/removal tests plus live run reconciliation required. Do not confuse credentials expiry with repo permissions or rate limits. |
+| R10 | Maximum five concurrent Actions workers per account, configurable lower; dispatch according to actual demand, claim many files per runner, replace within six-hour limit, stop when idle. | Updated pool tests: 30 passed. Demand excludes waiting processor-only and manual-review-only work. Check actual Actions reservations/runs before claiming live completion. |
+| R11 | One reusable browsing runner, explicit start when absent, approximately one-hour idle policy, extend while active; browsing must not dispatch five runners. | Existing browser/runner tests retained; include lifecycle regression audit. |
+| R12 | Site video menu with selection and manual transfer; runners perform downloads/uploads; progress and retry diagnostics remain visible. | Existing source browser/upload tests; full current three-service transfer audit remains open. |
+| R13 | Media Panel owns registration and processing; Flow owns reference metadata and sync. Exact asset/upload/media/generation tracking throughout retries and post-upload metadata. | Identity/receipt tests and three live ready records verified earlier on Dec24; verify again after release. Completed file transfer must not be presented as waiting for processor or metadata. |
+| R14 | Correct separate transfer, processing and metadata state; repair stuck/failed jobs without reuploading completed files. | 7 focused progress and 34 metadata-sync tests passed. Preserve historical failures as evidence, not fabricated success. |
+| R15 | English title distinct from description/caption; use source English or accurate translation with provenance. Reference code remains separate. Director, studio, label, series, dates and available source fields supported. | Providers can omit fields; missing/conflicting data must stay explicit. Do not invent short titles, descriptions, captions or claim guaranteed 100% source completeness. |
+| R16 | Every verified credited performer, including men and large casts; resolve English names without duplicate aliases or merging unrelated people. | 32/128-cast and homonym regressions; 129+ credits preserved in evidence and held for review because Panel allows 128 names. Uncredited cast cannot be inferred as verified. |
+| R17 | Audit JAVMovieScraper, javinizer and other metadata providers; retain per-source values and analyze matches. | Provider research and implementation records in metadata provider/English/cast docs. 403/timeouts are source diagnostics, not proof matching metadata is absent. Further source availability remains auditable. |
+| R18 | Sync tags, not automatic categories. Exclude technical/retail 4K/Hi-Def/DOD labels while preserving real genres/manual values. Reuse canonical labels across media. | 17 library, 2 tag-policy, 7 video-query tests passed. Raw excluded evidence retained; existing Panel tags need live cleanup verification. |
+| R19 | User-defined groups are created manually in Media Panel; Flow only uses enabled existing groups with stable IDs and catalog revision. | Companion contract documented in coordination materials; integration, permissions, conflicts and stale-catalog behavior remain release acceptance items. No automatic group creation. |
+| R20 | Manual metadata Fetch, selected-media Fetch, compare sources, edit, Apply and sync; no repeated fetch just for optional fields. | Default automatic-new preference off; 4 preference tests and 27 jobs/API tests passed. Manual result cannot silently apply or sync before Apply. Optional initial automatic mode clearly labeled. |
+| R21 | Professional compact console, responsive tables/cards, minimal horizontal scrolling and excess buttons. Rebuild Library and Metadata. | Desktop/mobile browser checks passed; Library full cast/filter/trace and Metadata stale-edit/review checks passed. Visual deployment review remains required. |
+| R22 | Library is video-first with search, tag/cast/studio/year/panel/status filters, pagination and full trace. | 7 video-query tests and browser audit passed; duplicate reference codes remain separate asset rows. |
+| R23 | Clear workspace and factory reset options with appropriate scope and safety. | Existing reset functions retained; new preference preserved on workspace clear and reset by factory clear. Recheck reset/UI tests without touching production data. |
+| R24 | Media Panel Stats becomes Workers with integrated multi-account worker management in the same Nileframe repository and consistent design. | Separate Media Panel workstream; must not be silently counted as completed by this Flow release or overwritten here. |
+| R25 | Coordinate concurrent sessions, audit local services and live data, push scoped changes, verify deployment; archive every requirement and evidence. | This register and release audit are tracked. Full local three-service audit and final live release verification remain open. No unrelated repository deletion or source edits authorized. |
+
+## Release evidence ledger - manual workflow and video Library
+
+- Final combined `pnpm build` through `node .runtime/run-audit.mjs --test-build --once`: passed, including all migrations, TypeScript and static generation (Dec24).
+- PostgreSQL suites: jobs/API 27, metadata sync 34, progress 7, pool 30, preferences 4, metadata library 17, video query 7; tag policy 2. These are focused suites, not a claim that the entire repository test suite ran in one command.
+- Browser checks: Library at 1440/390 widths, full 32-person cast, filters/reset/URL/exact trace; Metadata manual selected fetch, Apply gate, stale-edit handling, source comparison and mobile fit. Console assertions passed across populated/empty pages and widths; process cleanup is tracked separately.
+- Safe nonsecret logs/screenshots are under ignored `.runtime/`; durable test code is committed with the release. Runtime credentials, DB URLs, bearer tokens and cookies are excluded from this archive.
+- Scoped changed runtime/new-test ESLint checks passed. Broader changed-file lint also reports existing explicit-any violations in the large jobs test file and two unused-variable warnings; this is not represented as a clean repository-wide lint run. The new test callback uses an explicit type; its 27-test PostgreSQL suite was rerun and passed.
+- Remaining release gates: push and remote SHA; live health release marker and migrations; actual three media receipts/tag policy; Actions demand; finish the isolated sample end-to-end transfer audit.

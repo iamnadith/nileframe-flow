@@ -4,6 +4,7 @@ import type { Env, Job } from './types';
 import { destination } from './connections';
 import { digest, now, random, externalJson } from './security';
 import {referenceCode,normalizeReferenceCode} from '../lib/reference-code';
+import {queueInitialMetadata} from './metadata-preferences';
 
 const hosts=['jable.tv','fs1.app','jablet.com','jablet.tv','supjav.com','missav.ws','missav.ai','missav.live','missav123.com','www.missav.ws','www.missav.ai','www.missav.live','www.missav123.com','hanime1.me','www.hanime1.me','huangguoai.com','www.huangguoai.com'];
 export const jobInput=z.object({sourceUrl:z.string().url().max(2048),panelId:z.string().min(1).max(200),title:z.string().trim().min(1).max(200),
@@ -29,7 +30,7 @@ export async function createJob(env: Env, input: z.infer<typeof jobInput>, watch
   let job=(await env.DB.prepare('SELECT * FROM jobs WHERE source_key=? AND quality=? AND panel_id=?').bind(sourceKey,input.quality,input.panelId).first<Job>())!;
   if(!job) throw new HTTPException(409,{message:'This watcher stopped or the scan expired.'});
   if(job.id===id) await appendEvent(env,id,'queued',{assetId:job.asset_id,uploadId:job.upload_id},'created:'+id);
-  if(job.id===id&&input.referenceCode)await env.DB.prepare('INSERT INTO metadata_tasks(id,job_id,created_at) VALUES(?,?,?) ON CONFLICT(job_id) DO NOTHING').bind(crypto.randomUUID(),id,now()).run();
+  if(job.id===id&&input.referenceCode)await queueInitialMetadata(env,id);
   if(job.id!==id&&!job.reference_code&&input.referenceCode){
     try{job=await updateReferenceCode(env,job.id,input.referenceCode,job.metadata_version,'');}
     catch(error){
@@ -49,8 +50,8 @@ export async function updateReferenceCode(env:Env,id:string,code:string,version:
       attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,available_at=?,updated_at=?
       WHERE id=? AND metadata_version=? AND (?::text IS NULL OR reference_code=?) RETURNING *`)
       .bind(code,metadata,now(),now(),id,version,previousCode??null,previousCode??null),
-    env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at) SELECT ?,id,? FROM jobs WHERE id=? AND metadata=?
-      ON CONFLICT(job_id) DO UPDATE SET status='queued',error=NULL,claim_hash=NULL,account_id=NULL,lease_until=NULL,attempts=0,next_retry_at=0,created_at=excluded.created_at`)
+    env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at,status) SELECT ?,id,?,'not_requested' FROM jobs WHERE id=? AND metadata=?
+      ON CONFLICT(job_id) DO UPDATE SET status='not_requested',error=NULL,claim_hash=NULL,account_id=NULL,lease_until=NULL,attempts=0,next_retry_at=0,created_at=excluded.created_at`)
       .bind(crypto.randomUUID(),now(),id,metadata),
     env.DB.prepare("UPDATE metadata_candidates SET status='rejected' WHERE job_id=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)")
       .bind(id,id,metadata),
@@ -64,12 +65,14 @@ export async function appendEvent(env: Env, jobId: string, kind: string, data: u
   await env.DB.prepare('INSERT INTO events(job_id,kind,data,dedupe,created_at) VALUES(?,?,?,?,?) ON CONFLICT(dedupe) DO NOTHING')
     .bind(jobId,kind,JSON.stringify(data),dedupe,now()).run();
 }
+// Registered media processing is observed by Flow, not by idle Actions runs.
+export const workerTransferDue="(media_id IS NULL OR stage NOT IN ('registered','processing','completed') OR (metadata_version>0 AND metadata_version<>metadata_synced_version AND NOT EXISTS(SELECT 1 FROM metadata_tasks review WHERE review.job_id=jobs.id AND review.require_review=1)))";
 export async function claimJob(env: Env, account: string, worker: string) {
   const claim=random(), hash=await digest(claim);
   // A single conditional UPDATE is the serialization point across all runners.
   const job=await env.DB.prepare(`UPDATE jobs SET status='running',generation=generation+1,uploaded_bytes=CASE WHEN stage='uploading' THEN 0 ELSE uploaded_bytes END,claim_hash=?,worker_id=?,account_id=?,
     lease_until=?,attempts=attempts+1,updated_at=? WHERE id=(SELECT id FROM jobs
-    WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts
+    WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts AND ${workerTransferDue}
     ORDER BY priority DESC,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now()).first<Job>();
   if(!job) return null;
   await appendEvent(env,job.id,'claimed',{generation:job.generation,worker},`claim:${job.id}:${job.generation}`);
@@ -123,7 +126,7 @@ export async function checkpoint(env: Env,id: string,account: string,input: z.in
   const statement=env.DB.prepare(`UPDATE jobs SET stage=?,status=?,bytes=greatest(bytes,?),uploaded_bytes=greatest(uploaded_bytes,?),total_bytes=coalesce(?,total_bytes),sha256=coalesce(sha256,?),
     media_id=coalesce(media_id,?),object_key=coalesce(object_key,?),metadata_revision=coalesce(?,metadata_revision),updated_at=?
     ,upload_input=coalesce(upload_input,?)
-    WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND status='running' AND stage=? AND media_id IS NOT DISTINCT FROM ? AND sha256 IS NOT DISTINCT FROM ? AND object_key IS NOT DISTINCT FROM ? AND (?!='completed' OR (metadata_version=? AND (metadata_version=metadata_synced_version OR (metadata_version=0 AND reference_code=''))))`)
+    WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND status='running' AND stage=? AND media_id IS NOT DISTINCT FROM ? AND sha256 IS NOT DISTINCT FROM ? AND object_key IS NOT DISTINCT FROM ? AND (?!='completed' OR metadata_version=?)`)
     .bind(input.stage,input.stage==='completed'?'completed':'running',input.bytes??0,uploaded?(total??0):(input.uploadedBytes??0),input.totalBytes??null,input.sha256??null,input.mediaId??null,input.objectKey??null,
       input.metadataRevision??null,now(),input.uploadInput?JSON.stringify(input.uploadInput):null,id,input.generation,job.claim_hash,now(),job.stage,job.media_id,job.sha256,job.object_key,input.stage,job.metadata_version);
   // Byte telemetry updates the live counter; stage transitions remain the

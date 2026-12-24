@@ -57,6 +57,13 @@ test('registered metadata recovers uncertain acknowledgements without crossing a
     const uploadReceipt=(revision:number)=>({status:'registered',assetId:asset,uploadId:upload,workId:id,mediaId:claim.media_id,installationId:installation,generation:claim.generation,declaredSha256:claim.sha256,objectKey:claim.object_key,metadataRevision:revision});
     return {id,claim,metadata,projectData,receipt,sync,uploadReceipt};
   }
+  await t.test('explicit fetch blocks panel synchronization until manual Apply',async()=>{
+    const f=await fixture(),original=globalThis.fetch;let requests=0;
+    await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,require_review,created_at) VALUES(?,?,'review',1,?)").bind(crypto.randomUUID(),f.id,now()).run();
+    globalThis.fetch=async()=>{requests++;throw Error('Panel must not be called before Apply');};
+    try{assert.deepEqual(await expect(await f.sync(),200),{synced:false,reviewRequired:true});assert.equal(requests,0);assert.equal((await read(f.id)).metadata_version,1);}
+    finally{globalThis.fetch=original;await db.prepare('DELETE FROM metadata_tasks WHERE job_id=?').bind(f.id).run();}
+  });
   await t.test('a Flow503 after the panel applies metadata retries the same request once and records its exact receipt',async()=>{
     const f=await fixture(),original=globalThis.fetch;
     let requests=0,applied=0;

@@ -1,3 +1,4 @@
+import {workerTransferDue} from './jobs';
 import { Hono } from 'hono';
 import { currentSession, operator } from './operator';
 import { HTTPException } from 'hono/http-exception';
@@ -17,6 +18,7 @@ import {DatabaseConnectionError,DatabaseTimeoutError} from './database';
 import {browseRuntimeRoutes} from './browse-runtime';
 import {panelGroupRoutes} from './panel-groups';
 import {metadataRetryLimit} from './metadata-policy';
+import {metadataPreferenceRoutes} from './metadata-preferences';
 export {maintain} from './maintenance';
 
 const app=new Hono<ContextEnv>();
@@ -56,13 +58,14 @@ app.use('/api/*',async(c,next)=>{
 app.route('/api',operator);
 app.get('/api/health',async c=>{
   await c.env.DB.prepare('SELECT 1 AS ready').first();
-  return c.json({name:'Nileframe Flow',version:1,release:'metadata-v7-db-tag-recovery',status:'ok',database:'ready'});
+  return c.json({name:'Nileframe Flow',version:1,release:'manual-metadata-video-library',status:'ok',database:'ready'});
 });
 app.route('/api/github',githubRoutes);
 app.route('/api',browseRoutes);
 app.route('/api',browseRuntimeRoutes);
 app.route('/api',panelGroupRoutes);
 app.route('/api',metadataRoutes);
+app.route('/api',metadataPreferenceRoutes);
 app.route('/api',metadataLibraryRoutes);
 app.route('/api',uploadRoutes);
 app.post('/api/worker/exchange',async c=>c.json(await exchangeRunner(c.env,await boundedJson(c.req.raw))));
@@ -117,7 +120,7 @@ app.get('/api/overview',async c=>{
 });
 app.get('/api/jobs',async c=>{
   const cursor=Number(c.req.query('before')??Number.MAX_SAFE_INTEGER); if(!Number.isSafeInteger(cursor)) throw new HTTPException(400,{message:'Invalid cursor.'});
-  return c.json({jobs:(await c.env.DB.prepare(`SELECT id,asset_id,upload_id,title,source_url,quality,reference_code,panel_id,status,stage,bytes,uploaded_bytes,total_bytes,media_id,metadata_status,error,updated_at,created_at FROM jobs WHERE created_at<=? ORDER BY created_at DESC,id LIMIT 100`).bind(cursor).all()).results});
+  return c.json({jobs:(await c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,t.status AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE j.created_at<=? ORDER BY j.created_at DESC,j.id LIMIT 100`).bind(cursor).all()).results});
 });
 app.post('/api/jobs',async c=>{ const job=await createJob(c.env,jobInput.parse(await boundedJson(c.req.raw))); return c.json({job},201); });
 app.get('/api/jobs/:id',async c=>{
@@ -177,9 +180,9 @@ app.get('/api/worker/work-state',async c=>{
   // Scheduled transfer probes also wake due metadata retries without a browser.
   await maintain(c.env);
   const ready=await c.env.DB.prepare(`SELECT
-    EXISTS(SELECT 1 FROM jobs WHERE ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
+    EXISTS(SELECT 1 FROM jobs WHERE ${workerTransferDue} AND ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
     EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
-      WHERE j.status NOT IN ('cancelled','paused','pause_requested','cancel_requested') AND t.attempts<${metadataRetryLimit}
+      WHERE j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
       AND t.next_retry_at<=? AND (t.status='queued' OR t.status='running' AND t.lease_until<?)) OR
     EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready`)
     .bind(now(),now()+90,now(),now(),now(),now(),now()).first<{ready:boolean}>();return c.json({hasWork:!!ready?.ready,purpose:'transfer'});
@@ -214,9 +217,9 @@ app.post('/api/worker/claim',async c=>{
   const job=await claimJob(c.env,c.get('account'),workerId);
   if(job)return c.json({job});
   const pending=await c.env.DB.prepare(`SELECT
-    (SELECT min(available_at) FROM jobs WHERE status='queued' AND stage='processing' AND attempts<max_attempts AND available_at>? AND available_at<=?) AS "nextWakeAt",
+    (SELECT min(available_at) FROM jobs WHERE ${workerTransferDue} AND status='queued' AND stage='processing' AND attempts<max_attempts AND available_at>? AND available_at<=?) AS "nextWakeAt",
     EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
-      WHERE j.status NOT IN ('cancelled','paused','pause_requested','cancel_requested') AND t.attempts<${metadataRetryLimit}
+      WHERE j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
       AND t.next_retry_at<=? AND (t.status='queued' OR t.status='running' AND t.lease_until<?)) OR EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS "hasAuxiliary"`)
     .bind(now(),now()+90,now(),now(),now(),now()).first<{nextWakeAt:number|null;hasAuxiliary:boolean}>();
   return c.json({job:null,...pending});

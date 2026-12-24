@@ -3,7 +3,9 @@ import {HTTPException} from 'hono/http-exception';
 import {z} from 'zod';
 import {normalizeReferenceCode} from '../lib/reference-code';
 import {digest,now} from './security';
+import {tagKey,nonContentTagReason} from '../lib/metadata-tags';
 import type {ContextEnv,Env} from './types';
+import {metadataVideoRoutes} from './metadata-videos';
 
 const kinds=['performer','studio','series','tag','director','label'] as const;
 const providers=['avchecker','releaseindex','javdatabase','javmost','javguru','javbus','javdb','javlibrary','libredmm','javtrailers','dmm','r18','r18dev','manual'] as const;
@@ -31,6 +33,7 @@ function sourceURL(provider:string,value:string|undefined){
   const host=new URL(safe).hostname.replace(/^www\./,'');
   return sourceHosts[provider]?.includes(host)?safe:null;
 }
+
 function text(value:unknown,max=255){return typeof value==='string'?value.trim().slice(0,max):'';}
 function nonLatin(value:string){return [...value].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character));}
 function factualTitle(value:unknown,referenceCode:string,project:Record<string,unknown>,sourceTitle?:unknown){
@@ -97,6 +100,13 @@ function projectRecord(project:Record<string,unknown>){
     });
   }
   if(Array.isArray(project.entities)){
+    output.tagSources=project.entities.slice(0,1024).flatMap(value=>{
+      const parsed=entityInput.safeParse(value);
+      if(!parsed.success||parsed.data.kind!=='tag')return [];
+      const entity=parsed.data,url=sourceURL(entity.provider,entity.sourceUrl);
+      if(entity.sourceUrl&&!url)return [];
+      return [{provider:entity.provider,sourceId:entity.sourceId,name:entity.name,aliases:entity.aliases,...(url?{sourceUrl:url}:{})}];
+    });
     output.entityNameProvenance=project.entities.slice(0,1024).flatMap(value=>{
       const parsed=entityInput.safeParse(value);
       if(!parsed.success||!value||typeof value!=='object')return [];
@@ -233,25 +243,35 @@ export async function indexMetadata(env:Env,jobId:string,metadata?:Metadata,expe
   const title=factualTitle(proposedTitle,job.reference_code,project,job.title);
   const priority=!title?0:nonLatin(title)?1:Math.max(1,declaredPriority);
   const projectData=projectRecord(project);
+  const displayPatch={...canonical.patch};
+  if(canonical.automatic===true&&Array.isArray(displayPatch.tags))displayPatch.tags=displayPatch.tags.filter(value=>!nonContentTagReason(value));
   if(projectData.duration===undefined&&typeof project.durationMinutes==='number')projectData.duration=project.durationMinutes;
   if(nonLatin(proposedTitle)&&!projectData.originalTitle)projectData.originalTitle=proposedTitle;
-  const entities=new Map<string,z.infer<typeof entityInput>&{id:string;source_url:string|null;image_url:string|null;display_priority:number}>();
+  const entities=new Map<string,Omit<z.infer<typeof entityInput>,'provider'>&{provider:string;id:string;source_url:string|null;image_url:string|null;display_priority:number}>();
   const incoming=Array.isArray(project.entities)?project.entities.slice(0,1024):[];
   for(const raw of incoming){
     const parsed=entityInput.safeParse(raw);
     if(!parsed.success)continue;
     const entity=parsed.data;
-    if(!approvedEntity(entity,canonical))continue;
+    if(entity.kind==='tag'||!approvedEntity(entity,canonical))continue;
     const source_url=sourceURL(entity.provider,entity.sourceUrl);
     if(entity.sourceUrl&&!source_url)continue;
     const id=await digest(JSON.stringify([entity.kind,entity.provider,entity.sourceId]));
     entities.set(id,{...entity,id,name:entity.name,originalName:entity.originalName||(nonLatin(entity.name)?entity.name:undefined),source_url,image_url:publicURL(entity.imageUrl),display_priority:nonLatin(entity.name)?0:declaredPriority,aliases:[...new Set([...entity.aliases,entity.name,...(entity.originalName?[entity.originalName]:[])])]});
   }
+  // Genre labels are shared taxonomy, unlike provider-scoped people/studios.
+  // Approved patch values own the visible taxonomy; source originals are evidence.
+  for(const value of Array.isArray(canonical.patch?.tags)?canonical.patch.tags:[]){
+    if(typeof value!=='string'||!value.trim()||value.length>255||canonical.automatic===true&&nonContentTagReason(value))continue;
+    const name=value.normalize('NFKC').trim().replace(/\s+/g,' '),key=tagKey(name);
+    const sourceId=await digest(key),id=await digest(JSON.stringify(['tag','flow',sourceId]));
+    entities.set(id,{kind:'tag',provider:'flow',sourceId,name,id,aliases:[name],source_url:null,image_url:null,display_priority:declaredPriority});
+  }
   const rows=JSON.stringify([...entities.values()].sort((a,b)=>a.id.localeCompare(b.id))
     .map(entity=>({...entity,aliases:[...entity.aliases].sort()})));
   const fence='EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata_version=? AND metadata=?)';
   const args=[job.id,job.metadata_version,job.metadata] as const;
-  const signature='library-v2:'+await digest(stable([job.metadata,job.reference_code,job.media_id]));
+  const signature='library-v3:'+await digest(stable([job.metadata,job.reference_code,job.media_id]));
   const statements=[env.DB.prepare('SELECT id FROM jobs WHERE id=? AND metadata_version=? AND metadata=? FOR UPDATE').bind(...args)];
   if(entities.size)statements.push(env.DB.prepare(`SELECT pg_advisory_xact_lock(hashtextextended('nileframe-library-entity:'||ordered.id,217500354))
     FROM (SELECT id FROM jsonb_to_recordset(CAST(? AS text)::jsonb) AS input(id text) WHERE ${fence} ORDER BY id) ordered`)
@@ -260,7 +280,7 @@ export async function indexMetadata(env:Env,jobId:string,metadata?:Metadata,expe
     SELECT ?,?,CAST(? AS text)::jsonb,CAST(? AS text)::jsonb,CAST(? AS text)::jsonb,?,? WHERE ${fence} ON CONFLICT(reference_code) DO UPDATE SET
     title=excluded.title,patch=excluded.patch,project_data=excluded.project_data,provenance=excluded.provenance,display_priority=excluded.display_priority,updated_at=excluded.updated_at
     WHERE excluded.title<>'' AND (excluded.display_priority>=library_movies.display_priority OR library_movies.title=library_movies.reference_code)`)
-    .bind(reference,title,JSON.stringify(canonical.patch??{}),JSON.stringify(projectData),JSON.stringify(canonical.provenance??{}),priority,now(),...args));
+    .bind(reference,title,JSON.stringify(displayPatch),JSON.stringify(projectData),JSON.stringify(canonical.provenance??{}),priority,now(),...args));
   statements.push(env.DB.prepare(`INSERT INTO library_assets(asset_id,job_id,upload_id,panel_id,media_id,reference_code,indexed_version,signature,created_at,updated_at)
     SELECT ?,?,?,?,?,?,?,?,?,? WHERE ${fence} ON CONFLICT(asset_id) DO UPDATE SET
     media_id=excluded.media_id,reference_code=excluded.reference_code,indexed_version=excluded.indexed_version,signature=excluded.signature,updated_at=excluded.updated_at
@@ -287,7 +307,7 @@ export async function indexMetadata(env:Env,jobId:string,metadata?:Metadata,expe
 export async function indexPendingMetadata(env:Env,limit=25){
   let rows:{id:string}[];
   try{rows=(await env.DB.prepare(`SELECT j.id FROM jobs j LEFT JOIN library_assets a ON a.job_id=j.id
-    WHERE ${approved} AND (a.job_id IS NULL OR a.indexed_version<>j.metadata_version OR a.media_id IS DISTINCT FROM j.media_id OR a.signature NOT LIKE 'library-v2:%')
+    WHERE ${approved} AND (a.job_id IS NULL OR a.indexed_version<>j.metadata_version OR a.media_id IS DISTINCT FROM j.media_id OR a.signature NOT LIKE 'library-v3:%')
     ORDER BY j.updated_at,j.id LIMIT ?`).bind(Math.min(100,Math.max(1,Math.floor(limit)))).all<{id:string}>()).results;}
   catch{console.warn('Library maintenance could not read pending records.');return {indexed:0,failed:1};}
   let indexed=0,failed=0;
@@ -308,10 +328,11 @@ const moviesSQL=`SELECT m.reference_code AS "referenceCode",m.title,m.patch,m.pr
   FROM library_movies m`;
 const entitiesSQL=`SELECT e.id,e.kind,e.provider,e.source_id AS "sourceId",e.name,e.original_name AS "originalName",e.source_url AS "sourceUrl",e.image_url AS "imageUrl",e.display_priority AS "_displayPriority",
   coalesce((SELECT jsonb_agg(alias ORDER BY alias) FROM library_entity_aliases WHERE entity_id=e.id),'[]') AS aliases,
-  (SELECT count(DISTINCT reference_code) FROM library_movie_entities WHERE entity_id=e.id) AS "movieCount" FROM library_entities e`;
-const entitySearch="(?='' OR strpos(lower(e.name),lower(?))>0 OR strpos(lower(coalesce(e.original_name,'')),lower(?))>0 OR EXISTS(SELECT 1 FROM library_entity_aliases x WHERE x.entity_id=e.id AND strpos(lower(x.alias),lower(?))>0))";
+  (SELECT count(DISTINCT reference_code) FROM library_movie_entities WHERE entity_id=e.id) AS "movieCount" FROM (SELECT * FROM library_entities WHERE kind<>'tag' OR provider='flow') e`;
+const entitySearch="(e.kind<>'tag' OR e.provider='flow') AND (?='' OR strpos(lower(e.name),lower(?))>0 OR strpos(lower(coalesce(e.original_name,'')),lower(?))>0 OR EXISTS(SELECT 1 FROM library_entity_aliases x WHERE x.entity_id=e.id AND strpos(lower(x.alias),lower(?))>0))";
 const movieSearch="(?='' OR strpos(lower(m.reference_code||' '||m.title),lower(?))>0 OR EXISTS(SELECT 1 FROM library_movie_entities l JOIN library_entities e ON e.id=l.entity_id WHERE l.reference_code=m.reference_code AND "+entitySearch+'))';
 export const metadataLibraryRoutes=new Hono<ContextEnv>();
+metadataLibraryRoutes.route('/',metadataVideoRoutes);
 metadataLibraryRoutes.get('/library',async c=>{
   const q=z.string().trim().max(120).parse(c.req.query('q')??'');
   const kind=z.enum(kinds).optional().parse(c.req.query('kind')||undefined);
@@ -319,7 +340,7 @@ metadataLibraryRoutes.get('/library',async c=>{
   const [counts,movies,entities]=await c.env.DB.batch([
     c.env.DB.prepare(`SELECT (SELECT count(DISTINCT a.reference_code) FROM library_assets a JOIN jobs j ON j.id=a.job_id AND ${valid}) AS movies,
       (SELECT count(*) FROM library_assets a JOIN jobs j ON j.id=a.job_id AND ${valid}) AS assets,
-      (SELECT count(DISTINCT l.entity_id) FROM library_asset_entities l JOIN library_assets a ON a.asset_id=l.asset_id JOIN jobs j ON j.id=a.job_id AND ${valid}) AS entities,
+      (SELECT count(DISTINCT l.entity_id) FROM library_asset_entities l JOIN library_entities e ON e.id=l.entity_id JOIN library_assets a ON a.asset_id=l.asset_id JOIN jobs j ON j.id=a.job_id AND ${valid} WHERE e.kind<>'tag' OR e.provider='flow') AS entities,
       (SELECT count(DISTINCT l.entity_id) FROM library_asset_entities l JOIN library_entities e ON e.id=l.entity_id JOIN library_assets a ON a.asset_id=l.asset_id JOIN jobs j ON j.id=a.job_id AND ${valid} WHERE e.kind='performer') AS performers`),
     c.env.DB.prepare(moviesSQL+` WHERE EXISTS(SELECT 1 FROM library_assets a JOIN jobs j ON j.id=a.job_id AND ${valid} WHERE a.reference_code=m.reference_code)
       AND ${movieSearch} AND (?::text IS NULL OR EXISTS(SELECT 1 FROM library_movie_entities l JOIN library_entities e ON e.id=l.entity_id WHERE l.reference_code=m.reference_code AND e.kind=?)) ORDER BY m.title,m.reference_code LIMIT 25 OFFSET ?`)

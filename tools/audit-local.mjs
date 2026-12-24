@@ -73,7 +73,7 @@ if(process.argv.includes('--test-build')){
       assert.equal((await pg.db.query('SELECT * FROM flow_migrations')).rowCount,migrationCount);
     }
   }finally{await cleanup();}
-}else if(['--test-reset-ui','--test-site-browser','--test-metadata-ui','--test-console-ui','--test-group-mappings-ui','--test-panel-access-ui','--test-browse-runner-ui','--test-auth-recovery-ui'].some(flag=>process.argv.includes(flag))){
+}else if(['--test-library-videos-ui','--test-reset-ui','--test-site-browser','--test-metadata-ui','--test-console-ui','--test-group-mappings-ui','--test-panel-access-ui','--test-browse-runner-ui','--test-auth-recovery-ui'].some(flag=>process.argv.includes(flag))){
   try{
     const pg=await database(),flowPort=await port(),flowOrigin='http://127.0.0.1:'+flowPort;
     const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:pg.url}});
@@ -87,7 +87,7 @@ if(process.argv.includes('--test-build')){
     const server=processRun('flow',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,NODE_ENV:'production',DATABASE_URL:pg.url,PUBLIC_ORIGIN:flowOrigin,SETUP_KEY:key,ENCRYPTION_KEY:randomBytes(32).toString('hex'),ALLOW_LOOPBACK:'true',GITHUB_CLIENT_ID:'',GITHUB_CLIENT_SECRET:'',NILEFRAME_DASHBOARD_URL:''}});
     await waitHttp(flowOrigin+'/api/health',server);
     const metadataUi=process.argv.includes('--test-metadata-ui'),consoleUi=process.argv.includes('--test-console-ui'),groupMappingsUi=process.argv.includes('--test-group-mappings-ui'),panelAccessUi=process.argv.includes('--test-panel-access-ui');
-    const script=process.argv.includes('--test-reset-ui')?'reset-ui':metadataUi?'metadata-ui':consoleUi?'console-ui':groupMappingsUi?'group-mappings-ui':panelAccessUi?'panel-access-ui':process.argv.includes('--test-browse-runner-ui')?'browse-runner-ui':process.argv.includes('--test-auth-recovery-ui')?'auth-recovery-ui':'site-browser';
+    const script=process.argv.includes('--test-library-videos-ui')?'library-videos-ui':process.argv.includes('--test-reset-ui')?'reset-ui':metadataUi?'metadata-ui':consoleUi?'console-ui':groupMappingsUi?'group-mappings-ui':panelAccessUi?'panel-access-ui':process.argv.includes('--test-browse-runner-ui')?'browse-runner-ui':process.argv.includes('--test-auth-recovery-ui')?'auth-recovery-ui':'site-browser';
     const check=processRun(script,process.execPath,['tools/audit-'+script+'.mjs'],{cwd:root,env:{...process.env,FLOW_TEST_URL:flowOrigin,FLOW_TEST_SETUP_KEY:key,FLOW_TEST_WORKER_TOKEN:token}});
     const code=await check.done;
     console.log(check.auditLog);
@@ -117,10 +117,10 @@ if(process.argv.includes('--test-build')){
     assert.deepEqual(row,{state:'removed',token:'',enabled:'0'});
     assert.equal((await pg.db.query('SELECT * FROM worker_credentials WHERE account_id=$1',[fixtureId])).rowCount,0);
   }finally{await cleanup();}
-}else if(['--test-reset','--test-api','--test-migrations','--test-library','--test-pool','--test-database','--test-progress','--test-metadata-sync','--test-panel-groups','--test-panel-access-recovery','--test-github-auth','--test-dashboard-refresh','--test-connection-recovery'].some(flag=>process.argv.includes(flag))){
+}else if(['--test-reset','--test-api','--test-migrations','--test-library','--test-videos','--test-pool','--test-database','--test-progress','--test-metadata-sync','--test-panel-groups','--test-panel-access-recovery','--test-github-auth','--test-dashboard-refresh','--test-connection-recovery','--test-metadata-preferences'].some(flag=>process.argv.includes(flag))){
   try{
     const pg=await database();
-    const entry=process.argv.includes('--test-connection-recovery')?'test/connection-recovery.test.ts':process.argv.includes('--test-dashboard-refresh')?'test/dashboard-refresh.test.ts':process.argv.includes('--test-github-auth')?'test/github-token-refresh.test.ts':process.argv.includes('--test-panel-access-recovery')?'test/panel-access-recovery.test.ts':process.argv.includes('--test-reset')?'test/workspace-reset.test.ts':process.argv.includes('--test-panel-groups')?'test/panel-groups.test.ts':process.argv.includes('--test-metadata-sync')?'test/metadata-sync.test.ts':process.argv.includes('--test-progress')?'test/transfer-progress.test.ts':process.argv.includes('--test-database')?'test/database-recovery.test.ts':process.argv.includes('--test-pool')?'test/github-pool.test.ts':process.argv.includes('--test-library')?'test/metadata-library.test.ts':process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
+    const entry=process.argv.includes('--test-metadata-preferences')?'test/metadata-preferences.test.ts':process.argv.includes('--test-videos')?'test/metadata-videos.test.ts':process.argv.includes('--test-connection-recovery')?'test/connection-recovery.test.ts':process.argv.includes('--test-dashboard-refresh')?'test/dashboard-refresh.test.ts':process.argv.includes('--test-github-auth')?'test/github-token-refresh.test.ts':process.argv.includes('--test-panel-access-recovery')?'test/panel-access-recovery.test.ts':process.argv.includes('--test-reset')?'test/workspace-reset.test.ts':process.argv.includes('--test-panel-groups')?'test/panel-groups.test.ts':process.argv.includes('--test-metadata-sync')?'test/metadata-sync.test.ts':process.argv.includes('--test-progress')?'test/transfer-progress.test.ts':process.argv.includes('--test-database')?'test/database-recovery.test.ts':process.argv.includes('--test-pool')?'test/github-pool.test.ts':process.argv.includes('--test-library')?'test/metadata-library.test.ts':process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
     const tests=processRun('tests',process.execPath,['--import','tsx','--test',entry],{cwd:root,env:{...process.env,TEST_DATABASE_URL:pg.url}});
     process.exitCode=await tests.done;
     console.log(tests.auditLog);
@@ -137,9 +137,10 @@ if(process.argv.includes('--test-build')){
   const instrumentation=await readFile(resolve(root,'../media-panel/instrumentation.ts'),'utf8');
   await writeFile(join(panelRoot,'instrumentation.ts'), instrumentation.replace("if (process.env.NEXT_RUNTIME !== 'nodejs') return;", "if (process.env.NEXT_RUNTIME === 'nodejs') {").trimEnd()+'\n}\n');
   const panelRequire=createRequire(join(panelRoot,'package.json'));
-  const ffmpeg=panelRequire('ffmpeg-static'),ffprobe=panelRequire('ffprobe-static').path;
+  const ffmpeg=process.env.FLOW_TEST_FFMPEG||panelRequire('ffmpeg-static');
+  const ffprobe=process.env.FLOW_TEST_FFPROBE||panelRequire('ffprobe-static').path;
   const sampleFile=join(folder,'sample.mp4');
-  const generator=processRun('sample-generator',ffmpeg,['-y','-f','lavfi','-i','color=c=0x377d69:s=320x180:r=24','-f','lavfi','-i','anullsrc=r=44100:cl=stereo','-t','2','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',sampleFile]);
+  const generator=processRun('sample-generator',ffmpeg,['-y','-f','lavfi','-i','color=c=0x377d69:s=320x180:r=24','-t','2','-c:v','libx264','-pix_fmt','yuv420p','-an','-movflags','+faststart',sampleFile]);
   assert.equal(await generator.done,0,generator.auditLog);
   const sample=await readFile(sampleFile),objects=new Map(),multipart=new Map();let puts=0;
   const storagePort=await port(),storageOrigin=`http://127.0.0.1:${storagePort}`;

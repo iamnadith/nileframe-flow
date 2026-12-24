@@ -429,6 +429,17 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.equal(posts,1);
     assert.deepEqual(await db.prepare('SELECT state,updated_at FROM dispatches WHERE run_id=?').bind(String(retiring.id)).first(),before);
   });
+  await t.test('registered processing-only media and manual review do not create transfer demand',async()=>{
+    await reset();await transfer(1);
+    await db.prepare("UPDATE jobs SET stage='processing',media_id='exact-media',metadata_version=1,metadata_synced_version=1 WHERE id='job-1'").run();
+    await pool(env,'auto');assert.equal(posts,0);
+    await db.prepare("UPDATE jobs SET metadata_synced_version=-1,stage='completed' WHERE id='job-1'").run();
+    await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,require_review,created_at) VALUES('manual-review','job-1','review',1,?)").bind(now()).run();
+    await pool(env,'auto');assert.equal(posts,0);
+    await db.prepare("UPDATE metadata_tasks SET status='queued' WHERE id='manual-review'").run();
+    await db.prepare("UPDATE jobs SET status='paused' WHERE id='job-1'").run();
+    await pool(env,'auto');assert.equal(posts,1,'Explicit paused-transfer metadata fetch needs one auxiliary worker.');
+  });
   await t.test('generated workflow gives browser a one-hour idle window within the six-hour runner limit',async()=>{
     const workflow=workerWorkflow(env,{id:'1'} as Account);
     assert.match(workflow,/FLOW_WORKER_PURPOSE:/);

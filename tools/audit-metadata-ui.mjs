@@ -13,8 +13,8 @@ const presentation={language:'en',formatVersion:4,originalLanguage:'ja',original
 const cast=[{name:actor.name,originalNames:[actor.originalName],aliases:actor.aliases,englishAvailable:true,sources:[{provider:actor.provider,sourceId:actor.sourceId,sourceUrl:actor.sourceUrl}],nameProvenance:actor.nameProvenance},
   {name:'\u4f50\u85e4\u592a\u90ce',originalNames:['\u4f50\u85e4\u592a\u90ce'],aliases:[],englishAvailable:false,sources:[{provider:'javdb',sourceId:'male-18',sourceUrl:'https://javdb.com/actors/male-18'}]},
   {name:'Example, Performer',originalNames:[],aliases:[],englishAvailable:true,sources:[{provider:'javtrailers',sourceId:'fixture-comma-name',sourceUrl:'https://javtrailers.com/casts/fixture-comma-name'}]}];
-const projectData={presentation,cast,castSummary:{count:3,englishNames:2,needsIdentityReview:false},titleCleanup:{originalTitle:'Sample film - '+actor.name,removedNames:[actor.name],method:'verified-cast-names'},director:'Sample Director',label:'Sample Label',series:'Sample Series',releaseDate:'2024-01-01',durationMinutes:120,textSources:[{field:'title',language:'en',value:'The complete source title',provider:'javdatabase',sourceField:'title',translationStatus:'not-declared'},{field:'semanticDescription',language:'en',value:'An English machine-translated synopsis.',provider:'libredmm',sourceField:'semanticDescription',translationStatus:'machine-translated'}]};
-let allProvidersFailed=false;
+const projectData={originals:{javdb:{title:'Provider original title',performers:['Provider credited name'],tags:['Drama']},libredmm:{title:'Another source title'}},presentation,cast,castSummary:{count:3,englishNames:2,needsIdentityReview:false},titleCleanup:{originalTitle:'Sample film - '+actor.name,removedNames:[actor.name],method:'verified-cast-names'},director:'Sample Director',label:'Sample Label',series:'Sample Series',releaseDate:'2024-01-01',durationMinutes:120,textSources:[{field:'title',language:'en',value:'The complete source title',provider:'javdatabase',sourceField:'title',translationStatus:'not-declared'},{field:'semanticDescription',language:'en',value:'An English machine-translated synopsis.',provider:'libredmm',sourceField:'semanticDescription',translationStatus:'machine-translated'}]};
+let allProvidersFailed=false,autoFetchNew=false,freshReview=false,lookupQueued=false;const enrichIds=[];
 let version=1,approvedBody,libraryFailure=false,delaySearch=false,releaseSearch,searchStarted;
 const searchStartedPromise=new Promise(resolve=>{searchStarted=resolve;});
 const requests=[];
@@ -36,13 +36,14 @@ try{
     if(path==='/auth/status')json={initialized:true,authenticated:true};
     else if(path==='/connections')json={connections:[],panels:[]};
     else if(path==='/overview')json={counts:[],recent:[],workers:[],watchers:{total:0,enabled:0}};
-    else if(path==='/jobs')json={jobs:[job]};
+    else if(path==='/metadata/preferences'){if(request.method()==='PUT')autoFetchNew=request.postDataJSON().autoFetchNew;json={autoFetchNew};}
+    else if(path==='/jobs')json={jobs:[{...job,lookup_status:lookupQueued?'queued':null},{...job,id:'second-job',reference_code:'DEF-002',title:'Second media'}]};
     else if(path==='/jobs/'+job.id+'/metadata')json={
       job:{reference_code:job.reference_code,metadata:JSON.stringify({automatic:true,patch:{title:version===1?'Approved sample title':'Updated provider title',referenceCode:job.reference_code,performers:cast.map(person=>person.name),studio:studio.name,tags:['Drama','Mystery, comedy'],caption:'A source caption.',semanticDescription:'A source description.'},projectData}),metadata_status:'approved',metadata_receipt:JSON.stringify({ignored:['customGroups.custom-series'],warnings:[{field:'customGroups.custom-series',source:'series',reason:'invalid_group_value'}]}),metadata_version:version,metadata_synced_version:-1},
       candidates:[{id:'candidate-new',provider:'javdb',reference_code:'ABC-001',status:'review',data:JSON.stringify({patch:{title:'Newer suggested title'},projectData:{presentation}}),provenance:'{}',created_at:2}],
-      task:{status:'review',error:JSON.stringify([{provider:'javbus',error:'Provider temporarily unavailable'}])},
+      task:{status:freshReview?'review':'approved',error:JSON.stringify([{provider:'javbus',error:'Provider temporarily unavailable'}])},
     };
-    else if(path==='/jobs/'+job.id+'/metadata/enrich'){version++;json={queued:true};}
+    else if(path==='/jobs/'+job.id+'/metadata/enrich'){enrichIds.push(job.id);lookupQueued=true;version++;json={queued:true};}
     else if(path==='/jobs/'+job.id+'/metadata/approve'){approvedBody=request.postDataJSON();json={ok:true};}
     else if(path==='/library'&&libraryFailure)return route.fulfill({status:503,json:{error:'Synthetic library refresh outage'}});
     else if(path==='/library'&&delaySearch){searchStarted();await new Promise(resolve=>{releaseSearch=resolve;});json={counts:{movies:1,assets:1,performers:1,entities:2},movies:[movie()],entities:[actor,studio],hasMore:false};}
@@ -57,7 +58,20 @@ try{
   });
 
   await page.goto(origin+'/?view=metadata');
-  await page.getByRole('button',{name:'Review',exact:true}).click();
+  await page.getByRole('heading',{name:'Media metadata',exact:true}).waitFor();
+  assert.equal(await page.getByRole('checkbox',{name:'Fetch once for new media',exact:true}).isChecked(),false);
+  const beforePreference=enrichIds.length;
+  const preferenceSaved=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/metadata/preferences'&&response.request().method()==='PUT');
+  await page.getByRole('checkbox',{name:'Fetch once for new media',exact:true}).click();await preferenceSaved;
+  await page.locator('#metadata-auto-new[aria-checked="true"]').waitFor();
+  assert.equal(autoFetchNew,true);assert.equal(enrichIds.length,beforePreference,'Preference opt-in does not fetch existing jobs.');
+  await page.getByRole('checkbox',{name:'Select ABC-001',exact:true}).check();
+  await page.getByRole('button',{name:'Fetch selected (1)',exact:true}).click();
+  await page.getByText('Fetch queued',{exact:true}).filter({visible:true}).waitFor();
+  assert.deepEqual(enrichIds,[job.id]);
+  assert.equal(await page.getByRole('button',{name:'Fetch selected',exact:true}).isDisabled(),true,'Queued selection is cleared; another click cannot duplicate this batch.');
+  version=1;lookupQueued=false;
+  await page.getByRole('button',{name:'Review',exact:true}).first().click();
   const review=page.getByRole('dialog');
   const sourceDiagnostics=review.locator('details').filter({has:page.locator('summary').filter({hasText:'Sources checked'})});
   await sourceDiagnostics.locator('summary').waitFor();
@@ -89,15 +103,21 @@ try{
   assert.equal(await review.getByText(original.title,{exact:true}).isVisible(),true);
   console.log('Approved fallback metadata is selected, provider warnings stay nonblocking, and originals are collapsed.');
 
+  const comparison=review.locator('details').filter({has:page.locator('summary').filter({hasText:'Compare source values'})});
+  assert.equal(await comparison.getAttribute('open'),null);
+  await comparison.locator('summary').click();
+  await comparison.getByText('Provider original title',{exact:true}).waitFor();
+  await comparison.getByText('Another source title',{exact:true}).waitFor();
+  await comparison.locator('summary').click();
   await review.getByLabel('Title',{exact:true}).fill('My unsaved title');
   await review.getByRole('button',{name:'Fetch metadata',exact:true}).click();
   await review.getByText('New metadata is available',{exact:true}).waitFor();
   assert.equal(await review.getByLabel('Title',{exact:true}).inputValue(),'My unsaved title');
-  assert.equal(await review.getByRole('button',{name:'Approve for sync',exact:true}).isDisabled(),true);
+  assert.equal(await review.getByRole('button',{name:'Apply and sync',exact:true}).isDisabled(),true);
   await review.getByRole('button',{name:'Reload metadata',exact:true}).click();
   assert.equal(await review.getByLabel('Title',{exact:true}).inputValue(),'Updated provider title');
   await review.getByLabel('Title',{exact:true}).fill('Reviewed English title');
-  await review.getByRole('button',{name:'Approve for sync',exact:true}).click();
+  await review.getByRole('button',{name:'Apply and sync',exact:true}).click();
   await review.waitFor({state:'hidden'});
   assert.equal(approvedBody.expectedVersion,2);
   assert.equal(approvedBody.patch.title,'Reviewed English title');
@@ -109,66 +129,22 @@ try{
   assert.equal(approvedBody.candidateId,undefined);
   console.log('Polling preserves unsaved edits, prevents stale approval, and retains originals after an English edit.');
 
-  await page.getByRole('link',{name:'Library',exact:true}).click();
-  await page.getByText('Metadata library',{exact:true}).waitFor();
-  assert.equal(await page.locator('[data-slot="metadata-library"]').evaluate(element=>getComputedStyle(element).display),'flex','Requires the application stylesheet to be processed.');
-  await page.getByRole('button',{name:actor.name,exact:true}).first().click();
-  const details=page.getByRole('dialog');
-  await details.getByRole('heading',{name:actor.name,exact:true}).waitFor();
-  assert.equal(await details.getByRole('link',{name:'English name source',exact:true}).getAttribute('href'),actor.nameProvenance.sourceUrl);
-  await details.getByText(actor.provider+' / '+actor.sourceId,{exact:true}).waitFor();
-  assert.equal(await details.getByText(actor.aliases.join(', '),{exact:true}).isVisible(),false);
-  await details.getByText('Original names and aliases',{exact:true}).click();
-  assert.equal(await details.getByText(actor.aliases.join(', '),{exact:true}).isVisible(),true);
-  await details.getByRole('button',{name:'Approved sample title',exact:true}).click();
-  await details.getByText('Sample Director',{exact:true}).waitFor();
-  await details.getByText('A source description.',{exact:true}).waitFor();
-  const sourceEvidence=details.getByRole('region',{name:'Title and description sources'});
-  await sourceEvidence.locator('summary').filter({hasText:/^Description /}).click();
-  await sourceEvidence.getByText('An English machine-translated synopsis.',{exact:true}).waitFor();
-  await sourceEvidence.getByText('Machine-translated from the source text; review against the original',{exact:true}).waitFor();
-  await details.locator('summary').filter({hasText:/^Full cast \(/}).click();
-  await details.getByText('English name pending',{exact:true}).filter({visible:true}).waitFor();
-  await details.getByText(job.asset_id,{exact:true}).filter({visible:true}).waitFor();
-  await details.getByText('Upload '+job.upload_id,{exact:true}).waitFor();
-  await details.getByRole('button',{name:actor.name,exact:true}).waitFor();
-  await details.getByRole('button',{name:'Trace',exact:true}).click();
-  const trace=page.getByRole('dialog');
-  await trace.getByRole('tab',{name:'Identity & receipts',exact:true}).click();
-  await trace.getByText(job.asset_id,{exact:true}).waitFor();
-  await trace.getByText(job.upload_id,{exact:true}).waitFor();
-  assert.ok(requests.includes('/jobs/'+job.id));
-  await trace.getByRole('button',{name:'Close',exact:true}).click();
-  console.log('Actor to release to exact asset trace follows stable provider and job identities.');
-
-  libraryFailure=true;
-  await page.evaluate(()=>window.dispatchEvent(new Event('flow-refresh')));
-  await page.getByRole('alert').filter({hasText:'Synthetic library refresh outage'}).waitFor();
-  assert.equal(await page.getByRole('region',{name:'Matching releases',exact:true}).isVisible(),true,'Same-path refresh failures preserve known data.');
-  libraryFailure=false;delaySearch=true;
-  await page.getByLabel('Search your library',{exact:true}).fill(original.performers[0]);
-  const searchResponse=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/library'&&new URL(response.url()).searchParams.get('q')===original.performers[0]);
-  await page.getByRole('button',{name:'Search',exact:true}).click();
-  await searchStartedPromise;
-  await page.getByRole('region',{name:'Matching releases',exact:true}).waitFor({state:'hidden'});
-  assert.equal(await page.getByRole('alert').filter({hasText:'Synthetic library refresh outage'}).count(),0,'New resource identity must not inherit the prior error.');
-  assert.equal(typeof releaseSearch,'function');releaseSearch();delaySearch=false;
-  await searchResponse;
-  console.log('Same-path refresh keeps cached data; a new search hides prior data/error until its own response arrives.');
-  await page.getByText('People and collections',{exact:true}).waitFor();
-  await page.screenshot({path:'.runtime/metadata-library.png',fullPage:true});
+  freshReview=true;
+  await page.getByRole('button',{name:'Review',exact:true}).first().click();
+  const fresh=page.getByRole('dialog');
+  assert.equal(await fresh.getByLabel('Title',{exact:true}).inputValue(),'Newer suggested title');
+  assert.equal(await fresh.getByRole('combobox',{name:'Source',exact:true}).innerText(),'javdb / ABC-001');
+  await page.keyboard.press('Escape');freshReview=false;
   await page.setViewportSize({width:390,height:844});
-  await page.waitForTimeout(250);
-  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390);
-  await page.screenshot({path:'.runtime/metadata-library-mobile.png',fullPage:true});
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   allProvidersFailed=true;
   await page.goto(origin+'/?view=metadata');
-  await page.getByRole('button',{name:'Review',exact:true}).click();
+  await page.getByRole('button',{name:'Review',exact:true}).first().click();
   const failedReview=page.getByRole('dialog');
   await failedReview.getByRole('alert').filter({hasText:'Metadata lookup needs attention'}).waitFor();
   await failedReview.getByText('javbus / Provider HTTP 403',{exact:true}).waitFor();
   assert.equal(await failedReview.locator('summary').filter({hasText:'Sources checked'}).count(),0);
   console.log('Partial-source diagnostics start collapsed; all-source failure stays prominent and actionable.');
   assert.deepEqual(errors,[]);
-  console.log('Original aliases search the library, desktop and mobile render without overflow or browser errors.');
+  console.log('Reference-code-first workspace, selected-onlyfetch, manualopt-in, freshnessguards and desktop/mobile review pass.');
 }finally{await browser.close();}

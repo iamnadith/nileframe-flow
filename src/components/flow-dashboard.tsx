@@ -34,7 +34,7 @@ const descriptions:Record<string,string>={
   transfers:'Select source videos and monitor download, upload, and processing.',
   watchers:'Manage discovery schedules and choose when automation runs.',
   metadata:'Review source records and synchronize approved fields.',
-  library:'Search releases, people, studios, and their registered media.',
+  library:'Browse videos and filter by cast, tags, studios, destination, and status.',
   workers:'Connect GitHub accounts and manage runner capacity.',
   connections:'Manage Dashboard authorization and Media Panel access.',
   settings:'Workspace configuration and administrator access.',

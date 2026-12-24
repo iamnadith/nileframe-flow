@@ -37,6 +37,8 @@ async function mock(page){
     else if(path==='/settings')json={dashboard:'https://dashboard.fixture.test',callbackUrl:'https://flow.fixture.test/api/callback'};
     else if(path==='/connections')json=has?{connections:[{id:'fixture-connection',dashboard:'https://dashboard.fixture.test',name:'Synthetic dashboard connection with a long display name',status:'ready'}],panels}:{connections:[],panels:[]};
     else if(path==='/overview')json=has?{counts:[{status:'queued',total:14,bytes:0,uploaded_bytes:0},{status:'running',total:5,bytes:2048,uploaded_bytes:2048},{status:'completed',total:9,bytes:8192,uploaded_bytes:8192}],recent:jobs.slice(0,8),workers:accounts.slice(0,4).map(account=>({id:account.id,login:account.login,repository:account.repository,state:account.state,enabled:account.enabled})),watchers:{total:watchers.length,enabled:watchers.filter(watcher=>watcher.enabled).length}}:{counts:[],recent:[],workers:[],watchers:{total:0,enabled:0}};
+    else if(path==='/metadata/preferences')json={autoFetchNew:false};
+    else if(path==='/library/videos')json={videos:has?assets.map((asset,index)=>({...asset,panelName:'Synthetic Media Panel',referenceCode:'SAMPLE-001',performers:[actor.name],tags:['Drama'],studio:studio.name,releaseYear:2024,updatedAt:1})):[],total:has?assets.length:0,page:1,pageSize:30,facets:{tags:['Drama'],performers:[actor.name],studios:[studio.name],years:['2024'],panels:[{id:'fixture-panel',name:'Synthetic Media Panel'}],statuses:['completed']}};
     else if(path==='/jobs')json={jobs:has?jobs:[]};
     else if(path==='/watchers')json={watchers:has?watchers:[]};
     else if(path==='/github/accounts')json=has?{configured:true,retiring:2,accounts}:{configured:true,retiring:0,accounts:[]};
@@ -63,8 +65,8 @@ try{
     if(view==='overview'){await page.getByRole('region',{name:'Workspace totals'}).waitFor();await page.getByText(mode==='populated'?'Synthetic release 001':'No transfers to show',{exact:mode!=='populated'}).filter({visible:true}).first().waitFor();}
     if(view==='transfers'){await page.getByRole('heading',{name:'Source catalog',exact:true}).waitFor();if(mode==='populated'){await page.getByRole('button',{name:'Load videos',exact:true}).click();await page.getByText('Synthetic release 001',{exact:true}).filter({visible:true}).first().waitFor();}else await page.getByText('No source page loaded',{exact:true}).waitFor();}
     if(view==='watchers')await page.getByText(mode==='populated'?'JableTV latest':'No watchers yet.',{exact:true}).filter({visible:true}).waitFor();
-    if(view==='metadata')await page.getByText(mode==='populated'?'Synthetic release 001':'No transfers yet. Add a reference code to begin metadata review.',{exact:true}).filter({visible:true}).waitFor();
-    if(view==='library')await page.getByText(mode==='populated'?'Synthetic release 001':'No matching library records',{exact:true}).filter({visible:true}).waitFor();
+    if(view==='metadata')await page.getByText(mode==='populated'?'Synthetic release 001':'Your transferred and queued media will appear here.',{exact:true}).filter({visible:true}).waitFor();
+    if(view==='library')await page.getByText(mode==='populated'?'Synthetic release 001':'No matching videos',{exact:true}).filter({visible:true}).waitFor();
     if(view==='workers')await page.getByText(mode==='populated'?'fixture-runner-01':'No GitHub accounts connected.',{exact:true}).filter({visible:true}).first().waitFor();
     if(view==='connections')await page.getByText(mode==='populated'?'Synthetic Media Panel':'No connected dashboard',{exact:true}).filter({visible:true}).waitFor();
     if(view==='settings')await page.getByText('Connectivity',{exact:true}).waitFor();
@@ -79,7 +81,8 @@ try{
     let detail=page.getByRole('dialog');await detail.getByRole('heading',{name:'Release and media assets'}).waitFor();
     await detail.locator('summary').filter({hasText:/^Full cast/}).click();await assertResponsive('library release and full cast',width);
     await page.keyboard.press('Escape');
-    await page.getByRole('button',{name:'Synthetic performer',exact:true}).first().click();
+    await page.getByRole('button',{name:'Synthetic release 001',exact:true}).first().click();
+    await page.getByRole('dialog').getByRole('button',{name:'Synthetic performer',exact:true}).first().click();
     detail=page.getByRole('dialog');await detail.getByRole('heading',{name:'Library identity'}).waitFor();
     await assertResponsive('library identity and linked releases',width);
     await page.keyboard.press('Escape');

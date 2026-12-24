@@ -57,6 +57,11 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const settings=await expect(await call('/settings'),200);assert.equal(settings.dashboard,env.NILEFRAME_DASHBOARD_URL);assert.equal(settings.configuredByEnvironment,true);assert.equal(settings.clientId,'');
     await expect(await app.request(env.PUBLIC_ORIGIN+'/api/jobs',{method:'POST',headers:{cookie,'Content-Type':'application/json'},body:'{}'},env),403);
   });
+  await t.test('initial lookup automation requires explicit opt-in',async()=>{
+    assert.deepEqual(await expect(await call('/metadata/preferences'),200),{autoFetchNew:false});
+    await expect(await call('/metadata/preferences',{autoFetchNew:true},undefined,'PUT'),200);
+    assert.deepEqual(await expect(await call('/metadata/preferences'),200),{autoFetchNew:true});
+  });
   await db.prepare('INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES(?,?,?,?,?,?)').bind('connection',env.NILEFRAME_DASHBOARD_URL!,'sample-subject','Sample account',await seal(env,{access_token:'sample-access',refresh_token:'sample-refresh'},'connection:connection'),now()+3600).run();
   await db.prepare('INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES(?,?,?,?,?,?)').bind('panel','connection','Sample panel','https://panel.example.test',crypto.randomUUID(),'admin').run();
   await db.prepare('INSERT INTO accounts(id,login,token,updated_at) VALUES(?,?,?,?)').bind('account','sample-github','not-a-real-token',now()).run();
@@ -411,10 +416,14 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const rescued=(await expect(await call('/jobs',{...input,referenceCode:'FIX-101'}),201)).job;
     assert.equal(rescued.id,original.id);assert.equal(rescued.asset_id,original.asset_id);assert.equal(rescued.upload_id,original.upload_id);
     await db.prepare("UPDATE metadata_tasks SET status='no_match' WHERE job_id<>?").bind(original.id).run();
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(original.id).first('status'),'not_requested');
+    await expect(await call('/jobs/'+original.id+'/metadata/enrich',{}),200);
     const old=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
     assert.equal(old.jobId,original.id);assert.equal(old.referenceCode,'FIX-101');
     const repaired=await expect(await call('/jobs/'+original.id+'/reference-code',{referenceCode:'FIX-102',expectedVersion:rescued.metadata_version}),200);
     await expect(await call('/worker/metadata/'+old.id+'/result',{claimToken:old.claimToken,candidates:[],errors:[]},workerToken),409);
+    assert.equal((await expect(await call('/worker/metadata/claim',{},workerToken),200)).task,null);
+    await expect(await call('/jobs/'+original.id+'/metadata/enrich',{}),200);
     const task=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
     assert.equal(task.referenceCode,'FIX-102');
     await expect(await call('/worker/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[],errors:[{provider:'javbus',error:'Provider page unavailable'}]},workerToken),200);
@@ -423,6 +432,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/jobs/'+original.id+'/metadata/enrich',{}),200);
     assert.equal((await expect(await call('/jobs/'+original.id+'/metadata'),200)).job.metadata_status,'pending');
     const retry=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    await db.prepare('UPDATE metadata_tasks SET require_review=0 WHERE id=?').bind(retry.id).run(); // Explicit automatic-refresh fixture.
     const proof={claimToken:retry.claimToken,candidates:[{provider:'fixture',referenceCode:'FIX-102',patch:{referenceCode:'FIX-102',title:'Verified fixture',studio:'Example studio',performers:['Example performer'],tags:['Example tag']},provenance:{}}]};
     await expect(await call('/worker/metadata/'+retry.id+'/result',proof,workerToken),200);
     const review=await expect(await call('/jobs/'+original.id+'/metadata'),200);
@@ -451,6 +461,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal(await db.prepare("SELECT count(*) AS n FROM events WHERE job_id=? AND kind='metadata_auto_approved'").bind(job.id).first('n'),1);
     await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
     const refreshTask=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    await db.prepare('UPDATE metadata_tasks SET require_review=0 WHERE id=?').bind(refreshTask.id).run(); // Explicit automatic-refresh fixture.
     const newer={...candidate,provider:'multi-source',patch:{...patch,studio:'Verified English studio'},provenance:{...provenance,studio:{...provenance.studio,provider:'r18dev',sourceUrl:'https://r18.dev/videos/vod/movies/detail/-/combined=fixture/json'}}};
     const refreshed=await expect(await call('/worker/metadata/'+refreshTask.id+'/result',{claimToken:refreshTask.claimToken,candidates:[newer]},workerToken),200);
     assert.equal(refreshed.autoApproved,true);
@@ -459,6 +470,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal(JSON.parse(current.metadata).patch.studio,'Verified English studio');
     await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
     const partialTask=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    await db.prepare('UPDATE metadata_tasks SET require_review=0 WHERE id=?').bind(partialTask.id).run(); // Explicit automatic-refresh fixture.
     const partial={...candidate,patch:{referenceCode:'AUTO-001',title:'AUTO-001',tags:['Example tag']},projectData:{completeness:{availableFields:['tags'],missingFields:['title','studio','performers','categories'],englishFields:['tags'],partialEnglishFields:[]},presentation:{language:'en',formatVersion:2,untranslatedFields:['title','studio','performers'],notes:['English title unavailable','A verified English provider title is unavailable. Media Panel retains the original source video title.']}}};
     const retained=await expect(await call('/worker/metadata/'+partialTask.id+'/result',{claimToken:partialTask.claimToken,candidates:[partial]},workerToken),200);
     assert.equal(retained.autoApproved,true);
@@ -470,7 +482,22 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.deepEqual(preserved.projectData.completeness.missingFields,[]);
     assert.ok(preserved.projectData.completeness.englishFields.includes('title'));
     assert.equal(preserved.provenance.studio.provider,'r18dev');
-    await expect(await call('/jobs/'+job.id+'/metadata/approve',{expectedVersion:3,patch:{studio:'Manual studio'}}),200);
+    const beforeFetch=await db.prepare('SELECT metadata,metadata_version FROM jobs WHERE id=?').bind(job.id).first<{metadata:string;metadata_version:number}>();
+    await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
+    await db.prepare("UPDATE jobs SET status='paused' WHERE id=?").bind(job.id).run();
+    const manualTask=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    assert.equal(manualTask.jobId,job.id,'Explicit metadata fetch is independent of paused transfers.');
+    const manualResult=await expect(await call('/worker/metadata/'+manualTask.id+'/result',{claimToken:manualTask.claimToken,candidates:[candidate]},workerToken),200);
+    assert.equal(manualResult.autoApproved,undefined);
+    const afterFetch=await db.prepare('SELECT metadata,metadata_version FROM jobs WHERE id=?').bind(job.id).first();
+    assert.deepEqual(afterFetch,beforeFetch,'Fetch must not replace approved automatic metadata before Apply.');
+    const fetchedReview=await expect(await call('/jobs/'+job.id+'/metadata'),200);
+    assert.equal(fetchedReview.task.require_review,1);assert.equal(fetchedReview.task.status,'review');
+    const selected=fetchedReview.candidates.find((item:{status:string;id:string})=>item.status==='review');assert.ok(selected);
+    await expect(await call('/jobs/'+job.id+'/metadata/approve',{candidateId:selected.id,expectedVersion:3,patch:candidate.patch,provenance:candidate.provenance,projectData:candidate.projectData}),200);
+    assert.equal(await db.prepare('SELECT require_review FROM metadata_tasks WHERE id=?').bind(manualTask.id).first('require_review'),0);
+    await db.prepare("UPDATE jobs SET status='queued' WHERE id=?").bind(job.id).run();
+    await expect(await call('/jobs/'+job.id+'/metadata/approve',{expectedVersion:4,patch:{studio:'Manual studio'}}),200);
     await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
     const again=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
     const noOverwrite=await expect(await call('/worker/metadata/'+again.id+'/result',{claimToken:again.claimToken,candidates:[candidate]},workerToken),200);
@@ -495,6 +522,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal((await expect(await call('/worker/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[candidate]},workerToken),200)).autoApproved,true);
     await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
     const retry=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    await db.prepare('UPDATE metadata_tasks SET require_review=0 WHERE id=?').bind(retry.id).run(); // Explicit automatic-refresh fixture.
     const partial={...candidate,patch:{referenceCode:'NATIVE-001',title:'NATIVE-001',tags:['Documentary']}};
     assert.equal((await expect(await call('/worker/metadata/'+retry.id+'/result',{claimToken:retry.claimToken,candidates:[partial]},workerToken),200)).autoApproved,true);
     const record=await db.prepare('SELECT asset_id,upload_id,metadata FROM jobs WHERE id=?').bind(job.id).first<any>();
@@ -504,6 +532,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.deepEqual(metadata.patch.categories,['Documentary']);assert.deepEqual(metadata.projectData.presentation.untranslatedFields.sort(),['performers','title']);
     await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
     const englishTask=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    await db.prepare('UPDATE metadata_tasks SET require_review=0 WHERE id=?').bind(englishTask.id).run(); // Explicit automatic-refresh fixture.
     const englishPatch={referenceCode:'NATIVE-001',title:'Source published English fixture',performers:['Sample Performer'],tags:['Documentary'],categories:['Documentary']};
     const englishSource={...source,provider:'javtrailers',sourceUrl:'https://javtrailers.com/video/fixture00001'};
     const english={provider:'javtrailers',referenceCode:'NATIVE-001',patch:englishPatch,provenance:Object.fromEntries(Object.keys(englishPatch).map(key=>[key,englishSource])),

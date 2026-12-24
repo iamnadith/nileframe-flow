@@ -73,8 +73,12 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
       await expect(await checkpoint({stage:'processing',mediaId:'media-fixture'}),200);
       await expect(await checkpoint({stage:'completed',mediaId:'media-fixture'}),409);
       processorStatus='ready';
+      await db.prepare('UPDATE jobs SET metadata_version=1,metadata_synced_version=-1 WHERE id=?').bind(job.id).run();
+      await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,require_review,created_at) VALUES(?,?,'review',1,?)").bind(crypto.randomUUID(),job.id,now()).run();
       await expect(await checkpoint({stage:'completed',mediaId:'media-fixture'}),200);
       current=await read(job.id);assert.equal(current.status,'completed');assert.equal(current.uploaded_bytes,1000);
+      assert.equal(current.metadata_synced_version,-1,'Authoritative file completion does not apply metadata awaiting review.');
+      await db.prepare('DELETE FROM metadata_tasks WHERE job_id=?').bind(job.id).run();
     }finally{globalThis.fetch=original;}
   });
   await t.test('processing observer verifies identity, preserves metadata work and fences concurrent claims',async()=>{
@@ -92,7 +96,10 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
       await reset();await db.prepare("UPDATE jobs SET status='failed',error='request_failed' WHERE id=?").bind(job.id).run();
       await reconcileProcessing(env);assert.equal((await read(job.id)).status,'completed');
       await reset();await db.prepare('UPDATE jobs SET metadata_version=1 WHERE id=?').bind(job.id).run();
+      await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,require_review,created_at) VALUES(?,?,'review',1,?)").bind(crypto.randomUUID(),job.id,now()).run();
       await reconcileProcessing(env);assert.equal((await read(job.id)).stage,'completed');assert.equal((await read(job.id)).status,'queued');
+      const awaitingReview=await read(job.id);assert.equal(transferGroup(awaitingReview),'completed');assert.equal(isTransferPending(awaitingReview),false);assert.equal(transferProgress(awaitingReview).label,'Media processed');
+      await db.prepare('DELETE FROM metadata_tasks WHERE job_id=?').bind(job.id).run();
       await reset();status='failed';await reconcileProcessing(env);assert.equal((await read(job.id)).status,'failed');
       await reset();status='ready';race=true;await reconcileProcessing(env);assert.equal((await read(job.id)).status,'running');assert.equal((await read(job.id)).stage,'processing');
       race=false;await reset();globalThis.fetch=async()=>{throw Error('Remote unavailable');};

@@ -50,7 +50,8 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
   const active=data.candidates.filter(value=>value.status!=='rejected'&&normalizeReferenceCode(value.reference_code)===normalizeReferenceCode(data.job.reference_code));
   const previous=parsed<RecordData>(data.job.metadata,{});
   const currentFields=Object.keys(previous.patch??{}).filter(field=>field!=='referenceCode');
-  const selected=source??(currentFields.length?'current':active.find(value=>value.status==='approved')?.id??active[0]?.id??'current');
+  const freshReview=data.task?.status==='review'?active.find(value=>value.status!=='rejected'&&value.status!=='approved'):undefined;
+  const selected=source??freshReview?.id??(currentFields.length?'current':active.find(value=>value.status==='approved')?.id??active[0]?.id??'current');
   const match=active.find(value=>value.id===selected);
   const liveRecord=match?parsed<RecordData>(match.data,{}):previous;
   const snapshot=draft??{key:selected+':'+data.job.metadata_version,version:data.job.metadata_version,record:liveRecord,provenance:match?parsed<Record<string,unknown>>(match.provenance,{}):{...previous.provenance}};
@@ -61,7 +62,7 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
   const originals=Object.entries(presentation.original??{}).filter(([,value])=>typeof value==='string'&&value||Array.isArray(value)&&value.length);
   const missing=Array.isArray(presentation.untranslatedFields)?presentation.untranslatedFields.filter(value=>typeof value==='string'):[];
   const excludedTags=Array.isArray(record.projectData?.excludedTags)?[...new Set(record.projectData.excludedTags.flatMap(value=>value&&typeof value==='object'&&'value' in value&&typeof value.value==='string'?[value.value]:[]))]:[];
-  const approved=currentFields.length>0&&['approved','synced','conflict','partial'].includes(data.job.metadata_status);
+  const approved=!freshReview&&currentFields.length>0&&['approved','synced','conflict','partial'].includes(data.job.metadata_status);
   const receipt=parsed<{ignored?:string[];applied?:string[];conflicts?:Record<string,{current?:unknown}>;warnings?:{field?:string;source?:string;reason?:string}[]}>(data.job.metadata_receipt,{});
   const errors=parsed<{provider?:string;error?:string}[]>(data.task?.error,[]);
   const pending=data.task?.status==='queued'||data.task?.status==='running';
@@ -70,7 +71,7 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
     try{
       if(normalizeReferenceCode(code)!==normalizeReferenceCode(data.job.reference_code))
         await api('/jobs/'+job.id+'/reference-code',{referenceCode:code.trim(),expectedVersion:data.job.metadata_version});
-      else await api(path+'/enrich',{});
+      await api(path+'/enrich',{});
       refresh();
     }catch(error){setFailure(error instanceof Error?error.message:'Metadata lookup failed');}
     finally{setSaving(false);}
@@ -106,12 +107,12 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
     return <Field key={key} className={key==='title'?'sm:col-span-2':undefined}><FieldLabel htmlFor={props.id}>{label}</FieldLabel>{['caption','semanticDescription','performers','title'].includes(key)?<Textarea {...props} rows={key==='title'?2:3} maxLength={key==='performers'?128*82:key==='title'?255:1000}/>:<Input {...props} maxLength={key==='studio'?255:1000}/>}</Field>;
   }
   return <>
-    <div className="flex flex-wrap items-center gap-2"><Status value={data.job.metadata_status}/>{data.task&&<span className="text-xs text-muted-foreground">Lookup / {data.task.status}</span>}{presentation.language==='en'&&<Badge variant="outline"><Languages data-icon="inline-start"/>English</Badge>}<span className="ml-auto text-xs tabular-nums text-muted-foreground">Version {data.job.metadata_version}</span></div>
+    <div className="flex flex-wrap items-center gap-2"><Status value={freshReview?'review':data.job.metadata_status}/>{data.task&&<span className="text-xs text-muted-foreground">Lookup / {data.task.status}</span>}{presentation.language==='en'&&<Badge variant="outline"><Languages data-icon="inline-start"/>English</Badge>}</div>
     <form onSubmit={lookup} className="rounded-md border bg-muted/20 p-3"><FieldSet><FieldLegend variant="label">Metadata lookup</FieldLegend><FieldGroup className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end"><Field><FieldLabel htmlFor="metadata-reference">Reference code</FieldLabel><Input id="metadata-reference" value={code} onChange={event=>setCode(event.target.value)} maxLength={255} placeholder="ABC-001 or FC2-PPV-1234567" required/></Field><Button variant="outline" disabled={saving||!code.trim()}>{pending?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<RefreshCw data-icon="inline-start"/>}{code.trim()===data.job.reference_code?'Fetch metadata':'Save code and fetch'}</Button></FieldGroup><FieldDescription>Changing the code clears earlier Flow approvals and requests fresh metadata for this exact asset.</FieldDescription></FieldSet></form>
     {pending&&<p role="status" className="text-sm text-muted-foreground">A GitHub worker will fetch metadata for this reference code. Results appear here automatically.</p>}
     {Array.isArray(errors)&&errors.length>0&&(approved||active.length>0?<details className="rounded-md border px-3 py-2 text-xs text-muted-foreground"><summary className="cursor-pointer font-medium">Sources checked ? Partial availability ({errors.length} unavailable)</summary><div className="mt-2 flex flex-col gap-1"><p>Matching metadata is available below. Unavailable sources do not block review or synchronization.</p>{errors.map((error,index)=><p key={index}>{error.provider||'Provider'} / {error.error||'Lookup failed'}</p>)}</div></details>:<Alert variant="destructive"><AlertTitle>Metadata lookup needs attention</AlertTitle><AlertDescription><p>No matching metadata record is available. Check the reference code and retry the lookup, or enter fields manually.</p>{errors.map((error,index)=><p key={index}>{error.provider||'Provider'} / {error.error||'Lookup failed'}</p>)}</AlertDescription></Alert>)}
     {data.task?.status==='no_match'&&<Alert><AlertTitle>No matching metadata found</AlertTitle><AlertDescription>Check the reference code, retry the lookup, or enter the fields manually.</AlertDescription></Alert>}
-    {(active.length>0||approved)&&<Alert><AlertTitle>{approved?'Metadata approved': 'Metadata is ready for review'}</AlertTitle><AlertDescription>{approved?(job.media_id?'Flow will synchronize the approved fields to this exact media record.':'The metadata is approved. Synchronization waits for this asset to be registered by Media Panel.'):'Check the provider fields below and choose Approve for sync to send them to this media record.'}{approved&&job.error==='panel_approval_required'&&<p>Transfer is waiting for panel upload access. Approve access from Transfers or Connections to continue.</p>}</AlertDescription></Alert>}
+    {(active.length>0||approved)&&<Alert><AlertTitle>{approved?'Metadata approved': 'Metadata is ready for review'}</AlertTitle><AlertDescription>{approved?(job.media_id?'Flow will synchronize the approved fields to this exact media record.':'The metadata is approved. Synchronization waits for this asset to be registered by Media Panel.'):'Check the provider fields below and choose Apply and sync to send them to this media record.'}{approved&&job.error==='panel_approval_required'&&<p>Transfer is waiting for panel upload access. Approve access from Transfers or Connections to continue.</p>}</AlertDescription></Alert>}
     {presentation.language!=='en'&&currentFields.length>0&&<Alert><AlertTitle>English metadata refresh available</AlertTitle><AlertDescription>This record predates English metadata support. Fetch metadata again to request English provider fields. Original names stay available for reference.</AlertDescription></Alert>}
     {presentation.language==='en'&&missing.length>0&&<Alert><AlertTitle>Some English fields are unavailable</AlertTitle><AlertDescription><p>{missing.map(field=>metadataLabels[field]??field).join(', ')}. Flow keeps accurate original source values when a verified English value is unavailable. The video title and reference code stay separate.</p><p>Actor and studio names use verified provider aliases when available.</p></AlertDescription></Alert>}
     {unavailable.length>0&&<Alert><AlertTitle>Some metadata is unavailable</AlertTitle><AlertDescription>{unavailable.map(field=>metadataLabels[field]??field).join(', ')}. The checked sources have not supplied these fields.</AlertDescription></Alert>}
@@ -122,6 +123,7 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
     {Object.entries(receipt.conflicts||{}).map(([key,value])=><p className="text-sm text-destructive" key={key}>Panel edit preserved for {key} / {JSON.stringify(value.current)}</p>)}
     {failure&&<Alert variant="destructive"><AlertTitle>Metadata update failed</AlertTitle><AlertDescription>{failure}</AlertDescription></Alert>}
     {draft&&snapshot.version!==data.job.metadata_version&&<Alert><AlertTitle>New metadata is available</AlertTitle><AlertDescription>Your unsaved edits are preserved. Reload the current record before approving a newer version.<Button type="button" size="sm" variant="outline" onClick={()=>setDraft(null)}>Reload metadata</Button></AlertDescription></Alert>}
+    <SourceComparison record={record}/>
     <ReviewFacts projectData={record.projectData} patch={record.patch}/>
     {job.error==='dashboard_authorization_required'&&<p className="text-sm text-muted-foreground">Synchronization is waiting for the Dashboard connection. Reconnect the account in Connections; saved Media Panel approval is retained.</p>}
     {excludedTags.length>0&&<details className="rounded-md border p-3 text-xs text-muted-foreground"><summary className="cursor-pointer font-medium text-foreground">Excluded source labels ({excludedTags.length})</summary><p className="mt-2">Technical formats and retail labels are excluded from automatic tags. Original source values remain available for review.</p><p className="mt-2 break-words">{excludedTags.slice(0,80).join(', ')}</p></details>}
@@ -132,7 +134,7 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
         <FieldSet className="border-t pt-4"><FieldLegend variant="label">Cast and tags</FieldLegend><FieldDescription>Separate list values with commas. Every credited performer remains available in the full cast below.</FieldDescription><FieldGroup>{fields.filter(([key])=>['performers','tags'].includes(key)).map(([key,label])=>editField(key,label))}</FieldGroup></FieldSet>
         <FieldSet className="border-t pt-4"><FieldLegend variant="label">Source text</FieldLegend><FieldGroup>{fields.filter(([key])=>['caption','semanticDescription'].includes(key)).map(([key,label])=>editField(key,label))}</FieldGroup></FieldSet>
       </FieldGroup>
-      <DialogFooter className="mt-5 border-t pt-4"><Button asChild variant="outline"><a href={'/?view=library&q='+encodeURIComponent(data.job.reference_code)}><BookOpen data-icon="inline-start"/>View in library</a></Button><Button disabled={saving||selected!=='current'&&!match||snapshot.version!==data.job.metadata_version}>{saving&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}Approve for sync</Button></DialogFooter>
+      <DialogFooter className="mt-5 border-t pt-4"><Button asChild variant="outline"><a href={'/?view=library&q='+encodeURIComponent(data.job.reference_code)}><BookOpen data-icon="inline-start"/>View in library</a></Button><Button disabled={saving||selected!=='current'&&!match||snapshot.version!==data.job.metadata_version}>{saving&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}Apply and sync</Button></DialogFooter>
     </form>
     <MetadataCast projectData={record.projectData}/>
     <MetadataTextSources projectData={record.projectData}/>
@@ -141,9 +143,20 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
   </>;
 }
 
+function SourceComparison({record}:{record:RecordData}){
+  const raw=record.projectData?.originals;
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return null;
+  const sources=Object.entries(raw).filter(([,value])=>value&&typeof value==='object'&&!Array.isArray(value)).slice(0,20);
+  const valueText=(value:unknown)=>typeof value==='string'||typeof value==='number'?String(value):Array.isArray(value)?value.filter(item=>typeof item==='string').join(', '):'';
+  const fields=['title','semanticDescription','performers','studio','tags','director','series','label','releaseDate'].filter(field=>sources.some(([,values])=>valueText((values as Record<string,unknown>)[field])));
+  if(!fields.length)return null;
+  return <details className="rounded-md border p-3"><summary className="cursor-pointer text-sm font-medium">Compare source values ({sources.length} platforms)</summary><p className="mt-2 text-xs text-muted-foreground">Compare the proposed English fields with the original provider values. Source agreement is evidence, not a guarantee; unavailable or conflicting values remain for review.</p><div className="mt-3 flex flex-col gap-4">{fields.map(field=><section key={field} className="flex min-w-0 flex-col gap-2"><h4 className="text-xs font-medium">{metadataLabels[field]??field}</h4><p className="break-words text-sm"><span className="text-xs text-muted-foreground">Proposed: </span>{valueText(record.patch?.[field]??record.projectData?.[field])||'Not selected'}</p><dl className="flex flex-col gap-1">{sources.flatMap(([provider,values])=>{const text=valueText((values as Record<string,unknown>)[field]);return text?[<div key={provider} className="grid min-w-0 gap-1 text-xs sm:grid-cols-[7rem_minmax(0,1fr)]"><dt className="text-muted-foreground">{provider}</dt><dd className="break-words">{text.slice(0,3000)}</dd></div>]:[];})}</dl></section>)}</div></details>;
+}
+
 function ReviewFacts({projectData,patch}:{projectData?:Record<string,unknown>;patch?:Record<string,unknown>}){
   const project=projectData??{};
-  const facts=[['Director',project.director],['Series',project.series],['Label',project.label],['Release date',project.releaseDate],['Runtime',project.durationMinutes??project.duration??project.runtime],['Studio',patch?.studio??project.studio]];
+  const facts=[['Director',project.director],['Series',project.series],['Label',project.label],['Release date',project.releaseDate],['Runtime',project.durationMinutes??project.duration??project.runtime],['Studio',patch?.studio??project.studio]].filter(([,value])=>typeof value==='number'||typeof value==='string'&&!!value.trim());
+  if(!facts.length)return null;
   return <section className="flex flex-col gap-2" aria-label="Source release facts"><h3 className="text-xs font-medium text-muted-foreground">Source release facts</h3><dl className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-md border p-3 sm:grid-cols-3">{facts.map(([label,value])=>{const supplied=typeof value==='string'&&!!value||typeof value==='number';return <div key={String(label)} className="min-w-0"><dt className="text-xs text-muted-foreground">{String(label)}</dt><dd className="mt-1 break-words text-sm">{supplied?String(value):<span className="text-muted-foreground">Unavailable</span>}{label==='Runtime'&&typeof value==='number'?' minutes':''}</dd></div>;})}</dl></section>;
 }
 

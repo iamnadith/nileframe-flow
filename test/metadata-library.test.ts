@@ -50,6 +50,22 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     {kind:'tag',provider:'javdb',sourceId:'tag-1',name:'Example Tag',sourceUrl:'https://javdb.com/tags/tag-1'},
   ]}};
   const first=await job('abc_001',modern);
+  await t.test('canonical approved tags reuse one identity across providers without merging people',async()=>{
+    const make=(provider:string,name:string)=>({automatic:true,patch:{title:'Canonical tags',tags:[name,'4K','Exclusive Distribution']},projectData:{entities:[{kind:'tag',provider,sourceId:'source-tag',name,sourceUrl:provider==='javdb'?'https://javdb.com/tags/source-tag':'https://www.javbus.com/genre/source-tag'},{kind:'tag',provider:'javdb',sourceId:'format',name:'4K'}],original:{tags:['4K']}}});
+    const a=await job('TAGS-001',make('javdb','Shared - Genre')),b=await job('TAGS-002',make('javbus','  SHARED-genre  '));
+    await Promise.all([indexMetadata(env,a.id),indexMetadata(env,b.id)]);
+    const one=await get('/library/movies/TAGS-001'),two=await get('/library/movies/TAGS-002');
+    const tags=(value:{entities:{id:string;kind:string;provider:string}[]})=>value.entities.filter(entity=>entity.kind==='tag');
+    assert.equal(tags(one).length,1);assert.equal(tags(two).length,1);assert.equal(tags(one)[0].id,tags(two)[0].id);assert.equal(tags(one)[0].provider,'flow');
+    assert.deepEqual(one.movie.patch.tags,['Shared - Genre']);assert.equal(one.movie.projectData.tagSources[0].provider,'javdb');assert.equal(two.movie.projectData.tagSources[0].provider,'javbus');
+    const manual=await job('TAGS-003',{automatic:false,patch:{title:'Manual tags',tags:['4K','Shared / Genre','Shared-Genre']}});
+    await indexMetadata(env,manual.id);const three=await get('/library/movies/TAGS-003');
+    assert.equal(tags(three).length,3);assert.ok(three.entities.some((entity:{name:string})=>entity.name==='4K'));
+    await db.prepare("UPDATE library_assets SET signature='library-v2:legacy' WHERE job_id=?").bind(a.id).run();
+    const backfill=await indexPendingMetadata(env,100);assert.ok(backfill.indexed>0);
+    const signature=await db.prepare('SELECT signature FROM library_assets WHERE job_id=?').bind(a.id).first<string>('signature');assert.match(signature!,/^library-v3:/);
+  });
+
   await t.test('English source and translation evidence is separate from original text and rejects untrusted links',async()=>{
     const proof={provider:'javdatabase',sourceUrl:'https://www.javdatabase.com/movies/TEXT-001/',referenceCode:'TEXT-001',fetchedAt:new Date().toISOString()};
     const entry=await job('TEXT-001',{patch:{title:'Actual English title'},projectData:{presentation:{language:'en',formatVersion:6},textSources:[

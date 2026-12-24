@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import { destination } from './connections';
+import {queueInitialMetadata} from './metadata-preferences';
 import { appendEvent,checkpointInput,jobInput,updateReferenceCode } from './jobs';
 import {referenceCode} from '../lib/reference-code';
 import { boundedJson,externalJson,now } from './security';
@@ -72,7 +73,7 @@ uploadRoutes.post('/uploads',async c=>{
     .bind(id,crypto.randomUUID(),uploadId,input.sha256,input.title,input.referenceCode,input.panelId,input.size,input.sha256,JSON.stringify(spec),now(),now(),now()).first<FileJob>();
   if(!job)throw new HTTPException(409,{message:'This file already exists on this destination. Check Transfers or resume with the original title and code.'});
   await appendEvent(c.env,job.id,'uploading',{generation:job.generation,sha256:job.sha256},'file:'+job.id+':'+job.generation);
-  if(job.reference_code)await c.env.DB.prepare('INSERT INTO metadata_tasks(id,job_id,created_at) VALUES(?,?,?) ON CONFLICT(job_id) DO NOTHING').bind(crypto.randomUUID(),job.id,now()).run();
+  if(job.reference_code)await queueInitialMetadata(c.env,job.id);
   const receipt=await send(c.env,job,'',{workId:job.id,assetId:job.asset_id,generation:job.generation,sha256:job.sha256,upload:JSON.parse(job.upload_input)});
   return c.json({id:job.id,generation:job.generation,status:receipt.status,assets:receipt.assets,partChecksum:receipt.partChecksum});
 });
