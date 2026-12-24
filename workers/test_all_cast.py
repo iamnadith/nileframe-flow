@@ -10,6 +10,23 @@ spec=importlib.util.spec_from_file_location('cast_runner',Path(__file__).with_na
 runner=importlib.util.module_from_spec(spec);spec.loader.exec_module(runner)
 
 class AllCast(unittest.TestCase):
+    def test_verified_profile_aliases_join_one_exact_source_identity(self):
+        proof={'provider':'r18dev','referenceCode':'ABC-001','sourceUrl':'https://example.test/work','fetchedAt':'2026-12-24T00:00:00Z'}
+        source={'provider':'r18dev','referenceCode':'ABC-001','patch':{'performers':['Credited Name']},'provenance':{'performers':proof},'projectData':{'entities':[{'kind':'performer','provider':'r18dev','sourceId':'101','name':'Credited Name','originalName':'Original Credit','aliases':[]}]}}
+        other={'provider':'javdb','referenceCode':'ABC-001','patch':{'performers':['Alternate Credit']},'provenance':{'performers':{**proof,'provider':'javdb'}},'projectData':{'entities':[{'kind':'performer','provider':'javdb','sourceId':'actor-one','name':'Alternate Credit','originalName':'Alternate Credit','aliases':[]}],
+          'performerLookups':[{'provider':'releaseindex','status':'verified','originalName':'Alternate Credit','name':'Profile Name','aliases':['Alias '+str(i) for i in range(40)]+['Credited Name'],'sourceId':'/performer/one','sourceUrl':'https://releaseindex.app/performer/one','fetchedAt':proof['fetchedAt']}]}}
+        result=runner.english_metadata('ABC-001',[source,other])
+        self.assertEqual(len(result['projectData']['cast']),1)
+        self.assertEqual(len(result['patch']['performers']),1)
+        self.assertIn('Profile Name',result['projectData']['cast'][0]['aliases'])
+        self.assertTrue(all(len(entity.get('aliases',[]))<=30 for entity in result['projectData']['entities']))
+
+    def test_verified_profile_aliases_cannot_merge_two_distinct_source_ids(self):
+        entities={('performer','r18dev',str(i)):{'kind':'performer','provider':'r18dev','sourceId':str(i),'name':'Name '+str(i),'originalName':'Credit '+str(i),'aliases':[]} for i in [1,2]}
+        entities[('performer','javdb','profile')]={'kind':'performer','provider':'javdb','sourceId':'profile','name':'Profile Name','originalName':'Other Credit','aliases':['Name 1','Name 2'],'identityEvidence':'profile'}
+        cast,_=runner.complete_cast([],entities,set())
+        self.assertEqual(len(cast),3)
+
     HTML='''<span class="avc-workhead__hinban">ABC-001</span><section class="avc-cast">
       <div class="avc-cast__col"><span class="avc-cast__label">女優</span><a class="avc-ptile" href="/actress/lead/"><span class="avc-star__n">88</span><span class="avc-name__base">女優名</span><span class="avc-ptile__meta">999作品</span></a></div>
       <div class="avc-cast__col"><span class="avc-cast__label">男優</span><a class="avc-ptile" href="/actor/support/"><span class="avc-name__base">男優名</span><span class="avc-name__alias">旧名</span></a></div></section>

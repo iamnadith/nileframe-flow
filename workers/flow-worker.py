@@ -1042,6 +1042,8 @@ def complete_cast(candidates, entities, ambiguous_names):
                 if isinstance(value,str) and value.strip():native_ids.setdefault(name_key(value),set()).add(identity)
     for entity in performers:
         native=entity.get('originalName') or entity['name'];ids=native_ids.get(name_key(native),set())
+        if entity.get('identityEvidence')=='profile':
+            ids=set().union(*(native_ids.get(name_key(value),set()) for value in [native,entity['name'],*entity.get('aliases',[])] if isinstance(value,str)))
         if entity.get('identityEvidence')=='profile' and len(ids)==1:
             for value in [entity['name'],*entity.get('aliases',[])]:
                 if isinstance(value,str) and value.strip():native_ids.setdefault(name_key(value),set()).update(ids)
@@ -1259,7 +1261,8 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
         if name:
             lookup=next(item for item in profile_lookups if item.get('status')=='verified' and item.get('originalName')==(entity.get('originalName') or entity.get('name')) and item.get('name')==name)
             proof={key:lookup[key] for key in ['provider','sourceId','sourceUrl','fetchedAt'] if key in lookup}
-            entities[identity]={**entity,'name':name,'nameProvenance':proof,'aliases':list(dict.fromkeys([*entity.get('aliases',[]),entity['name'],entity.get('originalName','')]))[:30]}
+            entities[identity]={**entity,'name':name,'nameProvenance':proof,'identityEvidence':'profile',
+                                'aliases':list(dict.fromkeys([*entity.get('aliases',[]),entity['name'],entity.get('originalName',''),*lookup.get('aliases',[])]))[:80]}
     cast,cast_ambiguous=complete_cast(candidates,entities,ambiguous_profiles)
     if any(person.get('identityVerified') for person in cast):
         unmatched=[person for person in cast if not person.get('identityVerified')]
@@ -1398,7 +1401,9 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
                                       'selectedForSync':field in patch} for field in ['title','semanticDescription','caption']}
     presentation={'language':'en','formatVersion':7,'originalLanguage':language,'original':original,
                   'untranslatedFields':sorted(untranslated),'translatedFields':sorted(translated),'notes':notes}
-    indexed_entities=sorted(entities.values(),key=lambda entity:entity['kind']!='performer')
+    # Full verified alias evidence remains in cast/profile audit records. The
+    # normalized Library entity contract permits thirty indexed aliases.
+    indexed_entities=sorted(({**entity,'aliases':entity.get('aliases',[])[:30]} for entity in entities.values()),key=lambda entity:entity['kind']!='performer')
     if len(indexed_entities)>1024:notes.append('Some non-cast provider entities exceeded the index limit. All source records remain available.')
     return {'provider':'multi-source','referenceCode':code.upper(),'patch':patch,'provenance':provenance,
             'projectData':{**extras,'tagPolicyVersion':1,**({'sourceTitle':bounded_text(source_title,255)} if isinstance(source_title,str) and source_title.strip() else {}),'fieldProvenance':extra_proof,'original':original,'originals':originals,'providerData':provider_data,'presentation':presentation,'entities':indexed_entities[:1024],
