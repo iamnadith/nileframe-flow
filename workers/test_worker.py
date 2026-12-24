@@ -1354,6 +1354,48 @@ class FiniteLifecycle(unittest.TestCase):
 class ProbeDiagnostics(unittest.TestCase):
     secret = 'NEVER_LOG_THIS_CREDENTIAL'
 
+    def test_startup_read_recovers_from_transient_failures_without_replaying_mutations(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test',self.secret,root,max_seconds=300)
+            failures=[runner.RemoteError(503,'private',self.secret),urllib.error.URLError(self.secret),runner.RemoteError(429,'private',self.secret)]
+            with patch.object(worker,'api',side_effect=[*failures,{'hasWork':True}]) as api,patch.object(worker.stop,'wait',return_value=False) as wait,redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(worker.initial_state(),{'hasWork':True})
+            self.assertEqual(api.call_args_list,[unittest.mock.call('/work-state')]*4)
+            self.assertEqual([call.args[0] for call in wait.call_args_list],[2,4,8])
+            self.assertIsNone(worker.claim_retry_deadline)
+            self.assertNotIn(self.secret,errors.getvalue())
+
+    def test_startup_authorization_failures_never_retry(self):
+        with TemporaryDirectory() as root:
+            for status in (401,403,409):
+                with self.subTest(status=status):
+                    worker=runner.Worker('https://flow.example.test',self.secret,root,max_seconds=300)
+                    with patch.object(worker,'api',side_effect=runner.RemoteError(status,'private',self.secret)) as api,patch.object(worker.stop,'wait') as wait:
+                        with self.assertRaises(runner.RemoteError):worker.initial_state()
+                    self.assertEqual(api.call_count,1);wait.assert_not_called()
+                    self.assertIsNone(worker.claim_retry_deadline)
+
+    def test_startup_outage_is_bounded_and_preserves_prior_deadline(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test',self.secret,root,max_seconds=300)
+            worker.claim_retry_deadline=123
+            with patch.object(worker,'api',side_effect=runner.RemoteError(503,'private',self.secret)) as api,patch.object(worker.stop,'wait',return_value=False),redirect_stderr(io.StringIO()):
+                with self.assertRaises(runner.RemoteError):worker.initial_state()
+            self.assertEqual(api.call_count,5)
+            self.assertEqual(worker.claim_retry_deadline,123)
+
+    def test_startup_recovery_obeys_runner_budget_and_stop(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test',self.secret,root,max_seconds=300)
+            with patch.object(worker,'api',side_effect=runner.RemoteError(503,'private',self.secret)) as api,patch.object(worker.stop,'wait',return_value=True),redirect_stderr(io.StringIO()):
+                with self.assertRaises(InterruptedError):worker.initial_state()
+            self.assertEqual(api.call_count,1)
+            worker.deadline=runner.time.monotonic()+40
+            with patch.object(runner,'json_request') as request,patch.object(worker.stop,'wait') as wait:
+                with self.assertRaises(TimeoutError):worker.initial_state()
+                request.assert_not_called();wait.assert_not_called()
+            self.assertIsNone(worker.claim_retry_deadline)
+
     def environment(self, root, **extra):
         return {'FLOW_URL': 'https://flow.example.test', 'FLOW_ACCOUNT_ID': 'fixture-account',
                 'FLOW_DOWNLOAD_DIR': root, 'ACTIONS_ID_TOKEN_REQUEST_URL': 'https://github.example.test/id?secret=' + self.secret,
@@ -1413,9 +1455,9 @@ class ProbeDiagnostics(unittest.TestCase):
                         path=url.rsplit('/',1)[-1];calls.append(path)
                         if path=='work-state':raise runner.RemoteError(503,'private',self.secret)
                         return {'retired':True}
-                    with patch.dict(os.environ,self.environment(root,FLOW_WORKER_TOKEN=self.secret),clear=True),patch.object(runner.sys,'argv',['flow-worker.py','--probe' if probe else '--once']),patch.object(runner,'json_request',side_effect=response),redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()) as errors:
+                    with patch.dict(os.environ,self.environment(root,FLOW_WORKER_TOKEN=self.secret),clear=True),patch.object(runner.sys,'argv',['flow-worker.py','--probe' if probe else '--once']),patch.object(runner,'json_request',side_effect=response),patch.object(runner.threading.Event,'wait',return_value=False),redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()) as errors:
                         self.assertEqual(runner.entrypoint(),1)
-                    self.assertEqual(calls,['work-state'] if probe else ['work-state','retire'])
+                    self.assertEqual(calls,['work-state']*5+([] if probe else ['retire']))
                     self.assertNotIn(self.secret,errors.getvalue())
 
     def test_retirement_failure_does_not_turn_a_completed_run_into_failure(self):

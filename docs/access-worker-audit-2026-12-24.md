@@ -1,4 +1,4 @@
-﻿# Access and GitHub worker recovery audit — 2026-12-24
+# Access and GitHub worker recovery audit — 2026-12-24
 
 ## Changes
 
@@ -26,3 +26,9 @@ A fresh public-source ROE-503 lookup produces format 7, Minami Nakajima and Hanj
 ## Release verification boundary
 
 After publication verify health release `metadata-v7-access-recovery`, migrations 0017/0018, account provisioning/Actions runs, and exact-identity metadata receipts for all three records. If the older token is invalid and has no refresh grant, one successful authorization after deployment is required. Code publication alone does not prove a live callback, worker dispatch or completed metadata synchronization.
+
+## Post-publication verification and startup follow-up
+
+Commit 3051cb6 was pushed and observed live: health returns metadata-v7-access-recovery with database ready; migrations 0017 and 0018 are applied. Homepage returns HTTP 200 and anonymous jobs requests return HTTP 401. Existing panel consent remains approved and unrevoked. The enabled nadithpro account now correctly reports reconnect for its invalid older authorization; no newer successful callback has been stored. Its new worker runs and the three queued metadata updates remain blocked by that interactive authorization.
+
+Historical Actions run 51385709099 failed during the first queue-state GET with HTTP 503. The follow-up adds bounded retries only to that read-only startup check (up to five attempts, within 120 seconds and the runner deadline). It does not replay mutations, stops on cancellation, and does not retry authorization failures. All 136 Python tests pass, including outage recovery, bounded exhaustion, stop/deadline handling, safe diagnostics and one final retirement after startup failure. The initial global Python run lacked the project's installed dependencies; verification was rerun using the existing UAV-Downloader virtual environment. The former single-attempt lifecycle assertion was updated for bounded retry and mocked waits. No provider parser behavior was changed by this follow-up.

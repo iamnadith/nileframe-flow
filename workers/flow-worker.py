@@ -1548,6 +1548,26 @@ class Worker:
             error.operation=error.operation or operation
             raise
 
+    def initial_state(self):
+        # Only this read-only startup check is replayed. Never blindly retry a
+        # claim or transfer mutation after an ambiguous response.
+        previous = self.claim_retry_deadline
+        self.claim_retry_deadline = min(self.deadline - 45, time.monotonic() + 120)
+        try:
+            for attempt in range(5):
+                try:
+                    return self.api('/work-state')
+                except Exception as error:
+                    retryable = isinstance(error, (OSError, urllib.error.URLError)) or isinstance(error, RemoteError) and (error.status == 429 or error.status >= 500)
+                    remaining = self.claim_retry_deadline - time.monotonic()
+                    if not retryable or attempt == 4 or remaining <= 0:
+                        raise
+                    print('Flow startup check temporarily unavailable; retrying.', file=sys.stderr, flush=True)
+                    if self.stop.wait(min(2 ** (attempt + 1), remaining)):
+                        raise InterruptedError('Worker stopped during startup recovery') from None
+        finally:
+            self.claim_retry_deadline = previous
+
     def binding(self, job):
         return {'claimToken': job['claimToken'], 'generation': job['generation']}
 
@@ -2005,7 +2025,7 @@ def main():
                     allow_loopback=os.environ.get('FLOW_SAMPLE_MODE') == '1', max_seconds=int(os.environ.get('FLOW_MAX_SECONDS', '2700')))
     probe = '--probe' in sys.argv
     try:
-        state = worker.api('/work-state')
+        state = worker.initial_state()
         if state.get('purpose') in {'browse', 'transfer'}:
             worker.purpose = state['purpose']
         if type(state.get('idleSeconds')) is int and state['idleSeconds'] > 0:
