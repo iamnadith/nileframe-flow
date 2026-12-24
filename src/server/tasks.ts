@@ -8,6 +8,7 @@ import { boundedJson, digest, now, random, externalJson } from './security';
 import type { ContextEnv } from './types';
 import {indexMetadata} from './metadata-library';
 import {mappedGroups,assertGroupMapping,customGroupAssignmentsInput} from './panel-groups';
+import {metadataRetryAt,metadataRetryLimit} from './metadata-policy';
 
 const list=z.array(z.string().trim().min(1).max(80)).max(24);
 const performers=z.array(z.string().trim().min(1).max(80)).max(128);
@@ -49,6 +50,7 @@ function preserveVerifiedEnglish(incoming:z.infer<typeof candidate>,saved:string
   if(!parsed.success||!verifiedCandidate(parsed.data,referenceCode))return incoming;
   const prior=parsed.data,display=prior.projectData.presentation as Record<string,unknown>;
   const nextDisplay=incoming.projectData.presentation as Record<string,unknown>;
+  if(Number(prior.projectData.tagPolicyVersion??0)>Number(incoming.projectData.tagPolicyVersion??0))return prior;
   // Old finite runners can finish after an installation upgrade. Their legacy
   // record must not replace a verified full-cast record from the newer pipeline.
   if(Number(display.formatVersion)>=4&&Number(nextDisplay.formatVersion)<Math.min(7,Number(display.formatVersion)))return prior;
@@ -114,10 +116,12 @@ function preserveVerifiedEnglish(incoming:z.infer<typeof candidate>,saved:string
     }
   }
   const mergedProject={...prior.projectData,...incoming.projectData};
+  mergedProject.translationPending=(Array.isArray(incoming.projectData.translationPending)?incoming.projectData.translationPending:[])
+    .filter(field=>typeof field==='string'&&(!kept.has(field)||missing.has(field)));
   if(repairingExcerpt)delete mergedProject.titleDisplay;
   return candidate.parse({...incoming,provider:'multi-source',patch,provenance:proof,projectData:{...mergedProject,
     ...(summary?{completeness:summary}:{}),entities:[...entities.values()].slice(0,1024),presentation:{...nextDisplay,untranslatedFields:[...missing],
-      notes:(Array.isArray(nextDisplay.notes)?nextDisplay.notes:[]).filter(note=>typeof note==='string'&&(!kept.has('title')||!/(?:English.*title.*unavailable|retains the original source video title)/i.test(note)))}}});
+      notes:(Array.isArray(nextDisplay.notes)?nextDisplay.notes:[]).filter(note=>typeof note==='string'&&(!kept.has('title')||!/(?:English.*title.*unavailable|retains the original source video title)/i.test(note))&&(!kept.has('semanticDescription')||!/^English semanticDescription is pending/i.test(note)))}}});
 }
 export const metadataRoutes=new Hono<ContextEnv>();
 metadataRoutes.post('/jobs/:id/reference-code',async c=>{
@@ -164,8 +168,8 @@ workerTasks.post('/metadata/claim',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
   const token=random();
   const task=await c.env.DB.prepare(`UPDATE metadata_tasks SET status='running',claim_hash=?,account_id=?,lease_until=?,attempts=attempts+1,run_id=?
-    WHERE id=(SELECT id FROM metadata_tasks WHERE attempts<5 AND (status='queued' OR (status='running' AND lease_until<?)) ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`)
-    .bind(await digest(token),c.get('account'),now()+240,c.get('workerRun'),now()).first<{id:string;job_id:string}>();
+    WHERE id=(SELECT t.id FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.attempts<${metadataRetryLimit} AND t.next_retry_at<=? AND j.status NOT IN ('paused','pause_requested','cancelled','cancel_requested') AND (t.status='queued' OR (t.status='running' AND t.lease_until<?)) ORDER BY t.created_at LIMIT 1 FOR UPDATE OF t SKIP LOCKED) RETURNING *`)
+    .bind(await digest(token),c.get('account'),now()+240,c.get('workerRun'),now(),now()).first<{id:string;job_id:string}>();
   if(!task)return c.json({task:null});
   const job=await c.env.DB.prepare('SELECT reference_code,title FROM jobs WHERE id=?').bind(task.job_id).first<{reference_code:string;title:string}>();
   return c.json({task:{id:task.id,jobId:task.job_id,referenceCode:job!.reference_code,sourceTitle:job!.title,claimToken:token}});
@@ -209,7 +213,7 @@ workerTasks.post('/metadata/:id/result',async c=>{
       .bind(JSON.stringify({candidateId:exact.id,provider:exact.value.provider,referenceCode:task.reference_code,fields:Object.keys(exact.value.patch),requestId}),'auto-metadata:'+requestId,now(),task.job_id,approved));
   }
   statements.push(c.env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE id=metadata_tasks.job_id AND metadata=? AND metadata_status='approved') THEN 'approved' ELSE ? END,error=?,next_retry_at=?,lease_until=NULL,claim_hash=NULL WHERE ${fence}`)
-    .bind(approved,status,JSON.stringify(input.errors),now()+Math.min(86400,300*2**Math.min(task.attempts,8)),...args));
+    .bind(approved,status,JSON.stringify(input.errors),metadataRetryAt(task.attempts,!!exact,status==='review',input.errors,now()),...args));
   const result=await c.env.DB.batch(statements);
   if(!result.at(-1)?.meta.changes)throw new HTTPException(409,{message:'The metadata claim expired.'});
   await appendEvent(c.env,task.job_id,'metadata_candidates',{accepted:accepted.length,rejected:input.candidates.length-accepted.length,errors:input.errors},crypto.randomUUID());

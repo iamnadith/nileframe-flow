@@ -130,6 +130,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/watchers/'+watcher.id+'/control',{operation:'stop'}),200);
   });
   await t.test('only exact codes reach review and approvals are scoped to one asset and version',async()=>{
+    await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/metadata-review-fixture/',panelId:'panel',title:'Review fixture',referenceCode:'SAMPLE-001'}),201);
     const {task}=await expect(await call('/worker/metadata/claim',{},workerToken),200);
     const path='/worker/metadata/'+task.id+'/result';
     const proof={claimToken:task.claimToken,candidates:['SAMPLE-001','SAMPLE-01'].map(referenceCode=>({provider:'fixture',referenceCode,patch:{title:'Sample',referenceCode},provenance:{}}))};
@@ -608,7 +609,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first('status'),'queued');
     const task=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
     assert.equal(task.jobId,retryJob.id);
-    await expect(await call('/worker/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[],errors:[{provider:'r18dev',error:'Provider unavailable'}]},workerToken),200);
+    await expect(await call('/worker/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[],errors:[{provider:'r18dev',error:'TimeoutError'}]},workerToken),200);
     const waiting=await db.prepare('SELECT status,attempts,next_retry_at FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first<any>();
     assert.equal(waiting.status,'lookup_failed');assert.equal(waiting.attempts,2);assert.ok(waiting.next_retry_at>now());
     await db.prepare('UPDATE pool_lock SET maintained_at=0 WHERE id=1').run();
@@ -620,13 +621,12 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first('status'),'lookup_failed');
     await expect(await call('/jobs/'+retryJob.id+'/metadata/enrich',{}),200);
     assert.deepEqual(await db.prepare('SELECT status,attempts,next_retry_at FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first(),{status:'queued',attempts:0,next_retry_at:0});
-    // An old runner may consume the migration's queued lookup during a rolling
-    // deployment. A legacy review must still wake the English pipeline.
+    // A review decision remains stopped until an explicit fresh request.
     await db.prepare("UPDATE jobs SET metadata=?,metadata_version=1 WHERE id=?").bind(JSON.stringify({automatic:true,patch:{title:'Legacy fixture'}}),retryJob.id).run();
     await db.prepare("UPDATE metadata_tasks SET status='review',attempts=0,next_retry_at=0 WHERE job_id=?").bind(retryJob.id).run();
     await db.prepare('UPDATE pool_lock SET maintained_at=0 WHERE id=1').run();
     await expect(await call('/worker/work-state',undefined,workerToken),200);
-    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first('status'),'queued');
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(retryJob.id).first('status'),'review');
     await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify({automatic:true,projectData:{presentation:{language:'en',formatVersion:7,untranslatedFields:{malformed:true}}}}),retryJob.id).run();
     await db.prepare("UPDATE metadata_tasks SET status='approved',attempts=2,next_retry_at=? WHERE job_id=?").bind(now()-1,retryJob.id).run();
     await db.prepare('UPDATE pool_lock SET maintained_at=0 WHERE id=1').run();

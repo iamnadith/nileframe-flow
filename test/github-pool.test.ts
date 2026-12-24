@@ -6,7 +6,8 @@ import {pool} from '../src/server/github-pool';
 import {replaceRetiredRunner} from '../src/server/runner-retirement';
 import {provision,workerVersion,workerWorkflow} from '../src/server/github-provisioning';
 import {workerSource} from '../src/server/worker-source';
-import {now,seal} from '../src/server/security';
+import {digest,now,seal} from '../src/server/security';
+import {app} from '../src/server/index';
 import {Hono} from 'hono';
 import {browseWorkerRoutes} from '../src/server/browse';
 import type {ContextEnv,Env} from '../src/server/types';
@@ -204,6 +205,22 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     failedAccount=0;await pool(env,'auto');
     assert.equal(await db.prepare("SELECT state FROM accounts WHERE id='1'").first('state'),'ready');
     assert.equal(posts,1,'Recovery reuses the healthy worker already draining the queue');
+  });
+  await t.test('metadata dispatch ignores future, exhausted, review, and live claims but wakes one due task',async()=>{
+    for(const variant of ['future','exhausted','review','approved','running','paused','cancelled','due','expired']){
+      await reset();await transfer(1);await db.prepare('UPDATE jobs SET status=?').bind(['paused','cancelled'].includes(variant)?variant:'completed').run();
+      await db.prepare(`INSERT INTO metadata_tasks(id,job_id,status,attempts,next_retry_at,lease_until,created_at) VALUES('metadata-1','job-1',?,?,?,?,?)`)
+        .bind(['review','approved'].includes(variant)?variant:['running','expired'].includes(variant)?'running':'queued',variant==='exhausted'?3:0,variant==='future'?now()+600:0,variant==='running'?now()+600:now()-1,now()).run();
+      const token='m'.repeat(43);
+      await db.prepare("INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,'1',?) ON CONFLICT(hash) DO UPDATE SET expires_at=excluded.expires_at")
+        .bind(await digest(token),now()+3600).run();
+      const work=await app.request(env.PUBLIC_ORIGIN+'/api/worker/work-state',{headers:{authorization:'Bearer '+token}},env);
+      assert.equal(work.status,200);assert.equal((await work.json()).hasWork,['due','expired'].includes(variant),'work-state '+variant);
+      const claim=await app.request(env.PUBLIC_ORIGIN+'/api/worker/claim',{method:'POST',headers:{authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({workerId:'metadata-demand-fixture'})},env);
+      assert.equal(claim.status,200);assert.equal((await claim.json()).hasAuxiliary,['due','expired'].includes(variant),'auxiliary '+variant);
+      await pool(env,'auto');assert.equal(posts,['due','expired'].includes(variant)?1:0,variant);
+      if(posts){await pool(env,'auto');assert.equal(posts,1,'An unobserved existing worker already consumes metadata demand');}
+    }
   });
   await t.test('disabled invalid account does not prevent a healthy account from draining metadata',async()=>{
     await reset();await transfer(1);await db.prepare("UPDATE jobs SET status='completed'").run();

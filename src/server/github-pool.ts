@@ -5,6 +5,7 @@ import { HTTPException } from 'hono/http-exception';
 import {provision,workerVersion} from './github-provisioning';
 import {reconcileRemoved} from './github-removal';
 import {GitHubAuthenticationError} from './github-token';
+import {metadataRetryLimit} from './metadata-policy';
 
 const workflow='/actions/workflows/flow-worker.yml';
 type Run={id:string;status:string;url:string};
@@ -136,9 +137,11 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
       (SELECT count(*) FROM jobs WHERE
         (status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?) AND attempts<max_attempts) OR
         (status='running' AND (lease_until>=? OR attempts<max_attempts))) AS files,
-      EXISTS(SELECT 1 FROM metadata_tasks WHERE status='queued' OR status='running') OR
+      EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
+        WHERE j.status NOT IN ('cancelled','paused','pause_requested','cancel_requested') AND t.attempts<${metadataRetryLimit}
+        AND t.next_retry_at<=? AND (t.status='queued' OR t.status='running' AND t.lease_until<?)) OR
       EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS auxiliary`)
-      .bind(now(),now()+90,now(),now(),now()).first<{files:number;auxiliary:boolean}>():null;
+      .bind(now(),now()+90,now(),now(),now(),now(),now()).first<{files:number;auxiliary:boolean}>():null;
     // Metadata for a transfer belongs to that file's existing worker demand.
     // A running worker still drains the queue, so it consumes demand as well as
     // capacity. Auxiliary metadata/scans only need one worker without files.

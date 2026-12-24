@@ -1095,6 +1095,17 @@ def translate_source_text(code,value,cast):
     _translation_cache[key]=result.copy();return result
 
 
+def non_content_tag_reason(value):
+    """Conservative whole-label policy; never classify by substring."""
+    if not isinstance(value,str):return None
+    key=re.sub(r'[\s\-_.・]+','',unicodedata.normalize('NFKC',value).casefold()).strip()
+    formats={'4k','8k','hd','uhd','fhd','fullhd','fullhighdefinition','hidef','highdefinition','ultrahd','ultrahighdefinition','1080p','2160p','dvd','bluray','bd','dod','bod','discondemand','blurayondemand','ハイビジョン','フルハイビジョン','高画質','超高画質','ブルーレイ','ディスクオンデマンド','dvd版','bluray版','ブルーレイ版','4k配信','4k対応','hd配信'}
+    retail={'exclusivedistribution','exclusive配信','独占配信','単独配信','配信限定','限定配信','先行配信','期間限定配信','downloadonly','downloadexclusive','digitalexclusive','digitaldownload','downloadsale','dvdondemand','サンプル','サンプル動画','sample','samplevideo','trailer','preview','予告編','特典','特典映像','bonusvideo','bonusdisc','bonusdvd','bonusbundle','bundleset','dvdset','dvdセット','セット商品','セット販売'}
+    if key in formats or re.fullmatch(r'(?:(?:\d{2,4})?年代|(?:19|20)\d{2}s)\((?:dod|bod)\)',key):return 'technical_format'
+    if key in retail:return 'retail_or_preview'
+    return None
+
+
 def english_metadata(code,candidates,source_title=None,*,translate_missing=False):
     patch={};provenance={};entities={};original={};originals={};provider_data={};extras={};extra_proof={};untranslated=set();translated=set();notes=[];partial_lists=set()
     title_candidates=[]
@@ -1147,8 +1158,10 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
                 if field in patch and not complete:continue
             elif is_list:
                 if not isinstance(value,list):continue
+                if field=='tags':value=[v for v in value if not non_content_tag_reason(v)]
                 new=list(dict.fromkeys(bounded_text((profile_names.get(v) if isinstance(v,str) and field=='performers' else None) or english_alias(v) or (v if field=='performers' else ''),80) for v in value if english_alias(v) or field=='performers' and isinstance(v,str) and v.strip()))[:128 if field=='performers' else 24]
                 source_items=source_original.get(field)
+                if field=='tags' and isinstance(source_items,list):source_items=[v for v in source_items if not non_content_tag_reason(v)]
                 expected_count=len(source_items) if isinstance(source_items,list) else len(value)
                 complete=len(new)>=expected_count and len(new)>=len(value) and all(latin_text(v) for v in new)
                 if field=='performers' and field in patch and len(new)<len(patch[field]):continue
@@ -1247,16 +1260,27 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
         if extras.get(field):
             if latin_text(extras[field]):untranslated.discard(field)
             else:untranslated.add(field);original.setdefault(field,extras.pop(field))
-    all_tags={};tag_sources={}
+    all_tags={};tag_sources={};excluded_tags=[]
     tag_owner=next((candidate for candidate in candidates if candidate['provider']==provenance.get('tags',{}).get('provider')),None)
     canonical_tags=(tag_owner or {}).get('projectData',{}).get('original',{}).get('tags')
     for candidate in candidates:
         proof=candidate.get('provenance',{}).get('tags')
         if not proof:continue
+        originals_for_tags=candidate.get('projectData',{}).get('original',{}).get('tags',[])
+        for value in [*(originals_for_tags if isinstance(originals_for_tags,list) else []),*candidate.get('patch',{}).get('tags',[])]:
+            reason=non_content_tag_reason(value)
+            if reason:
+                entry={'value':value,'reason':reason,'provenance':proof}
+                if entry not in excluded_tags:excluded_tags.append(entry)
         if canonical_tags and candidate is not tag_owner and candidate.get('projectData',{}).get('original',{}).get('tags')==canonical_tags:continue
         for value in candidate.get('patch',{}).get('tags',[]):
             if not isinstance(value,str):continue
+            if non_content_tag_reason(value):continue
             name=bounded_text(english_alias(value) or value.strip(),80)
+            if non_content_tag_reason(name):
+                entry={'value':value,'normalizedValue':name,'reason':non_content_tag_reason(name),'provenance':proof}
+                if entry not in excluded_tags:excluded_tags.append(entry)
+                continue
             if not latin_text(name):continue
             key=unicodedata.normalize('NFKC',name).casefold()
             all_tags.setdefault(key,name)
@@ -1265,6 +1289,9 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
         extras['genres']=list(all_tags.values());extras['tagSources']=tag_sources
         patch['tags']=list(all_tags.values())[:24]
         if len(all_tags)>24:extras['unsyncedTags']=list(all_tags.values())[24:];notes.append('Some source tags exceed the panel tag limit and remain in the source metadata.')
+    elif excluded_tags:
+        patch['tags']=[]
+    if excluded_tags:extras['excludedTags']=excluded_tags
     patch.pop('categories',None);provenance.pop('categories',None);untranslated.discard('categories');translated.discard('categories');partial_lists.discard('categories')
     fields=['title','performers','studio','tags','releaseDate','durationMinutes','director','series','label',*[field for field in ['semanticDescription','caption'] if patch.get(field) or original.get(field)]]
     missing=[];available=[];english=[];partial=[]
@@ -1310,7 +1337,7 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
     indexed_entities=sorted(entities.values(),key=lambda entity:entity['kind']!='performer')
     if len(indexed_entities)>1024:notes.append('Some non-cast provider entities exceeded the index limit. All source records remain available.')
     return {'provider':'multi-source','referenceCode':code.upper(),'patch':patch,'provenance':provenance,
-            'projectData':{**extras,**({'sourceTitle':bounded_text(source_title,255)} if isinstance(source_title,str) and source_title.strip() else {}),'fieldProvenance':extra_proof,'original':original,'originals':originals,'providerData':provider_data,'presentation':presentation,'entities':indexed_entities[:1024],
+            'projectData':{**extras,'tagPolicyVersion':1,**({'sourceTitle':bounded_text(source_title,255)} if isinstance(source_title,str) and source_title.strip() else {}),'fieldProvenance':extra_proof,'original':original,'originals':originals,'providerData':provider_data,'presentation':presentation,'entities':indexed_entities[:1024],
                            'completeness':{'availableFields':available,'missingFields':missing,'englishFields':english,'partialEnglishFields':partial}}}
 
 

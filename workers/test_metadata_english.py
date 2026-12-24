@@ -195,3 +195,28 @@ class LookupPhaseBudgets(unittest.TestCase):
         self.assertIn(('profiles',165),seen)
         self.assertIn(('translation',35),seen)
         self.assertIsNone(runner._metadata_deadline.get())
+
+class ContentTagPolicy(unittest.TestCase):
+    def test_exact_technical_and_retail_labels_only(self):
+        excluded=['4K','４Ｋ','8K','Hi-Def','High Definition','HD','UHD','FHD','DVD','Blu-Ray','DOD','BOD','年代(DOD)','2000年代（DOD）','ハイビジョン','ブルーレイ','サンプル動画','Trailer','Bonus DVD','Exclusive Distribution','独占配信']
+        for value in excluded:
+            with self.subTest(value=value):self.assertIsNotNone(runner.non_content_tag_reason(value))
+        genuine=['Drama','4P','Single Actress','Featured Actress','Exclusive','Mature Woman','Story HD Edition','DODGE','HDream','Couple','Compilation','VR','POV','Documentary','Bondage','Costume']
+        for value in genuine:
+            with self.subTest(value=value):self.assertIsNone(runner.non_content_tag_reason(value))
+
+    def test_pipeline_preserves_content_and_excluded_source_evidence(self):
+        proof={'provider':'javdb','referenceCode':'ABC-001','sourceUrl':'https://javdb.com/v/fixture','fetchedAt':'2026-12-24T00:00:00Z'}
+        tags=['4K','Hi-Def','Exclusive Distribution','Drama','4P','Featured Actress']
+        candidate={'provider':'javdb','referenceCode':'ABC-001','patch':{'title':'Actual title','tags':tags},'provenance':{'title':proof,'tags':proof,'referenceCode':proof},'projectData':{'original':{'title':'Actual title','tags':tags}}}
+        result=runner.english_metadata('ABC-001',[candidate])
+        self.assertEqual(result['patch']['tags'],['Drama','4P','Featured Actress'])
+        self.assertEqual(candidate['projectData']['original']['tags'],tags)
+        excluded=result['projectData']['excludedTags']
+        self.assertCountEqual([x['value'] for x in excluded],['4K','Hi-Def','Exclusive Distribution'])
+        self.assertTrue(all(x['provenance']==proof for x in excluded))
+
+    def test_all_format_labels_cannot_leak_from_initial_selection(self):
+        proof={'provider':'javdb','referenceCode':'ABC-001','sourceUrl':'https://javdb.com/v/fixture','fetchedAt':'2026-12-24T00:00:00Z'}
+        c={'provider':'javdb','referenceCode':'ABC-001','patch':{'title':'Actual title','tags':['DOD','4K']},'provenance':{'title':proof,'tags':proof},'projectData':{'original':{'tags':['DOD','4K']}}}
+        self.assertEqual(runner.english_metadata('ABC-001',[c])['patch']['tags'],[])

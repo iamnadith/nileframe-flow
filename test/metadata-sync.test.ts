@@ -418,7 +418,17 @@ test('registered metadata recovers uncertain acknowledgements without crossing a
     assert.deepEqual(metadata.projectData.cast,cast);assert.deepEqual(metadata.projectData.entities.map((entry:{sourceId:string})=>entry.sourceId),['current-actor']);
     assert.equal(job.asset_id,f.claim.asset_id);assert.equal(job.upload_id,f.claim.upload_id);assert.equal(job.media_id,f.claim.media_id);
   });
-  for(const [version,file] of [[5,'0014_metadata_identity_and_titles.sql'],[6,'0015_metadata_source_texts.sql'],[7,'0016_metadata_all_cast.sql']] as const)await t.test(`format-${version} refresh migration preserves manual records and live metadata claims`,async()=>{
+  await t.test('an older same-format runner cannot restore technical tags after content filtering',async()=>{
+    const f=await fixture(),taskId=crypto.randomUUID();
+    const current={...f.metadata,patch:{...f.metadata.patch,tags:['Drama','POV']},projectData:{...f.projectData,tagPolicyVersion:1,presentation:{language:'en',formatVersion:7}}};
+    await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify(current),f.id).run();
+    await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,created_at) VALUES(?,?,'queued',?)").bind(taskId,f.id,now()).run();
+    const {task}=await expect(await call('/metadata/claim',{}),200);
+    const incoming={provider:'javtrailers',referenceCode:'SYNC-001',patch:{...f.metadata.patch,tags:['4K','Drama']},provenance:f.metadata.provenance,projectData:{...f.projectData,presentation:{language:'en',formatVersion:7}}};
+    const result=await expect(await call('/metadata/'+taskId+'/result',{claimToken:task.claimToken,candidates:[incoming]}),200);assert.equal(result.autoApproved,true);
+    const metadata=JSON.parse((await read(f.id)).metadata);assert.equal(metadata.projectData.tagPolicyVersion,1);assert.deepEqual(metadata.patch.tags,['Drama','POV']);
+  });
+  for(const [version,file] of [[5,'0014_metadata_identity_and_titles.sql'],[6,'0015_metadata_source_texts.sql'],[7,'0016_metadata_all_cast.sql'],['tag-policy','0021_content_tag_policy.sql']] as const)await t.test(`${version} refresh migration preserves manual records and live metadata claims`,async()=>{
     const automatic=await fixture(),manual=await fixture(),active=await fixture();
     await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify({...manual.metadata,automatic:false}),manual.id).run();
     await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,claim_hash,lease_until,created_at) VALUES(?,?,'running','live-claim',?,?)")
@@ -432,7 +442,8 @@ test('registered metadata recovers uncertain acknowledgements without crossing a
     await db.prepare('UPDATE metadata_tasks SET next_retry_at=?,attempts=1 WHERE job_id=?').bind(now()-1,automatic.id).run();
     await db.prepare('UPDATE pool_lock SET maintained_at=0 WHERE id=1').run();
     await maintain(env);
-    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(automatic.id).first('status'),'queued');
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(automatic.id).first('status'),'approved');
+    assert.equal(await db.prepare('SELECT next_retry_at FROM metadata_tasks WHERE job_id=?').bind(automatic.id).first('next_retry_at'),0);
   });
   await t.test('wrong asset, upload, media and revision acknowledgments leave the registration unchanged',async()=>{
     const f=await fixture(),original=globalThis.fetch;

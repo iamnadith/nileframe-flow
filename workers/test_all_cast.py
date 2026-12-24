@@ -77,3 +77,61 @@ class AllCast(unittest.TestCase):
                 result=runner.javdb_metadata('ABC-001',html)
                 self.assertCountEqual(result['patch']['performers'],['English Lead','English Actor'])
                 self.assertEqual(len(result['projectData']['entities']),2)
+
+class EnsembleCast(unittest.TestCase):
+    def av_html(self,count):
+        groups=[]
+        for label,path,parity in [('女優','actress',0),('男優','actor',1)]:
+            names=''.join('<a class="avc-ptile" href="/'+path+'/person-'+str(i)+'/"><span class="avc-name__base">Person '+str(i)+'</span></a>' for i in range(count) if i%2==parity)
+            groups.append('<div class="avc-cast__col"><span class="avc-cast__label">'+label+'</span>'+names+'</div>')
+        return '<span class="avc-workhead__hinban">ABC-001</span><section class="avc-cast">'+''.join(groups)+'</section>'
+
+    def test_mixed_gender_32_and_128_member_release_retains_every_credit(self):
+        for count in (32,128):
+            with self.subTest(count=count):
+                source=runner.avchecker_metadata('ABC-001',self.av_html(count))
+                result=runner.english_metadata('ABC-001',[source])
+                self.assertCountEqual(result['patch']['performers'],['Person '+str(i) for i in range(count)])
+                entities=source['projectData']['entities']
+                self.assertEqual(sum(e['gender']=='female' for e in entities),count//2)
+                self.assertEqual(sum(e['gender']=='male' for e in entities),count//2)
+                self.assertEqual(result['projectData']['castSummary']['count'],count)
+
+    def test_129_member_ensemble_retains_credit_evidence_without_partial_sync(self):
+        source=runner.avchecker_metadata('ABC-001',self.av_html(129))
+        result=runner.english_metadata('ABC-001',[source])
+        self.assertEqual(len(result['projectData']['cast']),129)
+        self.assertNotIn('performers',result['patch'])
+        self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
+
+    def test_large_cross_provider_alias_graph_dedupes_ids_not_people(self):
+        records=[]
+        for provider,alias in [('libredmm',False),('r18dev',True)]:
+            proof={'provider':provider,'referenceCode':'ABC-001','sourceUrl':'https://example.test/work','fetchedAt':'2026-12-24T00:00:00Z'}
+            entities=[{'kind':'performer','provider':provider,'sourceId':str(i+1),'name':('Alias ' if alias else 'Person ')+str(i),'originalName':'Person '+str(i),'aliases':['Alias '+str(i)],'gender':'female' if i%2==0 else 'male'} for i in range(32)]
+            records.append({'provider':provider,'referenceCode':'ABC-001','patch':{'performers':[e['name'] for e in entities]},'provenance':{'performers':proof},'projectData':{'original':{'performers':[e['name'] for e in entities]},'entities':entities}})
+        result=runner.english_metadata('ABC-001',records)
+        self.assertEqual(len(result['projectData']['cast']),32)
+        self.assertEqual(len(result['patch']['performers']),32)
+        self.assertTrue(all(len(person['sources'])==2 for person in result['projectData']['cast']))
+        self.assertTrue(all(any(name.startswith('Alias ') for name in person['aliases']) for person in result['projectData']['cast']))
+
+    def test_native_credit_in_large_ensemble_stays_in_originals_pending_english(self):
+        source=runner.avchecker_metadata('ABC-001',self.av_html(32).replace('Person 31','未解決男優'))
+        result=runner.english_metadata('ABC-001',[source])
+        self.assertEqual(len(result['projectData']['cast']),32)
+        self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
+        native=next(p for p in result['projectData']['cast'] if '未解決男優' in p['originalNames'])
+        self.assertFalse(native['englishAvailable'])
+        self.assertNotIn('未解決男優',result['patch'].get('performers',[]))
+
+    def test_two_distinct_ids_with_same_name_are_not_merged_in_large_cast(self):
+        proof={'provider':'libredmm','referenceCode':'ABC-001','sourceUrl':'https://example.test/work','fetchedAt':'2026-12-24T00:00:00Z'}
+        names=['Shared Name' if i<2 else 'Person '+str(i) for i in range(32)]
+        entities=[{'kind':'performer','provider':'libredmm','sourceId':str(i+1),'name':name,'originalName':name,'aliases':[]} for i,name in enumerate(names)]
+        record={'provider':'libredmm','referenceCode':'ABC-001','patch':{'performers':names},'provenance':{'performers':proof},'projectData':{'original':{'performers':names},'entities':entities}}
+        result=runner.english_metadata('ABC-001',[record])
+        self.assertEqual(len(result['projectData']['cast']),32)
+        self.assertEqual(sum(p['name']=='Shared Name' for p in result['projectData']['cast']),2)
+        self.assertTrue(result['projectData']['castSummary']['needsIdentityReview'])
+        self.assertNotIn('performers',result['patch'])

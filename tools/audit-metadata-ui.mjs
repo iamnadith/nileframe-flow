@@ -14,6 +14,7 @@ const cast=[{name:actor.name,originalNames:[actor.originalName],aliases:actor.al
   {name:'\u4f50\u85e4\u592a\u90ce',originalNames:['\u4f50\u85e4\u592a\u90ce'],aliases:[],englishAvailable:false,sources:[{provider:'javdb',sourceId:'male-18',sourceUrl:'https://javdb.com/actors/male-18'}]},
   {name:'Example, Performer',originalNames:[],aliases:[],englishAvailable:true,sources:[{provider:'javtrailers',sourceId:'fixture-comma-name',sourceUrl:'https://javtrailers.com/casts/fixture-comma-name'}]}];
 const projectData={presentation,cast,castSummary:{count:3,englishNames:2,needsIdentityReview:false},titleCleanup:{originalTitle:'Sample film - '+actor.name,removedNames:[actor.name],method:'verified-cast-names'},director:'Sample Director',label:'Sample Label',series:'Sample Series',releaseDate:'2024-01-01',durationMinutes:120,textSources:[{field:'title',language:'en',value:'The complete source title',provider:'javdatabase',sourceField:'title',translationStatus:'not-declared'},{field:'semanticDescription',language:'en',value:'An English machine-translated synopsis.',provider:'libredmm',sourceField:'semanticDescription',translationStatus:'machine-translated'}]};
+let allProvidersFailed=false;
 let version=1,approvedBody,libraryFailure=false,delaySearch=false,releaseSearch,searchStarted;
 const searchStartedPromise=new Promise(resolve=>{searchStarted=resolve;});
 const requests=[];
@@ -51,13 +52,20 @@ try{
     else if(path==='/library/movies/ABC-001')json={movie:movie(),entities:[actor,studio],assets:[asset]};
     else if(path==='/jobs/'+job.id)json={job:{...job,sha256:null,object_key:null,metadata_revision:null},events:[]};
     else return route.fulfill({status:404,json:{error:'No synthetic fixture for '+path}});
+    if(path==='/jobs/'+job.id+'/metadata'&&allProvidersFailed)json={...json,job:{...json.job,metadata:'{}',metadata_status:'lookup_failed'},candidates:[],task:{status:'lookup_failed',error:JSON.stringify([{provider:'javbus',error:'Provider HTTP 403'}])}};
     return route.fulfill({json});
   });
 
   await page.goto(origin+'/?view=metadata');
   await page.getByRole('button',{name:'Review',exact:true}).click();
   const review=page.getByRole('dialog');
-  await review.getByText('Some providers were unavailable',{exact:true}).waitFor();
+  const sourceDiagnostics=review.locator('details').filter({has:page.locator('summary').filter({hasText:'Sources checked'})});
+  await sourceDiagnostics.locator('summary').waitFor();
+  assert.equal(await sourceDiagnostics.getAttribute('open'),null);
+  assert.equal(await sourceDiagnostics.getByText('javbus / Provider temporarily unavailable',{exact:true}).isVisible(),false);
+  await sourceDiagnostics.locator('summary').click();
+  await sourceDiagnostics.getByText('javbus / Provider temporarily unavailable',{exact:true}).waitFor();
+  await sourceDiagnostics.locator('summary').click();
   assert.equal(await review.getByText('Metadata lookup needs attention',{exact:true}).count(),0);
   await review.getByText('Metadata approved',{exact:true}).waitFor();
   await review.getByText(/Transfer is waiting for panel upload access/).waitFor();
@@ -153,6 +161,14 @@ try{
   await page.waitForTimeout(250);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390);
   await page.screenshot({path:'.runtime/metadata-library-mobile.png',fullPage:true});
+  allProvidersFailed=true;
+  await page.goto(origin+'/?view=metadata');
+  await page.getByRole('button',{name:'Review',exact:true}).click();
+  const failedReview=page.getByRole('dialog');
+  await failedReview.getByRole('alert').filter({hasText:'Metadata lookup needs attention'}).waitFor();
+  await failedReview.getByText('javbus / Provider HTTP 403',{exact:true}).waitFor();
+  assert.equal(await failedReview.locator('summary').filter({hasText:'Sources checked'}).count(),0);
+  console.log('Partial-source diagnostics start collapsed; all-source failure stays prominent and actionable.');
   assert.deepEqual(errors,[]);
   console.log('Original aliases search the library, desktop and mobile render without overflow or browser errors.');
 }finally{await browser.close();}

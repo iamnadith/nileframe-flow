@@ -13,19 +13,27 @@ import {browseRoutes,browseWorkerRoutes} from './browse';
 import { metadataRoutes, workerTasks } from './tasks';
 import {metadataLibraryRoutes} from './metadata-library';
 import {maintain} from './maintenance';
-import {DatabaseTimeoutError} from './database';
+import {DatabaseConnectionError,DatabaseTimeoutError} from './database';
 import {browseRuntimeRoutes} from './browse-runtime';
 import {panelGroupRoutes} from './panel-groups';
+import {metadataRetryLimit} from './metadata-policy';
 export {maintain} from './maintenance';
 
 const app=new Hono<ContextEnv>();
 app.use('/api/*',async(c,next)=>{ await next(); c.header('Cache-Control','no-store'); c.header('X-Content-Type-Options','nosniff'); c.header('Referrer-Policy','no-referrer'); });
 app.onError((error,c)=>{
   if(error instanceof DashboardAuthorizationError)return c.json({error:error.message,code:error.code},409);
+  if(error instanceof DatabaseConnectionError){
+    console.warn('Flow database connection interrupted',{path:c.req.path,code:error.databaseCode});
+    c.header('X-Flow-Read-Retry','1');
+    return c.json({error:'The database connection was interrupted. Flow is reconnecting; retry shortly.',code:'database_connection_interrupted'},503);
+  }
   if(error instanceof DatabaseTimeoutError)return c.json({error:'The database is busy or its connection stalled. Retry shortly.'},503);
   if(error instanceof HTTPException) return c.json({error:error.message},error.status);
   if(error instanceof ZodError) return c.json({error:'Invalid request.',fields:error.issues.map(i=>({path:i.path.join('.'),message:i.message}))},400);
-  console.warn('Flow request failed',error.name); return c.json({error:'The operation could not be completed. Retry after checking the connection.'},503);
+  const code=(error as {code?:unknown}).code;
+  console.warn('Flow request failed',{path:c.req.path,name:error.name,...(typeof code==='string'&&/^[A-Z0-9_]{3,40}$/.test(code)?{code}:{})});
+  return c.json({error:'The operation could not be completed. Retry after checking the connection.'},503);
 });
 app.use('/api/*',async(c,next)=>{
   const path=c.req.path;
@@ -48,7 +56,7 @@ app.use('/api/*',async(c,next)=>{
 app.route('/api',operator);
 app.get('/api/health',async c=>{
   await c.env.DB.prepare('SELECT 1 AS ready').first();
-  return c.json({name:'Nileframe Flow',version:1,release:'metadata-v7-sync-recovery',status:'ok',database:'ready'});
+  return c.json({name:'Nileframe Flow',version:1,release:'metadata-v7-db-tag-recovery',status:'ok',database:'ready'});
 });
 app.route('/api/github',githubRoutes);
 app.route('/api',browseRoutes);
@@ -170,9 +178,11 @@ app.get('/api/worker/work-state',async c=>{
   await maintain(c.env);
   const ready=await c.env.DB.prepare(`SELECT
     EXISTS(SELECT 1 FROM jobs WHERE ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
-    EXISTS(SELECT 1 FROM metadata_tasks WHERE status='queued' OR (status='running' AND lease_until<?)) OR
+    EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
+      WHERE j.status NOT IN ('cancelled','paused','pause_requested','cancel_requested') AND t.attempts<${metadataRetryLimit}
+      AND t.next_retry_at<=? AND (t.status='queued' OR t.status='running' AND t.lease_until<?)) OR
     EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready`)
-    .bind(now(),now()+90,now(),now(),now(),now()).first<{ready:boolean}>();return c.json({hasWork:!!ready?.ready,purpose:'transfer'});
+    .bind(now(),now()+90,now(),now(),now(),now(),now()).first<{ready:boolean}>();return c.json({hasWork:!!ready?.ready,purpose:'transfer'});
 });
 app.post('/api/worker/retire',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
@@ -183,9 +193,9 @@ app.post('/api/worker/retire',async c=>{
       claim_hash=NULL,lease_until=NULL,available_at=?,updated_at=? WHERE account_id=? AND worker_id=? AND status IN ('running','pause_requested','cancel_requested') RETURNING id,generation)
       INSERT INTO events(job_id,kind,data,dedupe,created_at) SELECT id,'runner_retired',json_build_object('runId',?::text,'generation',generation)::text,?||id,? FROM released ON CONFLICT(dedupe) DO NOTHING`)
       .bind(now(),now(),c.get('account'),run,run,'retire:'+run+':',now()),
-    c.env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN attempts>=5 THEN 'lookup_failed' ELSE 'queued' END,
+    c.env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN attempts>=${metadataRetryLimit} THEN 'lookup_failed' ELSE 'queued' END,
       claim_hash=NULL,lease_until=NULL,account_id=NULL,run_id=NULL,next_retry_at=0,
-      error=CASE WHEN attempts>=5 THEN '[{"provider":"flow","error":"The metadata runner stopped repeatedly. Request a fresh lookup."}]' ELSE error END
+      error=CASE WHEN attempts>=${metadataRetryLimit} THEN '[{"provider":"flow","error":"The metadata runner stopped repeatedly. Request a fresh lookup."}]' ELSE error END
       WHERE account_id=? AND run_id=? AND status='running'`).bind(c.get('account'),run),
     c.env.DB.prepare(`UPDATE source_pages SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,
       claim_hash=NULL,lease_until=NULL,account_id=NULL,run_id=NULL,error=CASE WHEN attempts>=3 THEN 'The browsing runner stopped before returning this page. Reload to retry.' ELSE error END
@@ -205,8 +215,10 @@ app.post('/api/worker/claim',async c=>{
   if(job)return c.json({job});
   const pending=await c.env.DB.prepare(`SELECT
     (SELECT min(available_at) FROM jobs WHERE status='queued' AND stage='processing' AND attempts<max_attempts AND available_at>? AND available_at<=?) AS "nextWakeAt",
-    EXISTS(SELECT 1 FROM metadata_tasks WHERE status='queued') OR EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS "hasAuxiliary"`)
-    .bind(now(),now()+90,now(),now()).first<{nextWakeAt:number|null;hasAuxiliary:boolean}>();
+    EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
+      WHERE j.status NOT IN ('cancelled','paused','pause_requested','cancel_requested') AND t.attempts<${metadataRetryLimit}
+      AND t.next_retry_at<=? AND (t.status='queued' OR t.status='running' AND t.lease_until<?)) OR EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS "hasAuxiliary"`)
+    .bind(now(),now()+90,now(),now(),now(),now()).first<{nextWakeAt:number|null;hasAuxiliary:boolean}>();
   return c.json({job:null,...pending});
 });
 app.post('/api/worker/jobs/:id/heartbeat',async c=>{

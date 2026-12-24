@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
-import {connect,database,DatabaseTimeoutError} from '../src/server/database';
+import {connect,database,DatabaseTimeoutError,DatabaseConnectionError} from '../src/server/database';
 
-test('database deadlines recover an isolated pool without terminating server backends',async t=>{
+test('database deadlines and lost sockets recover without terminating unrelated backends',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to an isolated PostgreSQL database.');
   const url=new URL(process.env.TEST_DATABASE_URL),admin=connect(url.href);
   const schema='recovery_'+crypto.randomUUID().replaceAll('-','');
@@ -94,6 +94,30 @@ test('database deadlines recover an isolated pool without terminating server bac
     }
     assert.equal((await control.unsafe('SELECT count(*)::integer AS n FROM writes_fixture'))[0].n,0,'Neither pre-timeout nor later batch writes may commit');
     assert.equal(await db.prepare('INSERT INTO writes_fixture VALUES(?) RETURNING id').bind(9).first('id'),9);
+  });
+  await t.test('pool retirement classifies interrupted siblings and fresh reads recover without replay',async()=>{
+    const db=database(url.href,2,{queryTimeoutMs:500,transactionTimeoutMs:1000});connections.push(db);
+    await db.prepare('SELECT 1').run();
+    const first=db.prepare('SELECT pg_sleep(5)').run().catch(error=>error);
+    await delay(200);
+    const second=db.prepare('SELECT pg_sleep(5)').run().catch(error=>error);
+    const [expired,interrupted]=await Promise.all([first,second]);
+    assert.ok(expired instanceof DatabaseTimeoutError);
+    assert.ok(interrupted instanceof DatabaseConnectionError||interrupted instanceof DatabaseTimeoutError);
+    if(interrupted instanceof DatabaseConnectionError)assert.match(interrupted.databaseCode??'',/^CONNECTION_/);
+    assert.equal(await db.prepare('SELECT 42 AS value').first('value'),42);
+  });
+  await t.test('a terminated isolated backend is a typed connection error and a later read reconnects',async()=>{
+    const db=create(1000,2000);
+    await assert.rejects(db.batch([
+      db.prepare('INSERT INTO writes_fixture VALUES(10001)'),
+      db.prepare('SELECT pg_terminate_backend(pg_backend_pid())'),
+    ]),error=>{
+      assert.ok(error instanceof DatabaseConnectionError);assert.equal(error.code,'FLOW_DATABASE_CONNECTION');return true;
+    });
+    assert.equal(await db.prepare('SELECT count(*)::integer AS n FROM writes_fixture WHERE id=10001').first('n'),0);
+    assert.equal(await db.prepare('SELECT 43 AS value').first('value'),43);
+    await assert.rejects(db.prepare('SELECT 1/0').run(),{code:'22012'});
   });
   await t.test('an immediate batch after a statement error waits for an idle socket and commits atomically',async()=>{
     const db=create(1000,2000);

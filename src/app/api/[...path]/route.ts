@@ -8,6 +8,7 @@ import type { Env } from '@/server/types';
 import {reconcileProcessing} from '@/server/processing';
 import {reconcilePanelAccess} from '@/server/panel-access-recovery';
 import {wakeWorkerPool} from '@/server/worker-wakeup';
+import {readWithRecovery} from '@/server/read-recovery';
 
 export const runtime='nodejs';
 export const maxDuration=120;
@@ -21,7 +22,7 @@ async function handle(request:Request) {
   db??=database(DATABASE_URL,4);
   const env:Env={DB:db,SETUP_KEY,ENCRYPTION_KEY,PUBLIC_ORIGIN,NILEFRAME_DASHBOARD_URL,
     GITHUB_CLIENT_ID,GITHUB_CLIENT_SECRET,ALLOW_LOOPBACK};
-  const response=await app.fetch(request,env);
+  const response=await readWithRecovery(request,async input=>app.fetch(input,env));
   const path=new URL(request.url).pathname;
   if(response.status===302&&['/api/github/callback','/api/connect/callback'].includes(path)){
     const target=response.headers.get('location');
