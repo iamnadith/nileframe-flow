@@ -295,6 +295,34 @@ def releaseindex_performer(native,listing=None,profile=None):
         _catalog_profile_cache[key]=result.copy()
     return result
 
+def wikidata_performer(native, search=None, records=None):
+    """Resolve a credited name to one exact, explicitly adult-performer identity."""
+    if not isinstance(native,str) or not native.strip() or latin_text(native) or len(native)>80:raise ValueError('Invalid native performer name')
+    hosts={'www.wikidata.org'}
+    if search is None:
+        search=public_html('https://www.wikidata.org/w/api.php?'+urllib.parse.urlencode({'action':'wbsearchentities','search':native,'language':'ja','uselang':'en','type':'item','limit':6,'format':'json'}),allowed_hosts=hosts,as_json=True,timeout=8)
+    hits=search.get('search',[])
+    if search.get('search-continue') is not None or not isinstance(hits,list) or not 1<=len(hits)<=5:raise ValueError('Performer profile is missing or ambiguous')
+    identifiers=[hit.get('id') for hit in hits]
+    if len(set(identifiers))!=len(identifiers) or any(not isinstance(value,str) or not re.fullmatch(r'Q[1-9][0-9]*',value) for value in identifiers):raise ValueError('Performer profile identity mismatch')
+    matches=[]
+    for identifier in identifiers:
+        source='https://www.wikidata.org/wiki/'+identifier
+        payload=records[identifier] if records is not None else public_html('https://www.wikidata.org/wiki/Special:EntityData/'+identifier+'.json',allowed_hosts=hosts,as_json=True,timeout=8)
+        entity=payload.get('entities',{}).get(identifier,{})
+        if entity.get('id')!=identifier:raise ValueError('Performer profile identity mismatch')
+        claims=entity.get('claims',{})
+        def values(prop):return [statement.get('mainsnak',{}).get('datavalue',{}).get('value') for statement in claims.get(prop,[]) if statement.get('rank')!='deprecated']
+        native_names=[entity.get('labels',{}).get('ja',{}).get('value')]+[value.get('text') for value in values('P1559') if isinstance(value,dict) and value.get('language')=='ja']
+        if native not in native_names:continue
+        if not any(isinstance(value,dict) and value.get('id')=='Q5' for value in values('P31')):continue
+        if not any(isinstance(value,dict) and value.get('id') in {'Q488111','Q1079215'} for value in values('P106')):continue
+        name=entity.get('labels',{}).get('en',{}).get('value','')
+        if not latin_text(name) or len(name)>80:continue
+        matches.append({'provider':'wikidata','sourceId':identifier,'sourceUrl':source,'name':name,'originalName':native,'aliases':list(dict.fromkeys(value for value in native_names if isinstance(value,str) and value)), 'status':'verified','fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')})
+    if len(matches)!=1:raise ValueError('Performer profile is missing or ambiguous')
+    return matches[0]
+
 def enrich_cast_profiles(candidates):
     known={item.get('originalName') for candidate in candidates for item in candidate.get('projectData',{}).get('performerLookups',[]) if item.get('status')=='verified'}
     attempted=set()
@@ -303,10 +331,19 @@ def enrich_cast_profiles(candidates):
         for entity in data.get('entities',[]):
             if entity.get('kind')!='performer' or latin_text(entity.get('name')):continue
             native=entity.get('originalName') or entity.get('name')
-            if not native or native in known or native in attempted or len(attempted)>=16:continue
+            if not native or native in known or native in attempted:continue
             attempted.add(native)
-            try:data.setdefault('performerLookups',[]).append(releaseindex_performer(native));known.add(native)
-            except Exception:pass
+            for provider,lookup in [('releaseindex',releaseindex_performer),('wikidata',wikidata_performer)]:
+                deadline=_metadata_deadline.get()
+                if deadline is not None and deadline-time.monotonic()<1:
+                    data.setdefault('performerLookups',[]).append({'provider':provider,'originalName':native,'status':'deferred','reason':'identity_budget_exhausted'})
+                    break
+                budget=_metadata_deadline.set(min(deadline,time.monotonic()+10) if deadline is not None else time.monotonic()+10)
+                try:
+                    data.setdefault('performerLookups',[]).append(lookup(native));known.add(native);break
+                except Exception as error:
+                    data.setdefault('performerLookups',[]).append({'provider':provider,'originalName':native,'status':'unavailable','reason':type(error).__name__})
+                finally:_metadata_deadline.reset(budget)
 def javdatabase_performer(credit,html=None):
     source=credit['sourceUrl'];parts=checked_url(source)
     if parts.hostname not in {'javdatabase.com','www.javdatabase.com'} or parts.port not in (None,443) or not re.fullmatch(r'/idols/[a-z0-9-]+/',parts.path):raise ValueError('Untrusted performer profile')
@@ -1197,7 +1234,7 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
                 if isinstance(native,str):credited_identities.setdefault((entity.get('provider'),native),set()).add(entity.get('sourceId'))
         for lookup in candidate.get('projectData',{}).get('performerLookups',[]):
             profile_lookups.append(lookup)
-            if lookup.get('provider') in {'javtrailers','javdatabase','releaseindex'} and lookup.get('status')=='verified' and latin_text(lookup.get('name')) and isinstance(lookup.get('originalName'),str):
+            if lookup.get('provider') in {'javtrailers','javdatabase','releaseindex','wikidata'} and lookup.get('status')=='verified' and latin_text(lookup.get('name')) and isinstance(lookup.get('originalName'),str):
                 profile_candidates.setdefault(lookup['originalName'],set()).add((lookup.get('sourceId'),lookup['name']))
     ambiguous_profiles={native for native,values in profile_candidates.items() if len({value[1] for value in values})!=1}
     ambiguous_profiles.update(native for (_,native),ids in credited_identities.items() if len(ids)>1)
@@ -1336,7 +1373,7 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
     if 'title' not in patch:
         untranslated.add('title');notes.append('English title unavailable')
         notes.append('A verified English provider title is unavailable. Media Panel retains the original source video title.')
-    if profile_lookups:extras['performerLookups']=profile_lookups[:100]
+    if profile_lookups:extras['performerLookups']=profile_lookups[:4096]
     for field in ['director','series','label']:
         if extras.get(field):
             if latin_text(extras[field]):untranslated.discard(field)

@@ -13,6 +13,39 @@ spec=importlib.util.spec_from_file_location('english_runner',Path(__file__).with
 runner=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
+class WikidataIdentity(unittest.TestCase):
+    native='\u590f\u82bd\u6dbc'
+    def fixture(self, identifier='Q11430122'):
+        def claim(value):return [{'mainsnak':{'datavalue':{'value':value}}}]
+        entity={'id':identifier,'labels':{'en':{'value':'Ryo Natsume'},'ja':{'value':self.native}},'claims':{'P31':claim({'id':'Q5'}),'P106':claim({'id':'Q1079215'}),'P1559':claim({'language':'ja','text':self.native})}}
+        return {'entities':{identifier:entity}}
+    def test_exact_native_adult_identity(self):
+        result=runner.wikidata_performer(self.native,{'search':[{'id':'Q11430122'}]},{'Q11430122':self.fixture()})
+        self.assertEqual(result['name'],'Ryo Natsume');self.assertEqual(result['provider'],'wikidata')
+    def test_ambiguous_or_incomplete_search_rejected(self):
+        for search in [{'search':[]},{'search':[{'id':'Q1'}],'search-continue':1},{'search':[{'id':'Q1'}]*6}]:
+            with self.assertRaises(ValueError):runner.wikidata_performer(self.native,search,{})
+        with self.assertRaises(ValueError):runner.wikidata_performer(self.native,{'search':[{'id':'Q1'},{'id':'Q2'}]},{'Q1':self.fixture('Q1'),'Q2':self.fixture('Q2')})
+    def test_homonym_nonadult_and_wrong_native_rejected(self):
+        for prop in ['P31','P106']:
+            fixture=self.fixture();fixture['entities']['Q11430122']['claims'][prop]=[]
+            with self.assertRaises(ValueError):runner.wikidata_performer(self.native,{'search':[{'id':'Q11430122'}]},{'Q11430122':fixture})
+        with self.assertRaises(ValueError):runner.wikidata_performer('\u5225\u540d',{'search':[{'id':'Q11430122'}]},{'Q11430122':self.fixture()})
+    def test_fallback_and_no_sixteen_name_cutoff(self):
+        names=['\u4f8b'+str(index) for index in range(20)]
+        candidate={'projectData':{'entities':[{'kind':'performer','name':name} for name in names]}}
+        def resolved(name):return {'provider':'wikidata','originalName':name,'name':'Verified Actor','status':'verified'}
+        with patch.object(runner,'releaseindex_performer',side_effect=ValueError('Unavailable')),patch.object(runner,'wikidata_performer',side_effect=resolved) as lookup:
+            runner.enrich_cast_profiles([candidate])
+        self.assertEqual(lookup.call_count,20)
+        self.assertEqual(sum(item['status']=='verified' for item in candidate['projectData']['performerLookups']),20)
+    def test_budget_exhaustion_is_visible(self):
+        candidate={'projectData':{'entities':[{'kind':'performer','name':self.native}]}}
+        token=runner._metadata_deadline.set(0)
+        try:runner.enrich_cast_profiles([candidate])
+        finally:runner._metadata_deadline.reset(token)
+        self.assertEqual(candidate['projectData']['performerLookups'][0]['status'],'deferred')
+
 class CatalogIdentity(unittest.TestCase):
     def test_multiple_search_hits_require_one_exact_profile_and_complete_checks(self):
         from bs4 import BeautifulSoup

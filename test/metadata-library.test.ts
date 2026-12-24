@@ -91,6 +91,16 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     const actor=detail.entities.find((entity:Record<string,unknown>)=>entity.sourceId==='/actor/male-credit/');
     assert.equal(actor.provider,'avchecker');assert.equal(actor.nameProvenance.provider,'releaseindex');
   });
+  await t.test('Wikidata name proof and deferred native identities survive indexing',async()=>{
+    const proof={provider:'wikidata',sourceId:'Q11430122',sourceUrl:'https://www.wikidata.org/wiki/Q11430122',fetchedAt:new Date().toISOString()};
+    const entity={...performer,sourceId:'wikidata-proof-fixture',name:'Verified Name',nameProvenance:proof};
+    const entry=await job('WIKIPROOF-001',{patch:{title:'Source title',performers:['Verified Name']},projectData:{entities:[entity],performerLookups:[{...proof,name:'Verified Name',originalName:'Native identity',status:'verified'},{provider:'wikidata',originalName:'Deferred identity',status:'deferred',reason:'identity_budget_exhausted'}]}});
+    await indexMetadata(env,entry.id);const detail=await get('/library/movies/WIKIPROOF-001');
+    assert.equal(detail.movie.projectData.performerLookups[0].sourceUrl,proof.sourceUrl);
+    assert.equal(detail.movie.projectData.performerLookups[1].status,'deferred');
+    assert.equal(detail.movie.projectData.performerLookups[1].originalName,'Deferred identity');
+    assert.equal(detail.entities.find((item:Record<string,unknown>)=>item.sourceId==='wikidata-proof-fixture').nameProvenance.provider,'wikidata');
+  });
   await t.test('same display name on different providers remains two linked performers',async()=>{
     assert.deepEqual(await indexMetadata(env,first.id),{indexed:true});
     const detail=await get('/library/movies/ABC-001');

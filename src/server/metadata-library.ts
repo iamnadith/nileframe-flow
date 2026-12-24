@@ -8,8 +8,8 @@ import type {ContextEnv,Env} from './types';
 import {metadataVideoRoutes} from './metadata-videos';
 
 const kinds=['performer','studio','series','tag','director','label'] as const;
-const providers=['avchecker','releaseindex','javdatabase','javmost','javguru','javbus','javdb','javlibrary','libredmm','javtrailers','dmm','r18','r18dev','manual'] as const;
-const sourceHosts:Record<string,string[]>={avchecker:['av-checker.com'],releaseindex:['releaseindex.app'],javdatabase:['javdatabase.com'],javmost:['javmost.ws','javmost.com'],javguru:['jav.guru'],javbus:['javbus.com'],javdb:['javdb.com'],javlibrary:['javlibrary.com'],libredmm:['libredmm.com'],javtrailers:['javtrailers.com'],dmm:['dmm.co.jp','dmm.com'],r18:['r18.com'],r18dev:['r18.dev'],manual:[]};
+const providers=['wikidata','avchecker','releaseindex','javdatabase','javmost','javguru','javbus','javdb','javlibrary','libredmm','javtrailers','dmm','r18','r18dev','manual'] as const;
+const sourceHosts:Record<string,string[]>={wikidata:['wikidata.org'],avchecker:['av-checker.com'],releaseindex:['releaseindex.app'],javdatabase:['javdatabase.com'],javmost:['javmost.ws','javmost.com'],javguru:['jav.guru'],javbus:['javbus.com'],javdb:['javdb.com'],javlibrary:['javlibrary.com'],libredmm:['libredmm.com'],javtrailers:['javtrailers.com'],dmm:['dmm.co.jp','dmm.com'],r18:['r18.com'],r18dev:['r18.dev'],manual:[]};
 const entityInput=z.object({kind:z.enum(kinds),provider:z.enum(providers),sourceId:z.string().trim().min(1).max(255),
   name:z.string().trim().min(1).max(255),originalName:z.string().trim().max(255).optional(),aliases:z.array(z.string().trim().min(1).max(255)).max(30).default([]),
   sourceUrl:z.string().max(2048).optional(),imageUrl:z.string().max(2048).optional()});
@@ -90,12 +90,12 @@ function projectRecord(project:Record<string,unknown>){
     }));
   }
   if(Array.isArray(project.performerLookups)){
-    output.performerLookups=project.performerLookups.slice(0,100).flatMap(value=>{
+    output.performerLookups=project.performerLookups.slice(0,4096).flatMap(value=>{
       if(!value||typeof value!=='object'||Array.isArray(value))return [];
       const record=value as Record<string,unknown>,provider=text(record.provider,100);
-      if(!['javtrailers','javdatabase','releaseindex'].includes(provider))return [];
+      if(!['javtrailers','javdatabase','releaseindex','wikidata'].includes(provider))return [];
       const url=sourceURL(provider,text(record.sourceUrl,2048));
-      return [{provider,sourceId:text(record.sourceId),status:record.status==='verified'&&url?'verified':'unavailable',
+      return [{provider,sourceId:text(record.sourceId),status:record.status==='verified'&&url?'verified':record.status==='deferred'?'deferred':'unavailable',originalName:text(record.originalName),reason:text(record.reason,100),
         ...(url?{name:text(record.name),originalName:text(record.originalName),sourceUrl:url,fetchedAt:text(record.fetchedAt,64)}:{})}];
     });
   }
@@ -113,7 +113,7 @@ function projectRecord(project:Record<string,unknown>){
       const proof=(value as Record<string,unknown>).nameProvenance;
       if(!proof||typeof proof!=='object'||Array.isArray(proof))return [];
       const record=proof as Record<string,unknown>;
-        if(!['javtrailers','javdatabase','releaseindex'].includes(String(record.provider)))return [];
+        if(!['javtrailers','javdatabase','releaseindex','wikidata'].includes(String(record.provider)))return [];
       const url=sourceURL(String(record.provider),text(record.sourceUrl,2048));
       if(!url)return [];
       return [{kind:parsed.data.kind,provider:parsed.data.provider,sourceId:parsed.data.sourceId,name:parsed.data.name,
@@ -198,7 +198,7 @@ function entityWithNameSource(entity:Record<string,unknown>,projects:unknown[]){
     for(const value of records){
       if(!value||typeof value!=='object'||value.kind!==entity.kind||value.provider!==entity.provider||value.sourceId!==entity.sourceId||value.name!==entity.name)continue;
       const proof=value.nameProvenance;
-        if(!proof||typeof proof!=='object'||!['javtrailers','javdatabase','releaseindex'].includes(String(proof.provider)))continue;
+        if(!proof||typeof proof!=='object'||!['javtrailers','javdatabase','releaseindex','wikidata'].includes(String(proof.provider)))continue;
       const url=sourceURL(String(proof.provider),text(proof.sourceUrl,2048));
       if(url)return entityResponse({...entity,nameProvenance:{provider:String(proof.provider),sourceId:text(proof.sourceId),sourceUrl:url,fetchedAt:text(proof.fetchedAt,64)}});
     }
