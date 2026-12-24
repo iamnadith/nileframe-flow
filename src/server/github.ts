@@ -10,8 +10,8 @@ const jwks=createRemoteJWKSet(new URL('https://token.actions.githubusercontent.c
 import {callback,configured,connectGitHub,github,type Account,type GitHubRun} from './github-oauth';
 import {pool} from './github-pool';
 import {maintain} from './maintenance';
+import {authorizeWorkflow,authorizeWorkflowRun} from './github-workflow-trust';
 import {removeAccount,removedRuns} from './github-removal';
-const workflowPath='.github/workflows/flow-worker.yml';
 async function accountFor(env:Env,id:string){const row=await env.DB.prepare("SELECT * FROM accounts WHERE id=? AND state<>'removed'").bind(id).first<Account>();if(!row)throw new HTTPException(404,{message:'GitHub account not found.'});return row;}
 export const githubRoutes=new Hono<ContextEnv>();
 githubRoutes.get('/connect',connectGitHub);
@@ -52,16 +52,14 @@ export async function exchangeRunner(env:Env,raw:unknown){
   let payload;
   try{({payload}=await jwtVerify(input.assertion,jwks,{issuer:'https://token.actions.githubusercontent.com',audience:env.PUBLIC_ORIGIN,algorithms:['RS256'],maxTokenAge:'10 minutes',requiredClaims:['iat','exp','sub','run_id','repository_visibility']}));}
   catch{throw new HTTPException(401,{message:'GitHub could not verify this runner identity.'});}
-  const expectedWorkflow=`${account.repository}/${workflowPath}@refs/heads/${account.branch}`;
-  if(payload.runner_environment!=='github-hosted'||payload.repository_visibility!==account.visibility||payload.sha!==account.workflow_sha||String(payload.repository_owner_id)!==account.github_id||String(payload.repository_id)!==account.repository_id||payload.repository!==account.repository||payload.ref!=='refs/heads/'+account.branch||
-    payload.workflow_ref!==expectedWorkflow||(payload.job_workflow_ref!==undefined&&payload.job_workflow_ref!==expectedWorkflow)||!['schedule','workflow_dispatch'].includes(String(payload.event_name)))
-    throw new HTTPException(403,{message:'This workflow or repository is not authorized for the account.'});
+  await authorizeWorkflow(env,account,payload);
   if(payload.event_name==='schedule'){
     await maintain(env);
     await pool(env,'auto');
     return {scheduled:true};
   }
   const run=await github<GitHubRun>(env,account,'/repos/'+account.repository+'/actions/runs/'+payload.run_id);
+  authorizeWorkflowRun(run,payload);
   const match=/^Flow ([0-9a-f-]{36})$/.exec(run.display_title??'');
   const confirmed=match&&await env.DB.prepare(`UPDATE dispatches SET state='observed',run_id=?,updated_at=? WHERE id=? AND account_id=? AND
     (run_id IS NULL OR run_id=?) AND state IN ('dispatching','dispatched','observed','uncertain') RETURNING id,purpose`)

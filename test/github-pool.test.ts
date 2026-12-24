@@ -448,4 +448,17 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.match(workflow,/FLOW_MAX_SECONDS: '21000'/);
     assert.match(workflow,/options:\n\s+- transfer\n\s+- browse/);
   });
+  await t.test('verified source publication retires only replaced commits and does not extend old trust',async()=>{
+    await reset();await db.prepare('DELETE FROM worker_workflows').run();
+    await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at) VALUES('1','1','main','previous',?)").bind(now()-86400).run();
+    await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,expires_at) VALUES('1','1','main','expired',?,?)").bind(now()-86400,now()-1).run();
+    const start=now(),account=(await db.prepare("SELECT * FROM accounts WHERE id='1'").first<Account>())!;
+    await provision(env,account);
+    const previous=(await db.prepare("SELECT expires_at FROM worker_workflows WHERE sha='previous'").first<number>('expires_at'))!;
+    assert.ok(previous>=start+21600&&previous<=now()+21600);
+    assert.equal(await db.prepare("SELECT expires_at FROM worker_workflows WHERE sha='head'").first('expires_at'),null);
+    assert.equal(await db.prepare("SELECT count(*)::int n FROM worker_workflows WHERE sha='expired'").first('n'),0);
+    await provision(env,(await db.prepare("SELECT * FROM accounts WHERE id='1'").first<Account>())!);
+    assert.equal(await db.prepare("SELECT expires_at FROM worker_workflows WHERE sha='previous'").first('expires_at'),previous);
+  });
 });

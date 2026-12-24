@@ -93,6 +93,9 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
       await reset();swap=true;await reconcileProcessing(env);assert.equal((await read(job.id)).stage,'processing');
       swap=false;await reset();await reconcileProcessing(env);assert.equal((await read(job.id)).status,'completed');
       assert.equal(await db.prepare("SELECT count(*) AS n FROM events WHERE job_id=? AND kind='processing_reconciled'").bind(job.id).first('n'),1);
+      await db.prepare('UPDATE jobs SET processing_checked_at=0 WHERE id=?').bind(job.id).run();
+      await reconcileProcessing(env);
+      assert.equal(await db.prepare("SELECT count(*) AS n FROM events WHERE job_id=? AND kind='processing_reconciled'").bind(job.id).first('n'),1,'Unchanged completed-media checks do not append repeated audit events');
       await reset();await db.prepare("UPDATE jobs SET status='failed',error='request_failed' WHERE id=?").bind(job.id).run();
       await reconcileProcessing(env);assert.equal((await read(job.id)).status,'completed');
       await reset();await db.prepare('UPDATE jobs SET metadata_version=1 WHERE id=?').bind(job.id).run();

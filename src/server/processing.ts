@@ -9,7 +9,7 @@ export async function reconcileProcessing(env:Env){
     SELECT id FROM jobs WHERE panel_deleted_at=0 AND (status IN ('queued','completed','paused') OR status='failed' AND error IN ('request_failed','metadata_sync_pending','The retry limit was reached.','The worker lease expired.'))
     AND stage IN ('registered','processing','completed')
     AND media_id IS NOT NULL AND processing_checked_at<=? ORDER BY processing_checked_at,id
-    LIMIT 8 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(now(),now()-30).all<Job&{processing_checked_at:number}>()).results;
+    LIMIT 8 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(now(),now()-30).all<Job&{processing_checked_at:number;error:string|null}>()).results;
   await Promise.all(jobs.map(async job=>{
     try{
       const panel=await destination(env,job.panel_id);
@@ -44,6 +44,8 @@ export async function reconcileProcessing(env:Env){
       const ready=receipt.processorStatus==='ready';
       const synced=job.metadata_version===job.metadata_synced_version||job.metadata_version===0&&!job.reference_code;
       const status=ready?(synced?'completed':job.status):'failed',stage=ready?'completed':job.stage;
+      const error=ready?status==='completed'||job.status==='queued'?null:'metadata_sync_pending':'processing_failed';
+      if(stage===job.stage&&status===job.status&&error===job.error)return;
       // The response may race a claim, metadata edit, pause, reset or retry.
       // Only apply it to the precise unclaimed snapshot we checked.
       await env.DB.prepare(`WITH changed AS (UPDATE jobs SET stage=?,status=?,error=?,updated_at=?
@@ -52,7 +54,7 @@ export async function reconcileProcessing(env:Env){
         AND processing_checked_at=? RETURNING id)
         INSERT INTO events(job_id,kind,data,dedupe,created_at)
         SELECT id,'processing_reconciled',?,?,? FROM changed ON CONFLICT(dedupe) DO NOTHING`)
-        .bind(stage,status,ready?status==='completed'||job.status==='queued'?null:'metadata_sync_pending':'processing_failed',now(),job.id,job.status,job.stage,job.generation,job.metadata_version,
+        .bind(stage,status,error,now(),job.id,job.status,job.stage,job.generation,job.metadata_version,
           job.metadata_synced_version,job.media_id,job.upload_id,job.sha256,job.object_key,job.processing_checked_at,
           JSON.stringify({mediaId:job.media_id,processorStatus:receipt.processorStatus,status}),
           `processing:${job.id}:${job.generation}:${job.processing_checked_at}`,now()).run();

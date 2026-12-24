@@ -97,7 +97,18 @@ async function publish(env:Env,account:Account,key:string){
     const decoded=new TextDecoder().decode(Uint8Array.from(atob(verified.content.replaceAll('\n','')),c=>c.charCodeAt(0)));
     if(decoded!==content)throw new HTTPException(502,{message:'A worker source file did not verify. Dispatch is paused until synchronization succeeds.'});
   }
-  await env.DB.prepare("UPDATE accounts SET workflow_sha=?,worker_version=?,state='ready',last_error=NULL,sync_key=NULL,sync_until=NULL,updated_at=? WHERE id=? AND sync_key=?")
-    .bind(pinned.object.sha,workerVersion,now(),account.id,key).run();
+  await env.DB.batch([
+    env.DB.prepare(`WITH changed AS (
+      UPDATE accounts SET workflow_sha=?,worker_version=?,state='ready',last_error=NULL,sync_key=NULL,sync_until=NULL,updated_at=?
+      WHERE id=? AND sync_key=? RETURNING id,repository_id,branch
+    ), retired AS (
+      UPDATE worker_workflows h SET expires_at=coalesce(h.expires_at,?) FROM changed c
+      WHERE h.account_id=c.id AND (h.repository_id<>c.repository_id OR h.branch<>c.branch OR h.sha<>?) RETURNING h.account_id
+    ) INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,expires_at)
+      SELECT id,repository_id,branch,?,?,NULL FROM changed
+      ON CONFLICT(account_id,repository_id,branch,sha) DO UPDATE SET verified_at=excluded.verified_at,expires_at=NULL`)
+      .bind(pinned.object.sha,workerVersion,now(),account.id,key,now()+21600,pinned.object.sha,pinned.object.sha,now()),
+    env.DB.prepare('DELETE FROM worker_workflows WHERE expires_at<=?').bind(now()),
+  ]);
   return {repository,repositoryId:account.repository_id};
 }

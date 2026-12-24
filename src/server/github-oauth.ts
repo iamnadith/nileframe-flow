@@ -14,7 +14,7 @@ export type GitHubRepository={
   id:number;owner:GitHubUser;full_name:string;default_branch:string;private:boolean;fork:boolean;archived:boolean;disabled:boolean;
   source?:{id:number};parent?:{id:number};
 };
-export type GitHubRun={id:number;status:string;display_title?:string;html_url:string;run_attempt:number;path?:string};
+export type GitHubRun={id:number;status:string;display_title?:string;html_url:string;run_attempt:number;path?:string;head_sha?:string;head_branch?:string;event?:string};
 export type GitHubContent={content:string};
 export const source='iamnadith/nileframe-flow';
 export const sourceId='1504166396';

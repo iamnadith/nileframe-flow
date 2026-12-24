@@ -1,0 +1,13 @@
+# Queued runner authorization and source failure follow-up
+
+Production run `51615366236` was rejected during OIDC exchange after worker source synchronization advanced the account's single allowed commit. A queued original run can legitimately retain the previously verified commit. OAuth reconnection does not fix that comparison.
+
+Provisioning now records only commits whose marker, workflow and Python source were verified at the pinned GitHub commit. Replacing a verified commit gives its history entry one six-hour retirement window; repeated syncs do not extend that old window. Unknown/expired commits, repository/owner/branch/workflow mismatches and revoked accounts remain rejected. Signed GitHub OIDC verification is unchanged. Before associating a dispatch or issuing credentials, Flow also checks the GitHub REST run's exact ID, head SHA, branch, event, workflow path, active status and first attempt against the signed identity. Account worker limits and original dispatch ownership still apply. Scheduled runs can wake the scheduler and do not receive transfer credentials.
+
+Migration 0028 seeds existing verified account pins. History is private, account-bound and removed when expired during source publication; explicit Flow resets clear it with other runner state. The current pin remains trusted through the account's verified provisioning state.
+
+Validation: ten real signed-JWT/real-PostgreSQL cases, 31 pool/provisioning cases, eight progress/deletion cases and five reset cases passed. Full TypeScript and scoped lint passed before final source packaging; the final combined build also passed all 28 migrations, compilation and static generation. The Python worker suites passed 153 tests.
+
+The two failed MNT-010/KIBD-016 downloads expose only `ValueError` in their historical runner logs. Both exact stored URLs validate and resolve locally with the same pinned adapter files, so a permanent source-identity error is not established. Safe error classification now distinguishes adapter settings rejection, failed source video resolution and unsafe output paths without logging exception messages, signed URLs or credentials. Unknown exceptions remain unknown. This diagnostic change does not prove those two production downloads are fixed; no blind retry or re-upload was performed. The separate PSD-309 completed-upload metadata failure also requires live follow-up.
+
+GitHub claim/run contracts were checked against [OIDC reference](https://docs.github.com/en/actions/reference/security/oidc) and [workflow run API](https://docs.github.com/en/rest/actions/workflow-runs#get-a-workflow-run).

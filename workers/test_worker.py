@@ -1016,6 +1016,32 @@ class UavContract(unittest.TestCase):
                 adapter.assert_called_once()
 
 
+    def test_source_adapter_failures_have_safe_distinct_codes_without_private_messages(self):
+        from uav_downloader.web import queue
+        import threading
+        cases=[('settings',ValueError('PRIVATE_URL_AND_TOKEN'),'source_settings_invalid',400),
+               ('download',ValueError('Video resolution failed'),'source_resolution_failed',502),
+               ('download',ValueError('Adapter destination escaped configured download root'),'unsafe_download_destination',409)]
+        for phase,error,code,status in cases:
+            with self.subTest(code=code),TemporaryDirectory() as root:
+                worker=runner.Worker('https://flow.example.test','fixture',root);worker.api=lambda *args:None
+                job={'id':'test','stage':'queued','source_url':'https://jable.tv/videos/abc-001/','quality':'highest','generation':1,'claimToken':'test'}
+                target='validate_job' if phase=='settings' else 'run_download'
+                with patch.object(queue,target,side_effect=error),self.assertRaises(runner.RemoteError) as caught:
+                    worker.download(job,Path(root),threading.Event())
+                self.assertEqual(caught.exception.code,code);self.assertEqual(caught.exception.status,status)
+                self.assertNotIn('PRIVATE_URL_AND_TOKEN',str(caught.exception))
+
+    def test_unknown_source_value_errors_are_never_misclassified(self):
+        from uav_downloader.web import queue
+        import threading
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root);worker.api=lambda *args:None
+            job={'id':'test','stage':'queued','source_url':'https://jable.tv/videos/abc-001/','quality':'highest','generation':1,'claimToken':'test'}
+            with patch.object(queue,'run_download',side_effect=ValueError('Unexpected private value')),self.assertRaises(ValueError):
+                worker.download(job,Path(root),threading.Event())
+
+
 class BrowseContract(unittest.TestCase):
     def test_metadata_resolves_source_before_lookup_and_preserves_original_task(self):
         class LookupReached(BaseException): pass
