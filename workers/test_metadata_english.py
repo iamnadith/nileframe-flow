@@ -47,6 +47,11 @@ class WikidataIdentity(unittest.TestCase):
         lookup.assert_called_once_with('\u5225\u540d')
         self.assertEqual(len(candidate['projectData']['performerLookups']),2)
 
+    def test_verified_bilingual_credit_does_not_consume_lookup_budget(self):
+        candidate={'projectData':{'entities':[{'kind':'performer','provider':'r18dev','name':'Known Name','originalName':self.native},{'kind':'performer','provider':'javdb','name':self.native},{'kind':'performer','provider':'javdb','name':'\u5225\u540d'}]}}
+        with patch.object(runner,'releaseindex_performer',return_value={'status':'verified','originalName':'\u5225\u540d','name':'Another Name'}) as lookup:runner.enrich_cast_profiles([candidate])
+        lookup.assert_called_once_with('\u5225\u540d')
+
     def test_budget_exhaustion_is_visible(self):
         candidate={'projectData':{'entities':[{'kind':'performer','name':self.native}]}}
         token=runner._metadata_deadline.set(0)

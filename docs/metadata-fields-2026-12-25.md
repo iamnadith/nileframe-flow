@@ -25,3 +25,12 @@ JUR-944 and NACT-231 still contain the excluded technical tag LTX Crack in saved
 The audit tool rejects a substituted media binding, requires both catalog passes for each reference, and reports language gaps separately. TypeScript and scoped ESLint pass; the exact-binding rejection was verified with a disposable modified snapshot.
 
 Reproduce from local snapshots with `node --import tsx tools/audit-metadata-fields.ts <flow.json> <primary-catalogs.json> <extra-catalogs.json> <panel.json>`. Snapshot files remain ignored and contain no connection credentials.
+
+
+## Repair preview follow-up
+
+Fresh translation service checks succeeded. Regenerated candidates recover the five previously missing English descriptions for IPTD-306, IPTD-318, KIBD-016, URAD-056 and WNZ-305. Machine translations retain engine/source-hash provenance and reviewed=false; they are not claimed to be human-verified translations. FSET-335 resolves four collected source identities to English, and the MNT-010 targeted budget check resolves Saki Koto plus Ry? Natsume within 25 seconds.
+
+The worker no longer repeats profile lookup for an exact native name already mapped to English by a trusted bilingual credit. This preserves time for genuinely unresolved names. The follow-up passes 165 Python tests and the production build at 2026-12-24T21:36:48Z.
+
+A private repair plan binds each of the eleven previews to its existing job/asset/upload/media IDs and expected metadata version. It retains existing saved fields absent from a weaker candidate (notably JPDRS-1665 description); it is not an automatic overwrite plan. All entries remain unapplied and require review. Two descriptions, missing cast credits, four directors, six series fields and all optional captions remain unresolved by the checked evidence. Production worker reconciliation and authenticated refresh/apply remain open; a browser runtime reset did not restore authenticated browser access.

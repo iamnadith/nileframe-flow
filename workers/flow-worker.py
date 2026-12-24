@@ -333,6 +333,9 @@ def reuse_identity_hints(candidates, hints):
 
 def enrich_cast_profiles(candidates):
     known={item.get('originalName') for candidate in candidates for item in candidate.get('projectData',{}).get('performerLookups',[]) if item.get('status')=='verified'}
+    known.update(entity['originalName'] for candidate in candidates for entity in candidate.get('projectData',{}).get('entities',[])
+                 if entity.get('kind')=='performer' and latin_text(entity.get('name')) and isinstance(entity.get('originalName'),str) and not latin_text(entity['originalName'])
+                 and (entity.get('provider') in {'libredmm','r18dev','javtrailers'} or entity.get('identityEvidence')=='profile'))
     attempted=set()
     for candidate in candidates:
         data=candidate.get('projectData',{})
