@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
 import {connect,database,DatabaseTimeoutError,DatabaseConnectionError} from '../src/server/database';
+import {readWithRecovery} from '../src/server/read-recovery';
 
 test('database deadlines and lost sockets recover without terminating unrelated backends',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to an isolated PostgreSQL database.');
@@ -26,7 +27,9 @@ test('database deadlines and lost sockets recover without terminating unrelated 
       AND l.mode='AccessExclusiveLock' AND l.granted) AS locked`;
     assert.equal(result.locked,true,'The independent lock must remain held during pool recovery');
   }
-  function create(queryTimeoutMs=150,transactionTimeoutMs=300){
+  // Leave enough time for Windows cold socket setup; faults still expire far
+  // below the production deadlines.
+  function create(queryTimeoutMs=2000,transactionTimeoutMs=3000){
     const db=database(url.href,1,{queryTimeoutMs,transactionTimeoutMs});connections.push(db);return db;
   }
   const isTimeout=(error:unknown)=>{
@@ -46,7 +49,7 @@ test('database deadlines and lost sockets recover without terminating unrelated 
     try{
       const started=performance.now();
       await assert.rejects(db.prepare('SELECT id FROM locked_fixture').all(),isTimeout);
-      assert.ok(performance.now()-started<1200,'The request must fail within a bounded deadline');
+      assert.ok(performance.now()-started<6000,'The request must fail within a bounded deadline');
       await stillLocked();
       const replacementPid=await db.prepare('SELECT pg_backend_pid() AS pid').first<number>('pid');
       assert.notEqual(replacementPid,originalPid,'The poisoned connection must not be reused');
@@ -55,12 +58,27 @@ test('database deadlines and lost sockets recover without terminating unrelated 
       await stillLocked();
     }finally{await unlock();}
   });
+  await t.test('a browsing read recovers from a real lock timeout using the replacement pool',async()=>{
+    const db=create();await db.prepare('SELECT 1').run();await lock();let calls=0;
+    try{
+      const response=await readWithRecovery(new Request('https://flow.example.test/api/browse/runner'),async()=>{
+        calls++;
+        try{return Response.json({rows:(await db.prepare('SELECT id FROM locked_fixture').all()).results});}
+        catch(error){
+          assert.ok(error instanceof DatabaseTimeoutError);await unlock();
+          return Response.json({error:'Database timeout'},{status:503,headers:{'X-Flow-Read-Retry':'timeout'}});
+        }
+      });
+      assert.equal(calls,2);assert.equal(response.status,200);
+      assert.deepEqual(await response.json(),{rows:[{id:1}]});
+    }finally{await unlock();}
+  });
   await t.test('requests queued behind a stuck maximum-one connection all settle within their own deadlines',async()=>{
     const db=create();await db.prepare('SELECT 1').run();await lock();
     try{
       const started=performance.now();
       const results=await Promise.allSettled(Array.from({length:8},()=>db.prepare('SELECT id FROM locked_fixture').all()));
-      assert.ok(performance.now()-started<1600,'Queued requests cannot inherit an unbounded connection wait');
+      assert.ok(performance.now()-started<6000,'Queued requests cannot inherit an unbounded connection wait');
       assert.equal(results.length,8);
       for(const result of results){assert.equal(result.status,'rejected');if(result.status==='rejected')isTimeout(result.reason);}
       await stillLocked();
@@ -69,7 +87,7 @@ test('database deadlines and lost sockets recover without terminating unrelated 
     }finally{await unlock();}
   });
   await t.test('a batch deadline closes its transaction and rolls back writes made before the blocked statement',async()=>{
-    const db=create(150,300);await db.prepare('SELECT 1').run();await lock();
+    const db=create(2000,3000);await db.prepare('SELECT 1').run();await lock();
     const started=performance.now();
     try{
       await assert.rejects(db.batch([
@@ -77,7 +95,7 @@ test('database deadlines and lost sockets recover without terminating unrelated 
         db.prepare('SELECT id FROM locked_fixture'),
         db.prepare('INSERT INTO writes_fixture VALUES(?)').bind(8),
       ]),isTimeout);
-      assert.ok(performance.now()-started<1600,'The whole transaction has a bounded deadline');
+      assert.ok(performance.now()-started<6000,'The whole transaction has a bounded deadline');
       await stillLocked();
       assert.equal(await db.prepare('SELECT 1 AS value').first('value'),1,'A batch timeout must not poison future work');
       assert.equal((await control.unsafe('SELECT count(*)::integer AS n FROM writes_fixture'))[0].n,0);

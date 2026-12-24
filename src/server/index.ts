@@ -30,7 +30,7 @@ app.onError((error,c)=>{
     c.header('X-Flow-Read-Retry','1');
     return c.json({error:'The database connection was interrupted. Flow is reconnecting; retry shortly.',code:'database_connection_interrupted'},503);
   }
-  if(error instanceof DatabaseTimeoutError)return c.json({error:'The database is busy or its connection stalled. Retry shortly.'},503);
+  if(error instanceof DatabaseTimeoutError){c.header('X-Flow-Read-Retry','timeout');return c.json({error:'The database is busy or its connection stalled. Retry shortly.'},503);}
   if(error instanceof HTTPException) return c.json({error:error.message},error.status);
   if(error instanceof ZodError) return c.json({error:'Invalid request.',fields:error.issues.map(i=>({path:i.path.join('.'),message:i.message}))},400);
   const code=(error as {code?:unknown}).code;
