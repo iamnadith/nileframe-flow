@@ -1,9 +1,11 @@
 import {now} from './security';
 import type {Env} from './types';
+import {blockUnavailableConnections} from './connection-recovery';
 
 export async function maintain(env: Env) {
   const scheduled=await env.DB.prepare('UPDATE pool_lock SET maintained_at=? WHERE id=1 AND maintained_at<=? RETURNING id').bind(now(),now()-30).first();
   if(!scheduled)return;
+  await blockUnavailableConnections(env);
   await env.DB.batch([
     env.DB.prepare('DELETE FROM flow_operations WHERE expires_at<?').bind(now()),
     env.DB.prepare("UPDATE jobs SET status='blocked' WHERE status='failed' AND error='panel_approval_required'"),

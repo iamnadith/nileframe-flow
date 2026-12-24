@@ -1768,16 +1768,18 @@ class Worker:
         except RemoteError as error:
             # Persistent authorization, metadata conflicts, or changed file
             # identity require a person; network/server failures can retry.
-            blocked=error.status==428 or error.code=='panel_approval_required'
+            dashboard_blocked=error.code=='dashboard_authorization_required'
+            blocked=error.status==428 or error.code=='panel_approval_required' or dashboard_blocked
             outcome='blocked' if blocked else 'retry' if error.status>=500 or error.status==429 else 'failed'
-            code='panel_approval_required' if blocked else error.code
+            code='dashboard_authorization_required' if dashboard_blocked else 'panel_approval_required' if blocked else error.code
             self.release(job,outcome,code)
-            safe_code=code if code in {'panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete'} else 'request_failed'
+            safe_code=code if code in {'dashboard_authorization_required','panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete'} else 'request_failed'
             asset=job['asset_id'] if re.fullmatch(r'[0-9a-fA-F-]{36}',str(job.get('asset_id') or '')) else 'unknown'
             stage=job.get('stage') if job.get('stage') in STAGES else 'unknown'
             operation=error.operation if error.operation in {'claim_transfer','sync_metadata','checkpoint','destination','heartbeat','release','panel_upload_status','panel_create_upload','panel_upload_part_grant','panel_complete_upload','panel_registration'} else 'transfer'
             print('Flow transfer '+outcome+' asset='+asset+' stage='+stage+' operation='+operation+' code='+safe_code+' HTTP '+str(error.status),file=sys.stderr,flush=True)
-            if blocked:print('Approve Flow on the destination Media Panel before retrying this transfer.',file=sys.stderr,flush=True)
+            if dashboard_blocked:print('Reconnect Nileframe Dashboard in Flow Connections to resume synchronization. Existing uploaded media is retained.',file=sys.stderr,flush=True)
+            elif blocked:print('Approve Flow on the destination Media Panel before retrying this transfer.',file=sys.stderr,flush=True)
             return outcome
         except Exception as error:
             self.release(job, 'retry', type(error).__name__)
@@ -1872,10 +1874,15 @@ class Worker:
 
     def _lookup_metadata(self, task):
         candidates, errors = [], []
+        overall_deadline = _metadata_deadline.get()
+        # Slow optional catalogs must not consume the time needed to resolve
+        # credited identities and translate an already fetched synopsis.
+        provider_deadline = min(time.monotonic() + 135, overall_deadline - 65) if overall_deadline is not None else time.monotonic() + 135
         for provider, lookup in [('libredmm', libredmm_metadata),('r18dev',lambda code:r18dev_metadata(code,identity=next((item for item in candidates if item['provider']=='libredmm'),None))),
                                  ('javdatabase',lambda code:english_catalog_metadata(code,'javdatabase')),('javmost',lambda code:english_catalog_metadata(code,'javmost')),('avchecker',avchecker_metadata),
                                  ('javtrailers',lambda code:javtrailers_metadata(code,next((item for item in candidates if item['provider']=='libredmm'),None))),
                                  ('javlibrary', javlibrary_metadata), ('javdb', javdb_metadata), ('javbus', javbus_metadata),('javguru',javguru_metadata)]:
+            phase_budget = _metadata_deadline.set(provider_deadline)
             try:
                 _phase.set('looking up reference-code metadata')
                 candidates.append(lookup(task['referenceCode']))
@@ -1895,9 +1902,15 @@ class Worker:
                 }:
                     reason = str(error)
                 errors.append({'provider': provider, 'error': reason})
+            finally:
+                _metadata_deadline.reset(phase_budget)
         if candidates:
             try:
-                enrich_cast_profiles(candidates)
+                profile_budget = _metadata_deadline.set(overall_deadline - 35 if overall_deadline is not None else time.monotonic() + 30)
+                try:
+                    enrich_cast_profiles(candidates)
+                finally:
+                    _metadata_deadline.reset(profile_budget)
                 candidates=[english_metadata(task['referenceCode'],candidates,task.get('sourceTitle'),translate_missing=True)]
             except Exception as error:
                 report_failure(error,phase='validating English metadata')

@@ -15,15 +15,15 @@ export async function api<T=Record<string,unknown>>(path:string,data?:unknown,me
   return output;
 }
 export function useResource<T>(path:string,enabled=true,interval=7000) {
-  const [data,setData]=useState<T>(),[error,setError]=useState<ApiError>(),[revision,setRevision]=useState(0);
+  const [snapshot,setSnapshot]=useState<{path:string;data?:T;error?:ApiError}>({path}),[revision,setRevision]=useState(0);
   const refresh=useCallback(()=>setRevision(value=>value+1),[]);
   useEffect(()=>{window.addEventListener('flow-refresh',refresh);return()=>window.removeEventListener('flow-refresh',refresh);},[refresh]);
   useEffect(()=>{
     if(!enabled) return;
     const controller=new AbortController();let timer:ReturnType<typeof setTimeout>;
     async function read(){
-      try { const next=await api<T>(path,undefined,'GET',controller.signal);if(controller.signal.aborted)return;setData(next);setError(undefined); }
-      catch(error){if(!controller.signal.aborted)setError(error instanceof ApiError?error:new ApiError('Cannot reach the Flow API.',0));}
+      try { const next=await api<T>(path,undefined,'GET',controller.signal);if(controller.signal.aborted)return;setSnapshot({path,data:next}); }
+      catch(error){if(!controller.signal.aborted)setSnapshot(previous=>({path,data:previous.path===path?previous.data:undefined,error:error instanceof ApiError?error:new ApiError('Cannot reach the Flow API.',0)}));}
       if(!controller.signal.aborted) timer=setTimeout(tick,interval);
     }
     function tick(){
@@ -31,7 +31,9 @@ export function useResource<T>(path:string,enabled=true,interval=7000) {
     }
     void read();return()=>{controller.abort();clearTimeout(timer);};
   },[path,enabled,revision,interval]);
-  return {data,error,refresh};
+  // Identity changes hide the previous resource during render, before effects
+  // run. Refreshes of the same identity retain their last successful data.
+  return {data:snapshot.path===path?snapshot.data:undefined,error:snapshot.path===path?snapshot.error:undefined,refresh};
 }
 export type Panel={id:string;connection_id:string;name:string;origin:string;role:string;enabled:number};
 export type Job={id:string;asset_id:string;upload_id:string;title:string;reference_code:string;source_url:string;quality:string;panel_id:string;status:string;stage:string;bytes:number;uploaded_bytes:number;total_bytes:number|null;media_id:string|null;metadata_status?:string;error:string|null;updated_at:number};

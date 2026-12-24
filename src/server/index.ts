@@ -4,7 +4,8 @@ import { HTTPException } from 'hono/http-exception';
 import { z, ZodError } from 'zod';
 import type { ContextEnv } from './types';
 import { boundedJson, digest, externalJson, now, random, seal } from './security';
-import { destination, getSettings, saveSettings, settingsInput, syncPanels } from './connections';
+import { DashboardAuthorizationError,destination, getSettings, saveSettings, settingsInput, syncPanels } from './connections';
+import {resumeConnectionJobs} from './connection-recovery';
 import { appendEvent, checkpoint, checkpointInput, claimJob, controlJob, createJob, jobInput, requireClaim } from './jobs';
 import { githubRoutes, exchangeRunner } from './github';
 import { uploadRoutes } from './uploads';
@@ -20,6 +21,7 @@ export {maintain} from './maintenance';
 const app=new Hono<ContextEnv>();
 app.use('/api/*',async(c,next)=>{ await next(); c.header('Cache-Control','no-store'); c.header('X-Content-Type-Options','nosniff'); c.header('Referrer-Policy','no-referrer'); });
 app.onError((error,c)=>{
+  if(error instanceof DashboardAuthorizationError)return c.json({error:error.message,code:error.code},409);
   if(error instanceof DatabaseTimeoutError)return c.json({error:'The database is busy or its connection stalled. Retry shortly.'},503);
   if(error instanceof HTTPException) return c.json({error:error.message},error.status);
   if(error instanceof ZodError) return c.json({error:'Invalid request.',fields:error.issues.map(i=>({path:i.path.join('.'),message:i.message}))},400);
@@ -46,7 +48,7 @@ app.use('/api/*',async(c,next)=>{
 app.route('/api',operator);
 app.get('/api/health',async c=>{
   await c.env.DB.prepare('SELECT 1 AS ready').first();
-  return c.json({name:'Nileframe Flow',version:1,release:'metadata-v7-access-recovery',status:'ok',database:'ready'});
+  return c.json({name:'Nileframe Flow',version:1,release:'metadata-v7-sync-recovery',status:'ok',database:'ready'});
 });
 app.route('/api/github',githubRoutes);
 app.route('/api',browseRoutes);
@@ -85,18 +87,21 @@ app.get('/api/connect/callback',async c=>{
   await c.env.DB.prepare(`INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES(?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET tokens=excluded.tokens,expires_at=excluded.expires_at,name=excluded.name,status='connected',refresh_lock=NULL,refresh_until=NULL`)
     .bind(id,settings.dashboard,me.sub,me.name||me.email||'Nileframe account',await seal(c.env,tokens,'connection:'+id),now()+tokens.expires_in).run();
-  await syncPanels(c.env,id); return c.redirect('/?view=connections&connected=1');
+  await syncPanels(c.env,id); await resumeConnectionJobs(c.env,id); return c.redirect('/?view=connections&connected=1');
 });
 app.get('/api/connections',async c=>c.json({connections:(await c.env.DB.prepare('SELECT id,dashboard,name,status FROM connections').all()).results,
   panels:(await c.env.DB.prepare('SELECT id,connection_id,name,origin,role,enabled,installation_id FROM panels ORDER BY name').all()).results}));
-app.post('/api/connections/:id/sync',async c=>c.json({panels:await syncPanels(c.env,c.req.param('id'))}));
+app.post('/api/connections/:id/sync',async c=>{
+  const id=c.req.param('id'),panels=await syncPanels(c.env,id);await resumeConnectionJobs(c.env,id);return c.json({panels});
+});
 app.delete('/api/connections/:id',async c=>{
   await c.env.DB.batch([c.env.DB.prepare("UPDATE connections SET status='disconnected',tokens='',refresh_lock=NULL,refresh_until=NULL WHERE id=?").bind(c.req.param('id')),
     c.env.DB.prepare('UPDATE panels SET enabled=0 WHERE connection_id=?').bind(c.req.param('id'))]); return c.json({ok:true});
 });
 app.get('/api/overview',async c=>{
   const [counts,recent,workers,watchers]=await c.env.DB.batch([
-    c.env.DB.prepare(`SELECT CASE WHEN media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status='queued' AND error IS NULL THEN 'transferred' ELSE status END AS status,count(*) AS total,sum(bytes) AS bytes,sum(uploaded_bytes) AS uploaded_bytes FROM jobs GROUP BY 1`),
+    c.env.DB.prepare(`SELECT CASE WHEN media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' THEN 'transferred' ELSE status END AS status,count(*) AS total,sum(bytes) AS bytes,sum(uploaded_bytes) AS uploaded_bytes FROM jobs GROUP BY 1
+      UNION ALL SELECT 'followup_attention',count(*),0,0 FROM jobs WHERE media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' AND (error IS NOT NULL OR status IN ('failed','blocked'))`),
     c.env.DB.prepare('SELECT id,title,status,stage,bytes,uploaded_bytes,total_bytes,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id,error,panel_id FROM jobs ORDER BY updated_at DESC LIMIT 12'),
     c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed'"),
     c.env.DB.prepare('SELECT count(*) AS total,sum(enabled) AS enabled FROM watchers')]);
@@ -217,7 +222,7 @@ app.post('/api/worker/jobs/:id/destination',async c=>{
 });
 app.post('/api/worker/jobs/:id/release',async c=>{
   const input=claimInput.extend({outcome:z.enum(['processing','retry','failed','cancelled','paused','blocked']),reason:z.string().max(500).default('')}).parse(await boundedJson(c.req.raw));
-  if(input.outcome==='blocked'&&input.reason!=='panel_approval_required')throw new HTTPException(400,{message:'A blocked transfer requires an actionable approval reason.'});
+  if(input.outcome==='blocked'&&!['panel_approval_required','dashboard_authorization_required'].includes(input.reason))throw new HTTPException(400,{message:'A blocked transfer requires an actionable approval reason.'});
   const job=await requireClaim(c.env,c.req.param('id'),c.get('account'),input.claimToken,input.generation);
   const waiting=input.outcome==='processing';
   if(waiting && (job.stage!=='processing'||!job.media_id)) throw new HTTPException(409,{message:'Processing requires a registered media receipt.'});

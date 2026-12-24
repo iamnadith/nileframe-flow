@@ -7,7 +7,7 @@ import {digest,now,seal} from '../src/server/security';
 import {transferProgress} from '../src/components/transfer-table';
 import type {Env,Job} from '../src/server/types';
 import {reconcileProcessing} from '../src/server/processing';
-import {transferGroup,isTransferPending} from '../src/lib/transfer-state';
+import {transferGroup,isTransferPending,hasTransferAttention} from '../src/lib/transfer-state';
 
 test('upload telemetry is distinct from downloaded bytes and never certifies media readiness',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Use a disposable PostgreSQL database.');
@@ -98,7 +98,8 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
       race=false;await reset();globalThis.fetch=async()=>{throw Error('Remote unavailable');};
       await reconcileProcessing(env);assert.equal((await read(job.id)).status,'queued');
       const current=await read(job.id);assert.equal(transferGroup({...current,error:null}),'completed');assert.equal(isTransferPending({...current,error:null}),false);
-      assert.equal(isTransferPending({...current,status:'failed',error:'processing_failed'}),true);
+      assert.equal(isTransferPending({...current,status:'failed',error:'processing_failed'}),false);
+      assert.equal(hasTransferAttention({...current,status:'failed',error:'processing_failed'}),true);
       await db.prepare("UPDATE jobs SET status='completed' WHERE id=?").bind(job.id).run();
     }finally{globalThis.fetch=original;}
   });
@@ -143,7 +144,7 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
     assert.deepEqual(transferProgress(fixture),{label:'Uploading',detail:'200 B / 1000 B - 20%',value:20});
     assert.equal(transferProgress({...fixture,uploaded_bytes:1000}).label,'Confirming upload');
     assert.equal(transferProgress({...fixture,stage:'processing'}).value,null);
-    assert.equal(transferProgress({...fixture,stage:'completed'}).label,'Syncing metadata');
+    assert.equal(transferProgress({...fixture,stage:'completed'}).label,'Media processed');
     assert.equal(transferProgress({...fixture,status:'completed',stage:'completed'}).label,'Media ready');
   });
 });

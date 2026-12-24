@@ -1,0 +1,23 @@
+import {now} from './security';
+import type {Env} from './types';
+
+// A destination authorization failure is a recoverable follow-up state. Never
+// advance media identity, re-upload a file, or take an active worker's claim.
+export async function blockUnavailableConnections(env:Env){
+  return env.DB.prepare(`UPDATE jobs j SET status='blocked',error='dashboard_authorization_required',updated_at=?
+    WHERE j.status IN ('queued','failed') AND (j.error IS NULL OR j.error IN ('request_failed','dashboard_authorization_required'))
+    AND EXISTS(SELECT 1 FROM panels p JOIN connections c ON c.id=p.connection_id
+      WHERE p.id=j.panel_id AND c.status='reauthorize')`)
+    .bind(now()).run();
+}
+
+export async function resumeConnectionJobs(env:Env,connectionId:string){
+  return env.DB.prepare(`WITH recovered AS (
+    UPDATE jobs j SET status='queued',error=NULL,attempts=0,available_at=?,updated_at=?,claim_hash=NULL,lease_until=NULL
+    WHERE j.status IN ('blocked','failed') AND j.error='dashboard_authorization_required'
+    AND EXISTS(SELECT 1 FROM panels p JOIN connections c ON c.id=p.connection_id
+      WHERE p.id=j.panel_id AND p.enabled=1 AND p.connection_id=? AND c.status='connected') RETURNING id,generation)
+    INSERT INTO events(job_id,kind,data,dedupe,created_at)
+    SELECT id,'dashboard_connection_restored',json_build_object('generation',generation)::text,?||id,? FROM recovered`)
+    .bind(now(),now(),connectionId,'dashboard-restored:'+crypto.randomUUID()+':',now()).run();
+}

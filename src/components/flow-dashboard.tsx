@@ -83,7 +83,7 @@ function Workspace(){
   }
   function follow(event:MouseEvent<HTMLAnchorElement>,next:string){if(!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey&&event.button===0){event.preventDefault();navigate(next);}}
   const current=navigation.find(item=>item.id===view)!;
-  const queued=total(['queued']),running=total(['running','processing']),attention=total(['failed','blocked']),completed=total(['completed','transferred']);
+  const queued=total(['queued']),running=total(['running','processing']),attention=total(['failed','blocked','followup_attention']),completed=total(['completed','transferred']);
   return <>
     <Sidebar className="flow-sidebar" collapsible="icon">
       <SidebarHeader className="gap-4 p-3">

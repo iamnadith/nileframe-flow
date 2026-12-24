@@ -23,10 +23,11 @@ async function handle(request:Request) {
     GITHUB_CLIENT_ID,GITHUB_CLIENT_SECRET,ALLOW_LOOPBACK};
   const response=await app.fetch(request,env);
   const path=new URL(request.url).pathname;
-  if(response.status===302&&path==='/api/github/callback'){
+  if(response.status===302&&['/api/github/callback','/api/connect/callback'].includes(path)){
     const target=response.headers.get('location');
-    if(target&&new URL(target,request.url).searchParams.get('github')==='connected')after(async()=>{
-      try{await maintain(env);await pool(env,'auto');}catch{console.warn('Worker dispatch after GitHub connection deferred.');}
+    const result=target?new URL(target,request.url).searchParams:null;
+    if(path==='/api/github/callback'?result?.get('github')==='connected':result?.get('connected')==='1')after(async()=>{
+      try{await maintain(env);await pool(env,'auto');}catch{console.warn('Worker dispatch after connection deferred.');}
     });
   }
   if(response.ok&&request.method==='GET'&&['/api/jobs','/api/overview','/api/worker/work-state'].includes(path))after(async()=>{
@@ -34,7 +35,7 @@ async function handle(request:Request) {
     try{await reconcileProcessing(env);}catch{console.warn('Processing status refresh deferred.');}
     try{await wakeWorkerPool(env);}catch{console.warn('Worker dispatch refresh deferred.');}
   });
-  const workChanged=request.method==='POST'&&/^\/api\/(browse\/(pages|transfers|runner)|panels\/[^/]+\/authorize|jobs(?:\/[^/]+\/(?:control|reference-code|metadata(?:\/(?:approve|enrich))?))?|watchers\/[^/]+\/control|uploads\/[^/]+\/completion|github\/accounts\/[^/]+\/(control|provision))$/.test(path);
+  const workChanged=request.method==='POST'&&/^\/api\/(connections\/[^/]+\/sync|browse\/(pages|transfers|runner)|panels\/[^/]+\/authorize|jobs(?:\/[^/]+\/(?:control|reference-code|metadata(?:\/(?:approve|enrich))?))?|watchers\/[^/]+\/control|uploads\/[^/]+\/completion|github\/accounts\/[^/]+\/(control|provision))$/.test(path);
   const accountRemoved=request.method==='DELETE'&&/^\/api\/github\/accounts\/[^/]+$/.test(path);
   const groupsChanged=request.method==='PUT'&&/^\/api\/panels\/[^/]+\/metadata-groups$/.test(path);
   if(response.ok&&(workChanged||accountRemoved||groupsChanged)){

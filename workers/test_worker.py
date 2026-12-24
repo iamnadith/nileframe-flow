@@ -929,6 +929,15 @@ class TransferOutcomes(unittest.TestCase):
             self.assertNotIn('untrusted_private_code',errors.getvalue())
         with patch.object(runner,'main',return_value=1):self.assertEqual(runner.entrypoint(),1)
 
+    def test_dashboard_authorization_blocks_followup_without_another_download(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            job={'id':'job','asset_id':'00000000-0000-4000-8000-000000000000','upload_id':'upload','generation':7,'claimToken':'token','stage':'processing','media_id':'existing-media'}
+            with patch.object(worker,'panel',side_effect=runner.RemoteError(409,'dashboard_authorization_required','PRIVATE_TOKEN')),patch.object(worker,'release') as released,patch.object(worker,'download') as download,redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(worker.process(job),'blocked')
+            released.assert_called_once_with(job,'blocked','dashboard_authorization_required');download.assert_not_called()
+            self.assertIn('Reconnect Nileframe Dashboard',errors.getvalue());self.assertNotIn('Approve Flow',errors.getvalue());self.assertNotIn('PRIVATE_TOKEN',errors.getvalue())
+
     @patch.object(runner.shutil,'disk_usage')
     def test_upload_progress_counts_only_confirmed_parts_and_is_throttled(self,disk_usage):
         disk_usage.return_value.free=2*1024**3

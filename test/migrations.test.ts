@@ -88,6 +88,26 @@ test('build migrations tolerate inherited timeouts and contention without changi
     assert.equal(rows.find(row=>row.id==='cancelled')!.job_status,'cancelled');assert.equal(JSON.parse(rows.find(row=>row.id==='manual')!.metadata).patch.title,'Manual title');
     assert.deepEqual(await migrate(sql,files.slice(target)),[]);
   });
+  await t.test('translation budget repair retries only incomplete automatic records and preserves live claims',async()=>{
+    const {sql}=await fixture();
+    const names=(await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort();
+    const files=await Promise.all(names.map(async name=>({name,sql:await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')})));
+    const target=files.findIndex(file=>file.name==='0020_metadata_translation_budget.sql');assert.ok(target>0);await migrate(sql,files.slice(0,target));
+    await sql`INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('c','https://hub.example.test','u','Sample','',0)`;
+    await sql`INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('p','c','Sample','https://panel.example.test','installation','admin')`;
+    for(const id of ['automatic','manual','live','complete','cancelled']){
+      const metadata={automatic:id!=='manual',patch:{title:'Preserved title'},projectData:{presentation:{formatVersion:7,untranslatedFields:id==='complete'?[]:['semanticDescription']}}};
+      await sql`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,metadata,metadata_version,status,generation,available_at,created_at,updated_at)
+        VALUES(${id},${'asset-'+id},${'upload-'+id},${id},'https://source.example.test/video','highest','Sample','SAMPLE-001','p',${JSON.stringify(metadata)},4,${id==='cancelled'?'cancelled':'completed'},7,0,0,0)`;
+      await sql`INSERT INTO metadata_tasks(id,job_id,status,claim_hash,attempts,lease_until,created_at) VALUES(${'task-'+id},${id},${id==='live'?'running':'approved'},'original-claim',5,9999999999,0)`;
+    }
+    await migrate(sql,files.slice(target));
+    const rows=await sql`SELECT j.id,j.asset_id,j.upload_id,j.generation,j.metadata,t.status,t.attempts,t.claim_hash FROM jobs j JOIN metadata_tasks t ON t.job_id=j.id`;
+    assert.equal(rows.find(row=>row.id==='automatic')!.status,'queued');assert.equal(Number(rows.find(row=>row.id==='automatic')!.attempts),0);
+    for(const id of ['manual','live','complete','cancelled']){const row=rows.find(row=>row.id===id)!;assert.equal(row.status,id==='live'?'running':'approved');assert.equal(row.claim_hash,'original-claim');}
+    for(const row of rows){assert.equal(row.asset_id,'asset-'+row.id);assert.equal(row.upload_id,'upload-'+row.id);assert.equal(Number(row.generation),7);assert.equal(JSON.parse(row.metadata).patch.title,'Preserved title');}
+    assert.deepEqual(await migrate(sql,files.slice(target)),[]);
+  });
   await t.test('migration succeeds under a role-like 20ms timeout and restores it on commit',async()=>{
     const {sql}=await fixture();
     await sql`SET statement_timeout='20ms'`;

@@ -1,0 +1,68 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile,readdir} from 'node:fs/promises';
+import {connect,database} from '../src/server/database';
+import {dashboardTokens,DashboardAuthorizationError,saveSettings} from '../src/server/connections';
+import {now,seal} from '../src/server/security';
+import type {Env} from '../src/server/types';
+
+test('Dashboard rotating grants preserve authorization boundaries through failures',async t=>{
+ assert.ok(process.env.TEST_DATABASE_URL);
+ const url=new URL(process.env.TEST_DATABASE_URL),admin=connect(url.href),schema='refresh_'+crypto.randomUUID().replaceAll('-','');
+ await admin`CREATE SCHEMA ${admin(schema)}`;url.searchParams.set('search_path',schema);
+ const db=database(url.href,12),migration=connect(url.href);
+ t.after(async()=>{await db.close();await migration.end();await admin`DROP SCHEMA ${admin(schema)} CASCADE`;await admin.end();});
+ await migration`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
+ for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort())await migration.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
+ const env={DB:db,ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test',NILEFRAME_DASHBOARD_URL:'https://hub.example.test'} as Env;
+ await saveSettings(env,{dashboard:env.NILEFRAME_DASHBOARD_URL!,clientId:'nf_client_'+'b'.repeat(32),clientSecret:'s'.repeat(43)});
+ async function install(token='old'){
+  await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('fixture',?,'user','Fixture',?,0) ON CONFLICT(id) DO UPDATE SET status='connected',tokens=excluded.tokens,expires_at=0,refresh_lock=NULL,refresh_until=NULL")
+   .bind(env.NILEFRAME_DASHBOARD_URL!,await seal(env,{access_token:token,refresh_token:'refresh-'+token},'connection:fixture')).run();
+ }
+ const status=()=>db.prepare("SELECT status,refresh_lock FROM connections WHERE id='fixture'").first<{status:string;refresh_lock:string|null}>();
+ const fresh=()=>Response.json({access_token:'new',refresh_token:'replacement',expires_in:900});
+ function failingEnv(fail:(query:string)=>boolean,afterWrite=false):Env{
+  return {...env,DB:{...db,prepare:(query:string)=>{
+   const statement=db.prepare(query);
+   if(!fail(query))return statement;
+   return {...statement,bind:(...values:Parameters<typeof statement.bind>)=>{
+    const bound=statement.bind(...values);
+    return {run:async()=>{if(afterWrite)await bound.run();throw new Error('Injected database outage');},first:async()=>{throw new Error('Injected database outage');},all:async()=>{throw new Error('Injected database outage');}};
+   },first:async()=>{throw new Error('Injected preflight outage');}};
+  }} as Env['DB']};
+ }
+ await t.test('preflight database failure never sends refresh or invalidates connection',async()=>{
+  await install();const original=globalThis.fetch;let requests=0;
+  globalThis.fetch=async()=>{requests++;return fresh();};
+  try{await assert.rejects(dashboardTokens(failingEnv(q=>q==='SELECT value FROM settings WHERE id=1'),'fixture'));assert.equal(requests,0);assert.equal((await status())?.status,'connected');assert.equal((await status())?.refresh_lock,null);}finally{globalThis.fetch=original;}
+ });
+ await t.test('parallel instances rotate once and use the same replacement',async()=>{
+  await install();const original=globalThis.fetch;let requests=0;globalThis.fetch=async()=>{requests++;return fresh();};
+  try{const results=await Promise.all(Array.from({length:6},()=>dashboardTokens(env,'fixture')));assert.equal(requests,1);assert.ok(results.every(value=>value.token==='new'));}finally{globalThis.fetch=original;}
+ });
+ await t.test('transient persistence failure retries the write not the rotating POST',async()=>{
+  await install();const original=globalThis.fetch;let requests=0,failures=0;globalThis.fetch=async()=>{requests++;return fresh();};
+  try{const flaky=failingEnv(q=>q.startsWith('UPDATE connections SET tokens=')&&failures++===0);assert.equal((await dashboardTokens(flaky,'fixture')).token,'new');assert.equal(requests,1);assert.equal((await status())?.status,'connected');}finally{globalThis.fetch=original;}
+ });
+ await t.test('unknown database write response recognizes its already saved pair',async()=>{
+  await install();const original=globalThis.fetch;let requests=0,failures=0;globalThis.fetch=async()=>{requests++;return fresh();};
+  try{const flaky=failingEnv(q=>q.startsWith('UPDATE connections SET tokens=')&&failures++===0,true);assert.equal((await dashboardTokens(flaky,'fixture')).token,'new');assert.equal(requests,1);}finally{globalThis.fetch=original;}
+ });
+ await t.test('lost or rejected refresh responses never replay the consumed grant',async()=>{
+  const original=globalThis.fetch;
+  try{for(const response of ['network','invalid','server']){
+   await install();let requests=0;globalThis.fetch=async()=>{requests++;if(response==='network')throw Error('Lost response');return Response.json({error:response==='invalid'?'invalid_grant':'temporarily_unavailable'},{status:response==='invalid'?400:503});};
+   await assert.rejects(dashboardTokens(env,'fixture'),DashboardAuthorizationError);
+   await assert.rejects(dashboardTokens(env,'fixture'),DashboardAuthorizationError);assert.equal(requests,1);assert.equal((await status())?.status,'reauthorize');
+  }}finally{globalThis.fetch=original;}
+ });
+ await t.test('concurrent reconnect wins a successful old refresh',async()=>{
+  await install();const original=globalThis.fetch;globalThis.fetch=async()=>{await install('callback');await db.prepare("UPDATE connections SET expires_at=? WHERE id='fixture'").bind(now()+900).run();return fresh();};
+  try{assert.equal((await dashboardTokens(env,'fixture')).token,'callback');assert.equal((await status())?.status,'connected');}finally{globalThis.fetch=original;}
+ });
+ await t.test('concurrent reconnect survives an old rejected refresh',async()=>{
+  await install();const original=globalThis.fetch;globalThis.fetch=async()=>{await install('callback');await db.prepare("UPDATE connections SET expires_at=? WHERE id='fixture'").bind(now()+900).run();throw Error('Old request failed');};
+  try{assert.equal((await dashboardTokens(env,'fixture')).token,'callback');assert.equal((await status())?.status,'connected');}finally{globalThis.fetch=original;}
+ });
+});

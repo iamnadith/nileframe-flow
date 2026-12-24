@@ -73,12 +73,12 @@ function Poster({video,selected,onToggle,disabled}:{video:SourceVideo;selected:b
   </button>;
 }
 
-import {transferGroup as group,isTransferPending} from '@/lib/transfer-state';
+import {transferGroup as group,isTransferPending,hasTransferAttention} from '@/lib/transfer-state';
 export function TransfersView({panels,jobs,onTrace,onChange,onWorkers,initialTab}:{onWorkers:()=>void;panels:Panel[];jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void;initialTab?:'browse'|'queue'}){
   const [tab,setTab]=useState<string>(initialTab??'browse');
   const [filter,setFilter]=useState(''),[status,setStatus]=useState('pending');
   const groups=[{id:'active',label:'Active'},{id:'queued',label:'Queued'},{id:'attention',label:'Needs attention'},{id:'paused',label:'Paused'},{id:'completed',label:'Transferred'},{id:'cancelled',label:'Cancelled'}];
-  const filtered=jobs.filter(job=>(status==='all'||status==='pending'&&isTransferPending(job)||group(job)===status)&&[job.title,job.reference_code,job.media_id,job.id,job.asset_id,job.upload_id].some(value=>value?.toLowerCase().includes(filter.trim().toLowerCase())));
+  const filtered=jobs.filter(job=>(status==='all'||status==='pending'&&isTransferPending(job)||(status==='attention'?hasTransferAttention(job):group(job)===status))&&[job.title,job.reference_code,job.media_id,job.id,job.asset_id,job.upload_id].some(value=>value?.toLowerCase().includes(filter.trim().toLowerCase())));
   return <Tabs value={tab} onValueChange={setTab} className="min-w-0 gap-4">
     <TabsList aria-label="Transfers view" variant="line">
       <TabsTrigger value="browse"><Globe2 data-icon="inline-start"/>Browse sites</TabsTrigger>
@@ -86,7 +86,7 @@ export function TransfersView({panels,jobs,onTrace,onChange,onWorkers,initialTab
     </TabsList>
     <TabsContent value="browse" forceMount className="data-[state=inactive]:hidden"><SiteBrowser onWorkers={onWorkers} panels={panels} onQueued={()=>{onChange();setTab('queue');}}/></TabsContent>
     <TabsContent value="queue" className="flex min-w-0 flex-col gap-4">
-      <dl className="grid grid-cols-3 overflow-hidden rounded-md border bg-background sm:grid-cols-6">{groups.map(item=><div key={item.id} className="flex flex-col gap-1 border-r border-b px-3 py-3 last:border-r-0 sm:border-b-0"><dt className="text-xs text-muted-foreground">{item.label}</dt><dd className="text-lg font-semibold tabular-nums">{jobs.filter(job=>group(job)===item.id).length}</dd></div>)}</dl>
+      <dl className="grid grid-cols-3 overflow-hidden rounded-md border bg-background sm:grid-cols-6">{groups.map(item=><div key={item.id} className="flex flex-col gap-1 border-r border-b px-3 py-3 last:border-r-0 sm:border-b-0"><dt className="text-xs text-muted-foreground">{item.label}</dt><dd className="text-lg font-semibold tabular-nums">{jobs.filter(job=>item.id==='attention'?hasTransferAttention(job):group(job)===item.id).length}</dd></div>)}</dl>
       <FieldGroup className="grid items-end gap-3 sm:grid-cols-[minmax(0,1fr)_190px]">
         <Field><FieldLabel htmlFor="transfer-search" className="sr-only">Search transfers</FieldLabel><InputGroup><InputGroupAddon><Search/></InputGroupAddon><InputGroupInput id="transfer-search" placeholder="Search title, reference, asset or media ID" value={filter} onChange={event=>setFilter(event.target.value)}/>{filter&&<InputGroupAddon align="inline-end"><InputGroupButton aria-label="Clear transfer search" onClick={()=>setFilter('')}><X/></InputGroupButton></InputGroupAddon>}</InputGroup></Field>
         <Field><FieldLabel htmlFor="transfer-status" className="sr-only">Filter transfer status</FieldLabel><Select value={status} onValueChange={setStatus}><SelectTrigger id="transfer-status" aria-label="Filter transfer status" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectGroup><SelectItem value="pending">Transfer queue</SelectItem><SelectItem value="all">All transfers</SelectItem>{groups.map(item=><SelectItem key={item.id} value={item.id}>{item.label}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>

@@ -14,7 +14,8 @@ const cast=[{name:actor.name,originalNames:[actor.originalName],aliases:actor.al
   {name:'\u4f50\u85e4\u592a\u90ce',originalNames:['\u4f50\u85e4\u592a\u90ce'],aliases:[],englishAvailable:false,sources:[{provider:'javdb',sourceId:'male-18',sourceUrl:'https://javdb.com/actors/male-18'}]},
   {name:'Example, Performer',originalNames:[],aliases:[],englishAvailable:true,sources:[{provider:'javtrailers',sourceId:'fixture-comma-name',sourceUrl:'https://javtrailers.com/casts/fixture-comma-name'}]}];
 const projectData={presentation,cast,castSummary:{count:3,englishNames:2,needsIdentityReview:false},titleCleanup:{originalTitle:'Sample film - '+actor.name,removedNames:[actor.name],method:'verified-cast-names'},director:'Sample Director',label:'Sample Label',series:'Sample Series',releaseDate:'2024-01-01',durationMinutes:120,textSources:[{field:'title',language:'en',value:'The complete source title',provider:'javdatabase',sourceField:'title',translationStatus:'not-declared'},{field:'semanticDescription',language:'en',value:'An English machine-translated synopsis.',provider:'libredmm',sourceField:'semanticDescription',translationStatus:'machine-translated'}]};
-let version=1,approvedBody;
+let version=1,approvedBody,libraryFailure=false,delaySearch=false,releaseSearch,searchStarted;
+const searchStartedPromise=new Promise(resolve=>{searchStarted=resolve;});
 const requests=[];
 const movie=()=>({referenceCode:'ABC-001',title:'Approved sample title',assetCount:1,performers:[actor],studio,patch:{title:'Approved sample title',caption:'A source caption.',semanticDescription:'A source description.'},projectData:{...projectData,releaseDate:'2024-01-01',duration:120}});
 const asset={jobId:job.id,assetId:job.asset_id,uploadId:job.upload_id,mediaId:null,panelId:job.panel_id,status:'blocked',metadataStatus:'approved',title:job.title,createdAt:1};
@@ -42,6 +43,8 @@ try{
     };
     else if(path==='/jobs/'+job.id+'/metadata/enrich'){version++;json={queued:true};}
     else if(path==='/jobs/'+job.id+'/metadata/approve'){approvedBody=request.postDataJSON();json={ok:true};}
+    else if(path==='/library'&&libraryFailure)return route.fulfill({status:503,json:{error:'Synthetic library refresh outage'}});
+    else if(path==='/library'&&delaySearch){searchStarted();await new Promise(resolve=>{releaseSearch=resolve;});json={counts:{movies:1,assets:1,performers:1,entities:2},movies:[movie()],entities:[actor,studio],hasMore:false};}
     else if(path==='/library')json={counts:{movies:1,assets:1,performers:1,entities:2},movies:[movie()],entities:[actor,studio],hasMore:false};
     else if(path==='/library/entities/'+actor.id)json={entity:actor,movies:[movie()],assets:[asset]};
     else if(path==='/library/entities/'+studio.id)json={entity:studio,movies:[movie()],assets:[asset]};
@@ -130,10 +133,20 @@ try{
   await trace.getByRole('button',{name:'Close',exact:true}).click();
   console.log('Actor to release to exact asset trace follows stable provider and job identities.');
 
+  libraryFailure=true;
+  await page.evaluate(()=>window.dispatchEvent(new Event('flow-refresh')));
+  await page.getByRole('alert').filter({hasText:'Synthetic library refresh outage'}).waitFor();
+  assert.equal(await page.getByRole('region',{name:'Matching releases',exact:true}).isVisible(),true,'Same-path refresh failures preserve known data.');
+  libraryFailure=false;delaySearch=true;
   await page.getByLabel('Search your library',{exact:true}).fill(original.performers[0]);
   const searchResponse=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/library'&&new URL(response.url()).searchParams.get('q')===original.performers[0]);
   await page.getByRole('button',{name:'Search',exact:true}).click();
+  await searchStartedPromise;
+  await page.getByRole('region',{name:'Matching releases',exact:true}).waitFor({state:'hidden'});
+  assert.equal(await page.getByRole('alert').filter({hasText:'Synthetic library refresh outage'}).count(),0,'New resource identity must not inherit the prior error.');
+  assert.equal(typeof releaseSearch,'function');releaseSearch();delaySearch=false;
   await searchResponse;
+  console.log('Same-path refresh keeps cached data; a new search hides prior data/error until its own response arrives.');
   await page.getByText('People and collections',{exact:true}).waitFor();
   await page.screenshot({path:'.runtime/metadata-library.png',fullPage:true});
   await page.setViewportSize({width:390,height:844});

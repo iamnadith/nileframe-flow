@@ -166,3 +166,32 @@ class CurlTransport(unittest.TestCase):
         for status,code,error in [(200,28,TimeoutError),(200,63,ValueError),(403,0,runner.urllib.error.HTTPError)]:
             with self.subTest(status=status,code=code),patch.dict(os.environ,{'FLOW_METADATA_HTTP_CLIENT':'curl'}),patch.object(runner.shutil,'which',return_value='curl'),patch.object(runner.subprocess,'run',side_effect=self.run_response(status,returncode=code)):
                 with self.assertRaises(error):runner.public_html('https://example.test/a',allowed_hosts={'example.test'})
+
+class LookupPhaseBudgets(unittest.TestCase):
+    def test_optional_catalogs_and_profiles_leave_a_translation_window(self):
+        from contextlib import ExitStack
+        worker=object.__new__(runner.Worker)
+        clock=[0];seen=[]
+        worker.api=lambda *_args:{'autoApproved':True}
+        def source(*_args,**_kwargs):
+            seen.append(('source',runner._metadata_deadline.get()))
+            clock[0]+=12
+            return {'provider':'libredmm'}
+        def profiles(_candidates):
+            seen.append(('profiles',runner._metadata_deadline.get()))
+            clock[0]=runner._metadata_deadline.get()
+        def english(*_args,**_kwargs):
+            seen.append(('translation',runner._metadata_deadline.get()-clock[0]))
+            return {'patch':{},'projectData':{}}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]))
+            for method in ['libredmm_metadata','r18dev_metadata','english_catalog_metadata','avchecker_metadata','javtrailers_metadata','javlibrary_metadata','javdb_metadata','javbus_metadata','javguru_metadata']:
+                stack.enter_context(patch.object(runner,method,side_effect=source))
+            stack.enter_context(patch.object(runner,'enrich_cast_profiles',side_effect=profiles))
+            stack.enter_context(patch.object(runner,'english_metadata',side_effect=english))
+            stack.enter_context(patch.object(runner,'metadata_summary'))
+            worker.lookup_metadata({'id':'fixture','referenceCode':'ABC-001','claimToken':'fixture'})
+        self.assertEqual([value for phase,value in seen if phase=='source'],[135]*10)
+        self.assertIn(('profiles',165),seen)
+        self.assertIn(('translation',35),seen)
+        self.assertIsNone(runner._metadata_deadline.get())
