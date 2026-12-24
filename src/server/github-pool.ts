@@ -67,15 +67,17 @@ async function inspect(env:Env,a:Account){
     await env.DB.prepare('UPDATE dispatches SET state=?,updated_at=? WHERE id=? AND account_id=?')
       .bind(run.status==='completed'?'completed':'observed',now(),known.id,a.id).run();
   }
-  const pending=(await env.DB.prepare(`SELECT run_id,purpose FROM dispatches WHERE account_id=? AND
+  const pending=(await env.DB.prepare(`SELECT run_id,purpose,state FROM dispatches WHERE account_id=? AND
     ((run_id IS NULL AND state IN ('dispatching','dispatched','uncertain') AND updated_at>?) OR
     (run_id IS NOT NULL AND state<>'completed' AND NOT (run_id=ANY(string_to_array(?,',')))))`)
-    .bind(a.id,now()-21600,runs.map(r=>r.id).join(',')).all<{run_id:string|null;purpose:Purpose}>()).results;
+    .bind(a.id,now()-21600,runs.map(r=>r.id).join(',')).all<{run_id:string|null;purpose:Purpose;state:string}>()).results;
   const known=(await env.DB.prepare("SELECT run_id,purpose FROM dispatches WHERE account_id=? AND run_id IS NOT NULL AND state<>'completed'")
     .bind(a.id).all<{run_id:string;purpose:Purpose}>()).results;
   const purposes=new Map(known.map(dispatch=>[dispatch.run_id,dispatch.purpose]));
   await env.DB.prepare("UPDATE accounts SET runs=?,checked_at=?,last_error=CASE WHEN state='ready' THEN NULL ELSE last_error END WHERE id=?").bind(JSON.stringify(runs),now(),a.id).run();
   return {account:a,runs,used:runs.length+pending.length,
+    drainingTransfers:pending.filter(dispatch=>dispatch.purpose==='transfer'&&dispatch.state!=='uncertain').length+
+      runs.filter(run=>purposes.get(run.id)!=='browse').length,
     transfers:pending.filter(dispatch=>dispatch.purpose==='transfer').length+
       runs.filter(run=>purposes.get(run.id)!=='browse').length};
 }
@@ -147,7 +149,12 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     // A running worker still drains the queue, so it consumes demand as well as
     // capacity. Auxiliary metadata/scans only need one worker without files.
     const due=demand?.files?demand.files:demand?.auxiliary?1:0;
-    const desired=mode==='manual'?1:Math.max(0,due-unavailableTransfers-members.reduce((sum,m)=>sum+m.transfers,0));
+    // An ambiguous POST still reserves capacity, but is not evidence that a
+    // runner is draining metadata. With no file demand, allow one acknowledged
+    // auxiliary runner in a spare slot instead of stranding the whole queue.
+    const auxiliaryRecovery=demand?.auxiliary&&!demand.files&&!members.some(m=>
+      m.account.enabled&&m.account.state==='ready'&&m.drainingTransfers>0)?1:0;
+    const desired=mode==='manual'?1:Math.max(auxiliaryRecovery,0,due-unavailableTransfers-members.reduce((sum,m)=>sum+m.transfers,0));
     // A single warm runner drains the interactive listing queue. Count its
     // durable intent even before GitHub's run list catches up, and keep counting
     // it after it starts or goes idle between page requests.

@@ -461,4 +461,17 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await provision(env,(await db.prepare("SELECT * FROM accounts WHERE id='1'").first<Account>())!);
     assert.equal(await db.prepare("SELECT expires_at FROM worker_workflows WHERE sha='previous'").first('expires_at'),previous);
   });
+  await t.test('an unconfirmed old transfer intent cannot strand auxiliary metadata in spare capacity',async()=>{
+    await reset();await transfer(1);
+    await db.prepare("UPDATE jobs SET status='completed',stage='completed',media_id='bound-media',metadata_version=0,metadata_synced_version=0").run();
+    await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,require_review,created_at) VALUES('due-metadata','job-1','queued',1,?)").bind(now()).run();
+    await db.prepare("INSERT INTO dispatches(id,account_id,state,purpose,created_at,updated_at) VALUES(?,'1','uncertain','transfer',?,?)").bind(crypto.randomUUID(),now()-3600,now()-3600).run();
+    await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await Promise.all(Array.from({length:8},()=>pool(env,'auto')));
+    assert.equal(posts,1,'One acknowledged auxiliary dispatch uses the spare slot');
+    await pool(env,'auto');assert.equal(posts,1,'Acknowledged pending work prevents repeated auxiliary dispatch');
+    assert.equal(await db.prepare("SELECT count(*)::int n FROM dispatches WHERE state<>'completed'").first('n'),2,'The uncertain predecessor still occupies its slot');
+    await db.prepare("UPDATE accounts SET max_workers=1 WHERE id='1'").run();
+    runs[0].status='completed';runs[0].hidden=false;await pool(env,'auto');assert.equal(posts,1,'No spare slot means no replacement beyond the limit');
+  });
 });
