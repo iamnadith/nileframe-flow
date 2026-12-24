@@ -1,0 +1,9 @@
+# Remaining live and integration verification
+
+Worker recovery after `da582cd` was observed in production run `51624506862`. The previous uncertain dispatch kept its capacity reservation; one acknowledged runner drained the pending metadata queue. A later read-only snapshot found 11 approved lookups, no queued/running lookups, four metadata states synced, five partial and two approved awaiting transfer registration. All nine registered jobs had equal metadata and synced versions. These are snapshots, not a claim that every metadata field is complete.
+
+Partial records: FSET-335 needs English performer resolution; IPTD-306/IPTD-318/URAD-056/WNZ-305 need English synopsis data. Additional absent director/series fields remain explicitly recorded. JPDRS-1665 is synchronized but has missing performer/director evidence. Existing JUR-944, NACT-231 and ROE-503 remain synchronized. KIBD-016 and MNT-010 have approved metadata but no registered media; their latest transfer error is `source_resolution_failed`, not a database exception. Both source URLs resolve locally, but the GitHub runner cannot resolve playable video; the environment-specific cause remains open.
+
+The expanded HTTP audit was interrupted after four scenarios (migrations, Flow setup, Dashboard consent and local membership sync). Its process handle and child processes disappeared during a runtime reset. It did not reach the new deletion scenario and is not counted as a pass. The prior 15-scenario result remains historical evidence; the new 16-scenario run must complete. The allocator companion owns the heavy build slot while that audit remains stopped.
+
+Media Panel ID publication is explicitly authorized, pending final frozen-source lint/types/build and reviewed manifest. The deletion-prefix compatibility regression passed before final packaging; no ID allocator commit has been published at this checkpoint.
