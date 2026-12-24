@@ -70,7 +70,7 @@ export const workerTransferDue="(media_id IS NULL OR stage NOT IN ('registered',
 export async function claimJob(env: Env, account: string, worker: string) {
   const claim=random(), hash=await digest(claim);
   // A single conditional UPDATE is the serialization point across all runners.
-  const job=await env.DB.prepare(`UPDATE jobs SET status='running',generation=generation+1,uploaded_bytes=CASE WHEN stage='uploading' THEN 0 ELSE uploaded_bytes END,claim_hash=?,worker_id=?,account_id=?,
+  const job=await env.DB.prepare(`UPDATE jobs SET status='running',error=NULL,generation=generation+1,uploaded_bytes=CASE WHEN stage='uploading' THEN 0 ELSE uploaded_bytes END,claim_hash=?,worker_id=?,account_id=?,
     lease_until=?,attempts=attempts+1,updated_at=? WHERE id=(SELECT id FROM jobs
     WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts AND ${workerTransferDue}
     ORDER BY priority DESC,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now()).first<Job>();

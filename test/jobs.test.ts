@@ -789,6 +789,38 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/jobs/'+job.id+'/metadata/approve',{...input,expectedVersion:1,projectData:{evidence:'x'.repeat(1_000_001)}}),413);
     assert.equal(await db.prepare('SELECT metadata_version FROM jobs WHERE id=?').bind(job.id).first('metadata_version'),1);
   });
+  await t.test('cleanup failure does not replace a committed mutation response',async()=>{
+    const prepare=db.prepare;
+    db.prepare=(query:string)=>{
+      const statement=prepare(query);
+      if(query==='DELETE FROM flow_operations WHERE id=?'){
+        const bind=statement.bind.bind(statement);
+        statement.bind=(...values)=>{const bound=bind(...values);bound.run=async()=>{throw new Error('Injected cleanup failure');};return bound;};
+      }
+      return statement;
+    };
+    try{
+      const created=await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/cleanup-response/',panelId:'panel',title:'Cleanup response fixture'}),201);
+      assert.ok(await prepare('SELECT id FROM jobs WHERE id=?').bind(created.job.id).first());
+    }finally{db.prepare=prepare;}
+  });
+  await t.test('watcher stop rolls back its enabled state if pausing a linked job fails',async()=>{
+    const watcher=await expect(await call('/watchers',{name:'Atomic fixture',provider:'JableTV',category:'atomic-fixture',panelId:'panel'}),201);
+    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/atomic-watcher/',panelId:'panel',title:'Atomic watcher fixture'}),201)).job;
+    await db.prepare('UPDATE jobs SET watcher_id=? WHERE id=?').bind(watcher.id,job.id).run();
+    await expect(await call('/watchers/'+watcher.id+'/control',{operation:'start'}),200);
+    await migrationClient.unsafe(`CREATE FUNCTION reject_fixture_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.title='Atomic watcher fixture' AND NEW.paused_by_watcher=1 THEN RAISE EXCEPTION 'Injected pause failure'; END IF; RETURN NEW; END $$`);
+    await migrationClient.unsafe('CREATE TRIGGER reject_fixture_pause BEFORE UPDATE ON jobs FOR EACH ROW EXECUTE FUNCTION reject_fixture_pause()');
+    try{
+      await expect(await call('/watchers/'+watcher.id+'/control',{operation:'stop'}),503);
+      assert.equal(await db.prepare('SELECT enabled FROM watchers WHERE id=?').bind(watcher.id).first('enabled'),1);
+      assert.equal(await db.prepare('SELECT status FROM jobs WHERE id=?').bind(job.id).first('status'),'queued');
+    }finally{
+      await migrationClient.unsafe('DROP TRIGGER reject_fixture_pause ON jobs');
+      await migrationClient.unsafe('DROP FUNCTION reject_fixture_pause()');
+      await expect(await call('/watchers/'+watcher.id+'/control',{operation:'stop'}),200);
+    }
+  });
   await t.test('revoking a runner prevents further claims without affecting browser sessions',async()=>{
     await db.prepare('UPDATE accounts SET enabled=0 WHERE id=?').bind('account').run();
     await expect(await call('/worker/claim',{workerId:'revoked'},workerToken),401);
