@@ -550,12 +550,22 @@ def javbus_metadata(code, html=None, source_url=None):
     return {'provider': 'javbus', 'referenceCode': returned, 'patch': patch, 'provenance': provenance,
             'projectData': {'releaseDate': bounded_text(next((fields[k] for k in ['發行日期', '发行日期', 'release date'] if fields.get(k)), ''), 64), 'referenceCode': returned}}
 
+def javdb_with_hints(code,hints):
+    for address in hints[:3] if isinstance(hints,list) else []:
+        try:return javdb_metadata(code,source_url=address)
+        except Exception:pass
+    return javdb_metadata(code)
+
 def javdb_metadata(code, html=None, source_url=None):
     """Read a public JavDB detail reached through an exact-code search result."""
     from bs4 import BeautifulSoup
     if not re.fullmatch(r'[A-Za-z0-9_-]{2,80}', code):
         raise ValueError('This code format needs a configured metadata provider')
     hosts = {'javdb.com', 'www.javdb.com'}
+    if html is None and source_url is not None:
+        parts=checked_url(source_url)
+        if parts.hostname not in hosts or parts.port not in (None,443) or not re.fullmatch(r'/v/[A-Za-z0-9]+',parts.path) or parts.fragment or parts.query not in ('','locale=en'):raise ValueError('Untrusted performer profile')
+        html=str(public_html(source_url,allowed_hosts=hosts,language='en'))
     if html is None:
         search = 'https://javdb.com/search?q=' + urllib.parse.quote(code, safe='') + '&f=all&locale=en'
         listing = public_html(search, allowed_hosts=hosts, language='en')
@@ -2067,7 +2077,7 @@ class Worker:
         for provider, lookup in [('libredmm', libredmm_metadata),('r18dev',lambda code:r18dev_metadata(code,identity=next((item for item in candidates if item['provider']=='libredmm'),None))),
                                  ('javdatabase',lambda code:english_catalog_metadata(code,'javdatabase')),('javmost',lambda code:english_catalog_metadata(code,'javmost')),('avchecker',avchecker_metadata),
                                  ('javtrailers',lambda code:javtrailers_metadata(code,next((item for item in candidates if item['provider']=='libredmm'),None))),
-                                 ('javlibrary', javlibrary_metadata), ('javdb', javdb_metadata), ('javbus', javbus_metadata),('javguru',javguru_metadata)]:
+                                 ('javlibrary', javlibrary_metadata), ('javdb', lambda code:javdb_with_hints(code,task.get('providerHints',{}).get('javdb',[]))), ('javbus', javbus_metadata),('javguru',javguru_metadata)]:
             phase_budget = _metadata_deadline.set(provider_deadline)
             try:
                 _phase.set('looking up reference-code metadata')

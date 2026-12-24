@@ -27,3 +27,30 @@ The silent sixteen-name cutoff is removed. Every encountered unresolved native i
 Do not infer additional names merely to reach a minimum cast count. Separate public credited cast, unavailable credits, identity translation gaps, alias conflicts and synchronization status in the follow-up implementation.
 
 Separately, Panel deployment 8830076321 for Docker-context fix 213a37c9 reports success. A subsequent read-only database check on nileframe.nadith.pro found the identity schema installed, trigger enabled (`O`), and 165 sparse numeric reservations. This is installation evidence, not a destructive production non-reuse test; concurrency/deletion/rollback proofs remain the disposable PostgreSQL tests.
+
+
+## Fresh per-release catalog audit
+
+All eleven codes completed a fresh five-provider pass: 55 attempts, including failed/unavailable outcomes. This checks exact-code metadata parsing and source coverage; it does not prove every published catalog or all participants have been found.
+
+| Code | Matched sources and credited-name counts | Unavailable sources |
+| --- | --- | --- |
+| FSET-335 | r18dev: 2, javdb: 4 | libredmm (404), javtrailers (ValueError), avchecker (404) |
+| IPTD-306 | libredmm: 1, r18dev: 1, javtrailers: 1, javdb: 1 | avchecker (404) |
+| IPTD-318 | libredmm: 1, r18dev: 1, javtrailers: 1, javdb: 1 | avchecker (404) |
+| JPDRS-1665 | r18dev: 0 | libredmm (TimeoutError), javtrailers (ValueError), javdb (ValueError), avchecker (404) |
+| JUR-944 | libredmm: 1, r18dev: 1, javtrailers: 1, javdb: 1, avchecker: 2 |  |
+| KIBD-016 | libredmm: 10, r18dev: 10, javtrailers: 10 | javdb (ValueError), avchecker (404) |
+| MNT-010 | r18dev: 1 | libredmm (ValueError), javtrailers (ValueError), javdb (ValueError), avchecker (404) |
+| NACT-231 | libredmm: 1, r18dev: 1, javtrailers: 1, avchecker: 2 | javdb (ValueError) |
+| ROE-503 | libredmm: 1, r18dev: 1, javtrailers: 1, avchecker: 2 | javdb (ValueError) |
+| URAD-056 | libredmm: 1, r18dev: 1, javtrailers: 1 | javdb (ValueError), avchecker (404) |
+| WNZ-305 | libredmm: 1, r18dev: 1, javtrailers: 1 | javdb (ValueError), avchecker (404) |
+
+A source-retrieval regression was reproduced for MNT-010: fresh JavDB search found no exact result, while the previously verified detail URL https://javdb.com/v/mep15?locale=en loaded successfully and returned both native credits. The follow-up sends bounded exact-code source navigation hints from saved proof; the worker revalidates the host/path and the detail page reference code, then falls back to search when a hint is stale. Hints are never identity authority.
+
+The inspected Javinizer-Go JavDB parser explicitly filters male actors from its actress list (internal/scraper/javdb/javdb.go, cast-label and gender handling). Flow's parser retains all gender rows; importing an actress-only implementation would violate the full-cast requirement.
+
+Raw temporary results are in ignored .runtime/every-release-audit.json; no credentials were used for these public-source checks. Existing production metadata has not been overwritten.
+
+The detail-hint implementation passed 163 Python tests, the focused hint trust/code test, 32 PostgreSQL transfer/API cases, scoped ESLint, and the production build at 2026-12-24T21:20:34Z. A fresh local MNT-010 repair preview combined the recovered JavDB detail with the matched R18 record and resolved exactly two English credited identities: Saki Koto and Ry? Natsume. This preview did not overwrite the live asset.

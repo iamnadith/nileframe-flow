@@ -199,6 +199,19 @@ class JavDBContract(unittest.TestCase):
       <div class="panel-block"><strong>類別:</strong><span class="value"><a>Fixture tag</a></span></div>
     </div>'''
 
+    def test_known_detail_hint_bypasses_search_but_rechecks_identity(self):
+        from bs4 import BeautifulSoup
+        with patch.object(runner,'public_html',return_value=BeautifulSoup(self.DETAIL,'html.parser')) as fetch:
+            result=runner.javdb_metadata('ABC-001',source_url='https://javdb.com/v/fixture?locale=en')
+            self.assertEqual(result['referenceCode'],'ABC-001');self.assertEqual(fetch.call_count,1)
+            with self.assertRaises(ValueError):runner.javdb_metadata('ABC-002',source_url='https://javdb.com/v/fixture?locale=en')
+        with patch.object(runner,'public_html') as fetch:
+            with self.assertRaises(ValueError):runner.javdb_metadata('ABC-001',source_url='https://evil.test/v/fixture')
+            fetch.assert_not_called()
+        with patch.object(runner,'javdb_metadata',side_effect=[ValueError('Wrong code'),{'referenceCode':'ABC-001'}]) as fetch:
+            self.assertEqual(runner.javdb_with_hints('ABC-001',['https://javdb.com/v/stale'])['referenceCode'],'ABC-001')
+            self.assertEqual(fetch.call_count,2)
+
     def test_verified_detail_structure_requires_exact_code_and_tracks_each_field_source(self):
         result = runner.javdb_metadata('abc-001', self.DETAIL)
         self.assertEqual(result['referenceCode'], 'ABC-001')
