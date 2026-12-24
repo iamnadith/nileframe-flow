@@ -5,12 +5,14 @@ import {createRequire} from 'node:module';
 import {createServer as httpServer} from 'node:http';
 import {createServer as tcpServer} from 'node:net';
 import {once} from 'node:events';
-import {mkdir,readdir,readFile,writeFile,copyFile,cp,access,unlink} from 'node:fs/promises';
+import {mkdir,readdir,readFile,writeFile,copyFile,cp,access,unlink,realpath,symlink} from 'node:fs/promises';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),folder=join(root,'.runtime');
 const dashboardRoot=resolve(root,'../nileframe-dashboard'),panelRoot=join(folder,'media-panel');
+const panelSource=resolve(process.env.FLOW_AUDIT_PANEL_SOURCE||resolve(root,'../media-panel'));
+const panelBuild=process.env.FLOW_AUDIT_PANEL_BUILD?resolve(process.env.FLOW_AUDIT_PANEL_BUILD):null;
 const dashboardRequire=createRequire(join(dashboardRoot,'package.json')),apiRequire=createRequire(join(root,'package.json'));
 const {encode}=await import(pathToFileURL(dashboardRequire.resolve('next-auth/jwt')));
 const secret=()=>randomBytes(32).toString('base64url'),hash=value=>createHash('sha256').update(value).digest('hex');
@@ -18,7 +20,7 @@ const results=[],children=[],databases=[],sockets=[];let storage;
 const keep=process.argv.includes('--keep');
 const migrationCount=(await readdir(join(root,'migrations'))).filter(name=>name.endsWith('.sql')).length;
 await mkdir(folder,{recursive:true});
-async function port(){const probe=tcpServer().listen(0,'127.0.0.1');await once(probe,'listening');const value=probe.address().port;await new Promise(resolve=>probe.close(resolve));return value;}
+async function port(preferred=0){const probe=tcpServer().listen(preferred,'127.0.0.1');await once(probe,'listening');const value=probe.address().port;await new Promise(resolve=>probe.close(resolve));return value;}
 // The storage gateway reads runtime settings during upload transactions.
 // Use a real multi-connection PostgreSQL cluster for the HTTP audit.
 const pgBin=process.env.FLOW_PG_BIN||join(folder,'pg-tools/node_modules/@embedded-postgres/windows-x64/native/bin');
@@ -58,14 +60,14 @@ function processRun(name,entry,args,options={}){
   child.done=once(child,'close').then(([code])=>code);return child;
 }
 async function waitHttp(url,child){const end=Date.now()+300000;while(Date.now()<end){if(child?.exitCode!==null&&child?.exitCode!==undefined)throw Error(child.auditLog);try{const response=await fetch(url,{redirect:'manual',signal:AbortSignal.timeout(20000)});if(response.status<500)return response;}catch{}await new Promise(resolve=>setTimeout(resolve,500));}throw Error('Server did not become ready: '+url+'\n'+(child?.auditLog??''));}
-async function expect(response,status){const text=await response.text();assert.equal(response.status,status,text.slice(0,1000));return text?JSON.parse(text):null;}
+async function expect(response,status){const text=await response.text();assert.equal(response.status,status,'Expected HTTP '+status+'; received '+response.status+' from '+new URL(response.url).pathname+'. '+text.slice(0,1000));return text?JSON.parse(text):null;}
 async function scenario(name,run){const start=Date.now();await run();results.push({name,status:'passed',milliseconds:Date.now()-start});console.log('PASS '+name);}
 async function cleanup(){
   for(const child of children)if(child.exitCode===null&&child.pid){
     // Only terminate descendants of a process launched by this audit. On
     // Windows, killing the shell alone leaves Next and its stdout open.
     if(process.platform==='win32'){
-      const stop=spawn('taskkill',['/PID',String(child.pid),'/T','/F'],{stdio:'ignore',windowsHide:true});
+      const stop=spawn(resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe'),[join(root,'tools/stop_audit_tree.py'),String(child.pid)],{stdio:'ignore',windowsHide:true});
       await once(stop,'exit');
     }else child.kill();
   }
@@ -146,12 +148,19 @@ if(process.argv.includes('--test-build')){
   await access(join(panelRoot,'.git'));
   // The detached worktree has no .env file. Only integration files are copied;
   // the other session's current playback changes remain in its own checkout.
-  for(const path of ['src/integrations','src/processing','app/api/v1/integrations','app/integrations'])await cp(resolve(root,'../media-panel',path),join(panelRoot,path),{recursive:true,force:true});
-  await copyFile(resolve(root,'../media-panel/src/access/uploads/jobs.ts'),join(panelRoot,'src/access/uploads/jobs.ts'));
-  await copyFile(resolve(root,'../media-panel/src/access/config.ts'),join(panelRoot,'src/access/config.ts'));
+  for(const path of ['src/integrations','src/processing','app/api/v1/integrations','app/integrations'])await cp(join(panelSource,path),join(panelRoot,path),{recursive:true,force:true});
+  await copyFile(join(panelSource,'src/access/uploads/jobs.ts'),join(panelRoot,'src/access/uploads/jobs.ts'));
+  await copyFile(join(panelSource,'src/access/config.ts'),join(panelRoot,'src/access/config.ts'));
+  // Include the published identity allocator and its native registration paths,
+  // rather than testing new receipts against pre-allocator upload helpers.
+  for(const path of ['src/platforms/postgres.ts','src/db/migration.ts','src/media/query.ts','src/media/actions.ts',
+    'src/admin/processing/server.ts','workers/backend-orchestrator/src/media-identity.mjs']){
+    await mkdir(dirname(join(panelRoot,path)),{recursive:true});
+    await copyFile(join(panelSource,path),join(panelRoot,path));
+  }
   // Webpack also compiles instrumentation for edge. Keep the same Node-only
   // runtime check in a shape Webpack can eliminate before bundling sharp.
-  const instrumentation=await readFile(resolve(root,'../media-panel/instrumentation.ts'),'utf8');
+  const instrumentation=await readFile(join(panelSource,'instrumentation.ts'),'utf8');
   await writeFile(join(panelRoot,'instrumentation.ts'), instrumentation.replace("if (process.env.NEXT_RUNTIME !== 'nodejs') return;", "if (process.env.NEXT_RUNTIME === 'nodejs') {").trimEnd()+'\n}\n');
   const panelRequire=createRequire(join(panelRoot,'package.json'));
   const ffmpeg=process.env.FLOW_TEST_FFMPEG||panelRequire('ffmpeg-static');
@@ -160,7 +169,7 @@ if(process.argv.includes('--test-build')){
   const generator=processRun('sample-generator',ffmpeg,['-y','-f','lavfi','-i','color=c=0x377d69:s=320x180:r=24','-t','2','-c:v','libx264','-pix_fmt','yuv420p','-an','-movflags','+faststart',sampleFile]);
   assert.equal(await generator.done,0,generator.auditLog);
   const sample=await readFile(sampleFile),objects=new Map(),multipart=new Map();let puts=0;
-  const storagePort=await port(),storageOrigin=`http://127.0.0.1:${storagePort}`;
+  const storagePort=await port(panelBuild?3001:0),storageOrigin=`http://127.0.0.1:${storagePort}`;
   storage=httpServer(async(req,res)=>{try{
     const url=new URL(req.url,storageOrigin),send=(status,value,headers={})=>{res.writeHead(status,{'Content-Type':'application/json',...headers});res.end(JSON.stringify(value));};
     res.setHeader('Access-Control-Allow-Origin','http://127.0.0.1:8795');
@@ -212,8 +221,8 @@ if(process.argv.includes('--test-build')){
     }
     assert.equal((await flow.db.query('SELECT * FROM flow_migrations')).rowCount,migrationCount);
   });
-  const hubPort=await port(),panelPort=await port(),flowPort=keep?8795:await port();
-  const hubOrigin=`http://127.0.0.1:${hubPort}`,panelOrigin=`http://127.0.0.1:${panelPort}`,flowOrigin=`http://127.0.0.1:${flowPort}`;
+  const hubPort=await port(),panelPort=await port(panelBuild?3000:0),flowPort=keep?8795:await port();
+  const hubOrigin=`http://127.0.0.1:${hubPort}`,panelOrigin=`http://${panelBuild?'localhost':'127.0.0.1'}:${panelPort}`,flowOrigin=`http://127.0.0.1:${flowPort}`;
   const hubSecret=secret(),panelSecret=secret(),connector=secret(),processorSecret=secret(),installationId=randomUUID(),localId=randomUUID();
   const hubProcess=processRun('dashboard',process.execPath,[join(dashboardRoot,'.next/standalone/server.js')],{cwd:dashboardRoot,env:{...process.env,NODE_ENV:'production',HOSTNAME:'127.0.0.1',PORT:String(hubPort),DATABASE_URL:hub.url,AUTH_URL:hubOrigin,AUTH_SECRET:hubSecret,AUTH_GOOGLE_ID:'',AUTH_GOOGLE_SECRET:'',AUTH_RESEND_KEY:''}});
   await waitHttp(hubOrigin+'/setup',hubProcess);
@@ -244,7 +253,8 @@ if(process.argv.includes('--test-build')){
   const panelEnvironment={...process.env,NODE_PATH:join(panelRoot,'node_modules'),NODE_ENV:'development',NEXT_TELEMETRY_DISABLED:'1',DATABASE_URL:panel.url,POSTGRES_URL:panel.url,DISABLE_POSTGRES_SSL:'1',AUTH_URL:panelOrigin,AUTH_SECRET:panelSecret,NEXT_PUBLIC_DOMAIN:panelOrigin,
     AUTH_GOOGLE_ID:'',AUTH_GOOGLE_SECRET:'',RESEND_API_KEY:'',TEXTLK_API_TOKEN:'',AUTOMATION_API_SECRET:'',NILEFRAME_DASHBOARD_URL:hubOrigin,NILEFRAME_ACCESS_INSTALLATION_ID:installationId,NILEFRAME_ACCESS_CONNECTOR_KEY:connector,
     DRIVE_STORAGE_BASE_URL:storageOrigin+'/files',NEXT_PUBLIC_DRIVE_STORAGE_PROJECT_ID:'sample-project',NEXT_PUBLIC_DRIVE_STORAGE_BUCKET:'sample',DRIVE_STORAGE_API_KEY:'sample-storage-fixture-key',NEXT_PUBLIC_DRIVE_ENABLED:'1',NEXT_PUBLIC_R2_ENABLED:'0',
-    BACKEND_PROCESSOR_SHARED_SECRET:processorSecret,MEDIA_PANEL_LOCAL_AUTH_BYPASS:'0'};
+    BACKEND_PROCESSOR_SHARED_SECRET:processorSecret,MEDIA_PANEL_LOCAL_AUTH_BYPASS:'0',
+    ...(panelBuild?{NILEFRAME_AUDIT_ALLOW_LOOPBACK:'1'}:{})};
   const {createStore}=panelRequire('./configuration/store.cjs');
   const store=createStore(async(sql,values)=>{const result=values?await panel.db.query(sql,values):(await panel.db.exec(sql)).at(-1);return {rows:result.rows??[],rowCount:result.affectedRows??result.rows?.length??0};},panelEnvironment);
   await store.read();await panel.db.query('UPDATE panel_configuration SET completed_at=now() WHERE id');
@@ -263,13 +273,66 @@ if(process.argv.includes('--test-build')){
     export async function POST(){return Response.json({status:await syncAccessMembership()});}
     import {ensureWebSessionTables} from '@/auth/web-sessions';
     export async function GET(){await ensureAuthTables();await ensureWebSessionTables();return Response.json({ready:true,groupCatalog:await getGroupCatalog()});}`);
-  const startSamplePanel=()=>processRun('panel',process.execPath,[panelRequire.resolve('next/dist/bin/next'),'dev','--webpack','--hostname','127.0.0.1','--port',String(panelPort)],{cwd:panelRoot,env:panelEnvironment});
+  if(panelBuild){
+    const buildId=await readFile(join(panelBuild,'BUILD_ID'),'utf8');
+    const buildDirectory=await realpath(join(panelRoot,'.next'));
+    const importMarker=join(buildDirectory,'.audit-artifact.json');
+    let imported;try{imported=JSON.parse(await readFile(importMarker,'utf8'));}catch{}
+    // The Windows scratch build directory is a junction onto the audit drive.
+    // Resolve it before cp rather than replacing the junction itself.
+    if(imported?.source!==panelBuild||imported?.buildId!==buildId)
+      await cp(panelBuild,buildDirectory,{recursive:true,force:true});
+    // Artifact ZIPs lose the traced package symlinks. Recreate package-local
+    // dependency links from the exact installed pnpm version, not a global
+    // NODE_PATH that could silently select a different major/peer version.
+    const store=join(panelRoot,'node_modules/.pnpm'),installed=await readdir(store);
+    const traced=join(panelRoot,'.next/node_modules'),packages=[];
+    for(const name of await readdir(traced)){
+      if(name.startsWith('@'))for(const nested of await readdir(join(traced,name)))packages.push(join(traced,name,nested));
+      else packages.push(join(traced,name));
+    }
+    let restored=0;
+    for(const folder of packages){
+      let descriptor;try{descriptor=JSON.parse(await readFile(join(folder,'package.json'),'utf8'));}catch{continue;}
+      const key=descriptor.name.replaceAll('/','+')+'@'+descriptor.version;
+      const matches=installed.filter(name=>name===key||name.startsWith(key+'_'));
+      if(matches.length!==1)continue; // Never guess a peer context.
+      const source=join(store,matches[0],'node_modules');
+      let exact;
+      try{exact=JSON.parse(await readFile(join(source,descriptor.name,'package.json'),'utf8'));}
+      catch(error){if(error.code==='ENOENT')continue;throw error;}
+      assert.equal(exact.version,descriptor.version);
+      const destination=join(folder,'node_modules');await mkdir(destination,{recursive:true});
+      for(const dependency of await readdir(source)){
+        if(dependency.startsWith('.'))continue;
+        try{await symlink(await realpath(join(source,dependency)),join(destination,dependency),'junction');restored++;}
+        catch(error){if(error.code!=='EEXIST')throw error;}
+      }
+    }
+    console.log('Restored exact traced dependency links: '+restored);
+    if(process.platform==='win32'){
+      const modules=join(panelRoot,'.next/node_modules');
+      for(const name of await readdir(modules).catch(()=>[])){
+        if(name.startsWith('ffmpeg-static-'))await copyFile(ffmpeg,join(modules,name,'ffmpeg.exe'));
+        if(name.startsWith('ffprobe-static-')){
+          const target=join(modules,name,'bin/win32/x64');await mkdir(target,{recursive:true});
+          await copyFile(ffprobe,join(target,'ffprobe.exe'));
+        }
+      }
+    }
+    await writeFile(importMarker,JSON.stringify({source:panelBuild,buildId}));
+  }
+  const startSamplePanel=()=>processRun('panel',process.execPath,[panelRequire.resolve('next/dist/bin/next'),
+    ...(panelBuild?['start']:['dev','--webpack']),'--hostname','127.0.0.1','--port',String(panelPort)],{cwd:panelRoot,env:{...panelEnvironment,...(panelBuild?{NODE_ENV:'production'}:{})}});
   let panelProcess=startSamplePanel();
   console.log('Waiting for sample Media Panel');const panelFixture=await expect(await waitHttp(panelOrigin+'/api/fixture-ready',panelProcess),200);console.log('Panel schema ready');
   // The isolated fixture initializes the normal local account schema. The fixture account
   // is an active verified local superadmin; no production account is touched.
   await panel.db.query(`INSERT INTO auth_users(id,name,email,role,status,email_verified) VALUES($1,'Sample administrator',$2,'superadmin','active',true)`,[localId,email]);
   await scenario('Panel synchronizes verified local membership to Dashboard',async()=>{
+    const enrollment=await expect(await fetch(hubOrigin+'/api/v1/connector/sync',{headers:{Authorization:'Bearer '+connector}}),200);
+    assert.deepEqual({installationId:enrollment.installationId,origin:enrollment.origin,enabled:enrollment.enabled},
+      {installationId,origin:panelOrigin,enabled:true},'The running Dashboard must expose the current connector enrollment contract');
     const synced=await expect(await fetch(panelOrigin+'/api/fixture-ready',{method:'POST'}),200);
     assert.equal(synced.status,'synced');
     const member=await hub.db.query('SELECT role,email_verified FROM nileframe_access.members WHERE installation_id=$1 AND local_id=$2',[installationId,localId]);
@@ -279,6 +342,16 @@ if(process.argv.includes('--test-build')){
   await panel.db.query("INSERT INTO auth_web_sessions(id,user_id,idle_expires_at,expires_at) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour')",[webSessionId,localId]);
   const panelCookie='authjs.session-token='+await encode({secret:panelSecret,salt:'authjs.session-token',maxAge:3600,token:{sub:localId,id:localId,email,role:'superadmin',status:'active',sessionKind:'web',webSessionId}});
   const panelHeaders={authorization:'Bearer '+tokens.access_token,'X-Nileframe-Installation':installationId,'X-Nileframe-Generation':'1'};
+  // Schema/membership fixture compilation is no longer needed. Release that
+  // compiler graph before compiling the real consent UI on constrained hosts.
+  // Keep the database, session, origin and storage unchanged.
+  console.log('Restarting isolated Media Panel after schema preparation');
+  if(process.platform==='win32'){
+    const stop=spawn(resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe'),[join(root,'tools/stop_audit_tree.py'),String(panelProcess.pid)],{stdio:'ignore',windowsHide:true});await once(stop,'exit');
+  }else panelProcess.kill();
+  await panelProcess.done;
+  panelProcess=startSamplePanel();
+  await waitHttp(panelOrigin+'/favicon.ico',panelProcess);
   await scenario('Media Panel requires verified local project approval',async()=>{
     // Compile the fixture's integration route before Flow's bounded HTTP call.
     // Production runs a compiled server; a cold Next development compilation
@@ -318,7 +391,14 @@ if(process.argv.includes('--test-build')){
   // Metadata providers are not contacted for a synthetic reference code.
   await flow.db.query("UPDATE metadata_tasks SET status='no_match' WHERE job_id=$1",[job.id]);
   const python=resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe');
-  async function runWorker(){const worker=processRun('download-worker',python,['-X','utf8',join(root,'workers/flow-worker.py'),'--once'],{cwd:root,env:{...process.env,FLOW_URL:flowOrigin,FLOW_WORKER_TOKEN:workerToken,FLOW_SAMPLE_MODE:'1',FLOW_DOWNLOAD_DIR:join(process.env.FLOW_AUDIT_CACHE||folder,'sample-downloads'),FLOW_MAX_SECONDS:'120'}});assert.equal(await worker.done,0,worker.auditLog);return worker.auditLog;}
+  async function runWorker(){
+    const file=join(root,'workers/flow-worker.py');
+    // This host's WMI can stall Python platform.uname during dependency import.
+    // Supply OS fixture metadata only inside the isolated Windows sample run.
+    const args=process.platform==='win32'?['-X','utf8','-c',
+      "import os,platform,runpy,sys; platform._uname_cache=platform.uname_result('Windows','offline-test','','',os.environ.get('PROCESSOR_ARCHITECTURE','AMD64')); runpy.run_path(sys.argv.pop(1),run_name='__main__')",file,'--once']:['-X','utf8',file,'--once'];
+    const worker=processRun('download-worker',python,args,{cwd:root,env:{...process.env,FLOW_URL:flowOrigin,FLOW_WORKER_TOKEN:workerToken,FLOW_SAMPLE_MODE:'1',FLOW_DOWNLOAD_DIR:join(process.env.FLOW_AUDIT_CACHE||folder,'sample-downloads'),FLOW_MAX_SECONDS:'120'}});assert.equal(await worker.done,0,worker.auditLog);return worker.auditLog;
+  }
   await scenario('Actual worker file transfer and authoritative registration',async()=>{
     await runWorker();const trace=await expect(await flowCall('/jobs/'+job.id),200);assert.ok(trace.job.media_id,JSON.stringify(trace));
     const rows=await panel.db.query('SELECT * FROM media WHERE id=$1',[trace.job.media_id]);assert.equal(rows.rows.length,1);assert.equal(rows.rows[0].transcode_status,'pending');
@@ -379,7 +459,7 @@ if(process.argv.includes('--test-build')){
   // Preserve the same database, storage, identities and HTTP origin.
   console.log('Restarting isolated Media Panel to release compiler memory');
   if(process.platform==='win32'){
-    const stop=spawn('taskkill',['/PID',String(panelProcess.pid),'/T','/F'],{stdio:'ignore',windowsHide:true});await once(stop,'exit');
+    const stop=spawn(resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe'),[join(root,'tools/stop_audit_tree.py'),String(panelProcess.pid)],{stdio:'ignore',windowsHide:true});await once(stop,'exit');
   }else panelProcess.kill();
   await panelProcess.done;
   panelProcess=startSamplePanel();
@@ -470,6 +550,27 @@ if(process.argv.includes('--test-build')){
     const assignments=await panel.db.query('SELECT id,custom_groups FROM media WHERE id=ANY($1)',[[job.media_id,trace.job.media_id]]);
     assert.deepEqual(assignments.rows.find(row=>row.id===trace.job.media_id).custom_groups,{});
     assert.deepEqual(assignments.rows.find(row=>row.id===job.media_id).custom_groups,{[directorGroup]:['Verified sample director'],[manualGroup]:['Manual selection']});
+  });
+  await scenario('An exact deleted Panel media receipt removes active Flow records and preserves historical Trace',async()=>{
+    const url=panelOrigin+'/api/v1/integrations/uploads/'+job.upload_id;
+    const before=await expect(await fetch(url,{headers:panelHeaders}),200);
+    assert.equal(before.mediaId,job.media_id);assert.equal(before.mediaState,'present');
+    const identity={assetId:before.assetId,workId:before.workId,uploadId:before.uploadId,mediaId:before.mediaId,objectKey:before.objectKey,declaredSha256:before.declaredSha256,generation:before.generation};
+    assert.equal((await panel.db.query('DELETE FROM media WHERE id=$1 RETURNING id',[job.media_id])).rowCount,1);
+    const removed=await expect(await fetch(url,{headers:panelHeaders}),200);assert.equal(removed.mediaState,'deleted');
+    for(const [key,value] of Object.entries(identity))assert.equal(removed[key],value);
+    await flow.db.query('UPDATE jobs SET processing_checked_at=0 WHERE id=$1',[job.id]);
+    let trace;const deadline=Date.now()+45000;
+    do{
+      await expect(await flowCall('/jobs?scope=metadata'),200);
+      trace=await expect(await flowCall('/jobs/'+job.id),200);
+      if(trace.archived)break;
+      await new Promise(resolve=>setTimeout(resolve,1000));
+    }while(Date.now()<deadline);
+    assert.equal(trace.archived,true);assert.equal(trace.job.status,'deleted');assert.equal(trace.job.asset_id,job.asset_id);assert.equal(trace.job.media_id,job.media_id);assert.ok(trace.events.length);
+    assert.equal((await flow.db.query('SELECT id FROM jobs WHERE id=$1',[job.id])).rowCount,0);
+    assert.equal((await flow.db.query('SELECT job_id FROM retired_media_audits WHERE job_id=$1',[job.id])).rowCount,1);
+    assert.ok(!(await expect(await flowCall('/jobs?scope=metadata'),200)).jobs.some(row=>row.id===job.id));
   });
   await scenario('Connected applications exposes consent and revocation overrides a spoofed approved URL',async()=>{
     const inventory=await fetch(panelOrigin+'/integrations',{headers:{cookie:panelCookie}});
