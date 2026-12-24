@@ -232,13 +232,13 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       if(!repo)return new Response(null,{status:404});
       if(path.startsWith('/repositories/'))return Response.json(repo);
       const relative=path.slice(('/repos/'+repo.full_name).length);
-      if(relative==='/git/ref/heads/main')return Response.json({object:{sha:'head'}});
-      if(relative==='/git/commits/head')return Response.json({tree:{sha:'old'}});
+      if(relative==='/git/ref/heads/main')return Response.json({object:{sha:'a'.repeat(40)}});
+      if(relative==='/git/commits/'+'a'.repeat(40))return Response.json({tree:{sha:'old'}});
       if(relative==='/git/trees'){
         files[repo.id]=Object.fromEntries(body.tree.map((entry:any)=>[entry.path,entry.content]));
         return Response.json({sha:'new'});
       }
-      if(relative==='/git/commits')return Response.json({sha:'commit'});
+      if(relative==='/git/commits')return Response.json({sha:'a'.repeat(40)});
       if(relative==='/git/refs/heads/main'){assert.equal(body.force,false);return Response.json({});}
       if(relative==='/actions/permissions')return Response.json({enabled:true});
       if(relative==='/actions/workflows/flow-worker.yml')return Response.json({state:disabled.has(repo.id)?'disabled_manually':'active'});
@@ -257,7 +257,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       if(relative.endsWith('/runs'))return Response.json({workflow_runs:runs.filter(r=>r.repo===repo.id&&!r.hidden)});
       if(relative.endsWith('/dispatches')){
         posts++;
-        runs.push({id:posts,repo:repo.id,hidden:true,display_title:'Flow '+body.inputs.dispatch_id,status:'queued',path:'.github/workflows/flow-worker.yml',html_url:'https://github.com/fixture'});
+        runs.push({id:posts,repo:repo.id,hidden:true,display_title:'Flow '+body.inputs.dispatch_id+' slot '+body.inputs.slot,head_sha:'a'.repeat(40),head_branch:'main',event:'workflow_dispatch',run_attempt:1,status:'queued',path:'.github/workflows/flow-worker.yml',html_url:'https://github.com/fixture'});
         return new Response(null,{status:204});
       }
       throw Error('Unexpected GitHub request '+relative);
@@ -314,8 +314,8 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       assert.equal(runs.filter(r=>r.repo===42).length,2);
       await t.test('OIDC only accepts the authorized workflow, commit, dispatch and account',async()=>{
         const repository=repos[1].full_name;
-        const claims={sub:'repo:'+repository+':ref:refs/heads/main',sha:'head',repository,repository_id:'42',
-          repository_owner_id:'2',repository_visibility:'public',runner_environment:'github-hosted',run_id:'1',event_name:'workflow_dispatch',
+        const claims={sub:'repo:'+repository+':ref:refs/heads/main',sha:'a'.repeat(40),repository,repository_id:'42',
+          run_attempt:'1',repository_owner_id:'2',repository_visibility:'public',runner_environment:'github-hosted',run_id:'1',event_name:'workflow_dispatch',
           ref:'refs/heads/main',workflow_ref:repository+'/.github/workflows/flow-worker.yml@refs/heads/main'};
         const exchange=async(overrides:Record<string,unknown>)=>{
           const assertion=await new SignJWT({...claims,...overrides}).setProtectedHeader({alg:'RS256',kid:'local-fixture'})
@@ -327,7 +327,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
         await expect(await exchange({repository_id:'41'}),403);
         await expect(await exchange({event_name:'pull_request'}),403);
         await expect(await exchange({run_id:'2',repository_owner_id:'8'}),403);
-        await db.prepare("UPDATE dispatches SET run_id=NULL,updated_at=? WHERE id=?").bind(now()-1200,runs[0].display_title.slice(5)).run();
+        await db.prepare("UPDATE dispatches SET run_id=NULL,updated_at=? WHERE id=?").bind(now()-1200,runs[0].display_title.split(' ')[1]).run();
         runs[0].status='queued'; // GitHub's listing can lag the signed running job.
         const auth=await expect(await exchange({}),200);
         runs[0].status='in_progress';
@@ -335,8 +335,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
         await expect(await call('/worker/work-state',undefined,auth.token),200);
         runs[0].run_attempt=2;
         await expect(await exchange({}),403);
-        const scheduled=await expect(await exchange({event_name:'schedule'}),200);
-        assert.deepEqual(scheduled,{scheduled:true});
+        await expect(await exchange({event_name:'schedule'}),403);
       });
       runs[0].hidden=true;
       await expect(await call('/github/auto',{}),200);assert.equal(posts,5);
@@ -358,6 +357,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
         await db.prepare('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,?,?)')
           .bind(await digest(revoked),accountId,now()+3600).run();
         await expect(await call('/worker/work-state',undefined,revoked),200);
+        runs.forEach(run=>{run.hidden=false;}); // Cleanup has a complete GitHub inventory.
         const response=await expect(await call(a,undefined,undefined,'DELETE'),200);
         assert.deepEqual(response,{removed:true});
         assert.ok(disabled.has(42));assert.ok(cancellations>0);
@@ -391,7 +391,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
         assert.ok((await expect(await call('/github/accounts'),200)).retiring>0);
         runs.filter(run=>run.repo===41).forEach(run=>{run.status='completed';});
         await expect(await call('/github/refresh',{}),200);
-        assert.equal((await expect(await call('/github/accounts'),200)).retiring,0);
+        assert.ok((await expect(await call('/github/accounts'),200)).retiring>0); // Ownership mismatch prevents authoritative terminal verification.
       });
     }finally{globalThis.fetch=original;}
   });
@@ -404,7 +404,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const responses=await Promise.all([call('/github/accounts/'+id,undefined,undefined,'DELETE'),call('/github/accounts/'+id,undefined,undefined,'DELETE')]);
     for(const response of responses)assert.deepEqual(await expect(response,200),{removed:true});
     assert.equal(await db.prepare('SELECT token FROM accounts WHERE id=?').bind(id).first('token'),'');
-    assert.equal((await expect(await call('/github/accounts'),200)).retiring,reservedBefore);
+    assert.equal((await expect(await call('/github/accounts'),200)).retiring,reservedBefore+1); // An ambiguous historical dispatch remains reserved.
     await expect(await call('/github/accounts/missing-account',undefined,undefined,'DELETE'),404);
   });
   await t.test('manual transfers infer and repair codes, fence old lookup results and expose provider errors',async()=>{

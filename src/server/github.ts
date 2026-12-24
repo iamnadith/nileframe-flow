@@ -12,6 +12,7 @@ import {pool} from './github-pool';
 import {maintain} from './maintenance';
 import {authorizeWorkflow,authorizeWorkflowRun} from './github-workflow-trust';
 import {removeAccount,removedRuns} from './github-removal';
+import {capacityProtocol,dispatchIdentity,observeWorkerRun,runnerSlot} from './github-capacity';
 async function accountFor(env:Env,id:string){const row=await env.DB.prepare("SELECT * FROM accounts WHERE id=? AND state<>'removed'").bind(id).first<Account>();if(!row)throw new HTTPException(404,{message:'GitHub account not found.'});return row;}
 export const githubRoutes=new Hono<ContextEnv>();
 githubRoutes.get('/connect',connectGitHub);
@@ -23,13 +24,15 @@ githubRoutes.get('/callback',async c=>{
   }
 });
 githubRoutes.get('/accounts',async c=>{
-  const accounts=await c.env.DB.prepare("SELECT id,login,repository,enabled,max_workers,state,visibility,checked_at,runs,last_error FROM accounts WHERE state<>'removed' ORDER BY login").all<Account>();
+  const accounts=await c.env.DB.prepare("SELECT id,login,repository,enabled,max_workers,state,visibility,checked_at,runs,last_error,capacity_protocol FROM accounts WHERE state<>'removed' ORDER BY login").all<Account>();
   return c.json({configured:configured(c.env),retiring:(await removedRuns(c.env)).length,accounts:accounts.results.map(a=>{
+    const capacityState=a.capacity_protocol===capacityProtocol?'ready':'draining';
+    const canDispatch=!!a.enabled&&a.state==='ready'&&capacityState==='ready';
     try{
       const runs=JSON.parse(a.runs);
-      if(Array.isArray(runs))return {...a,runs:runs.filter(r=>r&&typeof r.status==='string'&&typeof r.url==='string'&&r.url.startsWith('https://github.com/'))};
+      if(Array.isArray(runs))return {...a,capacityState,canDispatch,runs:runs.filter(r=>r&&typeof r.status==='string'&&typeof r.url==='string'&&r.url.startsWith('https://github.com/'))};
     }catch{}
-    return {...a,runs:[],last_error:a.last_error||'Run history unavailable. Refresh this account.'};
+    return {...a,capacityState,canDispatch,runs:[],last_error:a.last_error||'Run history unavailable. Refresh this account.'};
   })});
 });
 githubRoutes.post('/refresh',async c=>c.json(await pool(c.env,'inspect')));
@@ -49,21 +52,25 @@ githubRoutes.post('/accounts/:id/control',async c=>{
 export async function exchangeRunner(env:Env,raw:unknown){
   const input=z.object({accountId:z.uuid(),assertion:z.string().min(100).max(16000)}).parse(raw),account=await accountFor(env,input.accountId);
   if(!account.enabled||account.state!=='ready'||!account.repository_id||!account.repository)throw new HTTPException(403,{message:'This worker is disabled or not provisioned.'});
+  if(account.capacity_protocol!==capacityProtocol)throw new HTTPException(409,{message:'Legacy GitHub runners are draining. New runner exchanges are paused.'});
   let payload;
   try{({payload}=await jwtVerify(input.assertion,jwks,{issuer:'https://token.actions.githubusercontent.com',audience:env.PUBLIC_ORIGIN,algorithms:['RS256'],maxTokenAge:'10 minutes',requiredClaims:['iat','exp','sub','run_id','repository_visibility']}));}
   catch{throw new HTTPException(401,{message:'GitHub could not verify this runner identity.'});}
   await authorizeWorkflow(env,account,payload);
+  const run=await github<GitHubRun>(env,account,'/repos/'+account.repository+'/actions/runs/'+payload.run_id);
+  authorizeWorkflowRun(run,payload);
   if(payload.event_name==='schedule'){
+    if(runnerSlot('schedule',run.display_title)!==1)throw new HTTPException(403,{message:'Only a scheduled worker in runner slot 1 can wake the pool.'});
+    await observeWorkerRun(env,account,account.repository_id,run);
     await maintain(env);
     await pool(env,'auto');
     return {scheduled:true};
   }
-  const run=await github<GitHubRun>(env,account,'/repos/'+account.repository+'/actions/runs/'+payload.run_id);
-  authorizeWorkflowRun(run,payload);
-  const match=/^Flow ([0-9a-f-]{36})$/.exec(run.display_title??'');
+  const match=dispatchIdentity(run.display_title);
   const confirmed=match&&await env.DB.prepare(`UPDATE dispatches SET state='observed',run_id=?,updated_at=? WHERE id=? AND account_id=? AND
-    (run_id IS NULL OR run_id=?) AND state IN ('dispatching','dispatched','observed','uncertain') RETURNING id,purpose`)
-    .bind(String(payload.run_id),now(),match[1],account.id,String(payload.run_id)).first<{id:string;purpose:'browse'|'transfer'}>();
+    (run_id IS NULL OR run_id=?) AND state IN ('dispatching','dispatched','observed','uncertain')
+    AND kind='dispatch' AND capacity_protocol=1 AND repository_id=? AND slot=? RETURNING id,purpose`)
+    .bind(String(payload.run_id),now(),match.id,account.id,String(payload.run_id),account.repository_id,match.slot).first<{id:string;purpose:'browse'|'transfer'}>();
   if(!confirmed||!['queued','requested','waiting','pending','in_progress'].includes(run.status)||run.run_attempt!==1)
     throw new HTTPException(403,{message:'Only a current Flow dispatch can claim work.'});
   const token=random();

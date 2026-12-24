@@ -32,12 +32,12 @@ test('queued original runners retain bounded verified-commit trust after a sync'
   };
   async function reset(){
     await db.prepare('DELETE FROM worker_credentials').run();await db.prepare('DELETE FROM dispatches').run();await db.prepare('DELETE FROM worker_workflows').run();
-    await db.prepare("UPDATE accounts SET enabled=1,state='ready',max_workers=2 WHERE id=?").bind(id).run();
-    await db.prepare('INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,expires_at) VALUES(?,?,\'main\',?,?,?)')
+    await db.prepare("UPDATE accounts SET enabled=1,state='ready',max_workers=2,capacity_protocol=1 WHERE id=?").bind(id).run();
+    await db.prepare('INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,expires_at,capacity_protocol) VALUES(?,?,\'main\',?,?,?,1)')
       .bind(id,'20',old,now()-60,now()+21600).run();
     dispatch=crypto.randomUUID();
-    await db.prepare("INSERT INTO dispatches(id,account_id,state,created_at,updated_at) VALUES(?,?,'dispatched',?,?)").bind(dispatch,id,now()-60,now()-60).run();
-    run={id:100,status:'in_progress',display_title:'Flow '+dispatch,run_attempt:1,path:'.github/workflows/flow-worker.yml',head_sha:old,head_branch:'main',event:'workflow_dispatch',html_url:'https://github.com/fixture/worker/actions/runs/100'};
+    await db.prepare("INSERT INTO dispatches(id,account_id,state,created_at,updated_at,repository_id,slot,capacity_protocol) VALUES(?,?,'dispatched',?,?,'20',1,1)").bind(dispatch,id,now()-60,now()-60).run();
+    run={id:100,status:'in_progress',display_title:'Flow '+dispatch+' slot 1',run_attempt:1,path:'.github/workflows/flow-worker.yml',head_sha:old,head_branch:'main',event:'workflow_dispatch',html_url:'https://github.com/fixture/worker/actions/runs/100'};
     claims={runner_environment:'github-hosted',repository_visibility:'public',sha:old,workflow_sha:old,repository_owner_id:'10',repository_id:'20',repository:'fixture/worker',ref:'refs/heads/main',workflow_ref:'fixture/worker/.github/workflows/flow-worker.yml@refs/heads/main',event_name:'workflow_dispatch',run_id:'100',run_attempt:'1'};
   }
   async function exchange(){
@@ -73,5 +73,15 @@ test('queued original runners retain bounded verified-commit trust after a sync'
   await t.test('schedule history validation only validates identity and creates no credential',async()=>{
     await reset();claims.event_name='schedule';const account=await db.prepare('SELECT * FROM accounts WHERE id=?').bind(id).first<Account>();await authorizeWorkflow(env,account!,claims);
     assert.equal(await db.prepare('SELECT count(*)::int n FROM worker_credentials').first<number>('n'),0);
+  });
+  await t.test('verified legacy grace cannot issue credentials after slot activation',async()=>{
+    await reset();await db.prepare('UPDATE worker_workflows SET capacity_protocol=0').run();await denied();
+  });
+  await t.test('drain pauses new exchanges without deleting an already-issued credential',async()=>{
+    await reset();const issued=await exchange();assert.ok('token' in issued);
+    await db.prepare('UPDATE accounts SET capacity_protocol=0 WHERE id=?').bind(id).run();
+    const count=await db.prepare('SELECT count(*)::int n FROM worker_credentials').first('n');
+    await assert.rejects(exchange(),/draining/);
+    assert.equal(await db.prepare('SELECT count(*)::int n FROM worker_credentials').first('n'),count);
   });
 });

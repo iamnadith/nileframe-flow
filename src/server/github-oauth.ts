@@ -8,6 +8,7 @@ export type Account={
   id:string; state:string; login:string; repository:string|null; repository_id:string|null; branch:string;
   enabled:number; max_workers:number; github_id:string; token:string; workflow_sha:string; worker_version:string;
   visibility:string; runs:string; last_error:string|null; access?:string;
+  capacity_protocol?:number;capacity_checked_at?:number|null;
 };
 export type GitHubUser={id:number;login:string};
 export type GitHubRepository={
@@ -98,7 +99,8 @@ export function githubCleanup(env:Env,account:Account,removalKey:string):Cleanup
     const base=verifiedRepository&&'/repos/'+verifiedRepository;
     const suffix=base&&path.startsWith(base+'/')?path.slice(base.length):'';
     const allowed=repositoryLookup||!!base&&(
-      method==='GET'&&(suffix==='/contents/nileframe-flow-worker.json'||suffix==='/actions/workflows/flow-worker.yml/runs?per_page=100'||/^\/actions\/runs\/\d+$/.test(suffix))||
+      method==='GET'&&(suffix==='/contents/nileframe-flow-worker.json'||suffix==='/actions/workflows/flow-worker.yml/runs?per_page=100'||
+        /^\/actions\/workflows\/flow-worker\.yml\/runs\?per_page=100&page=(?:[1-9]|10)&status=(?:queued|in_progress|waiting|pending|requested|completed)(?:&created=%3E%3D(?:[0-9TZ.:-]|%[0-9A-Fa-f]{2})+)?$/.test(suffix)||/^\/actions\/runs\/\d+$/.test(suffix))||
       method==='PUT'&&suffix==='/actions/workflows/flow-worker.yml/disable'||
       method==='POST'&&/^\/actions\/runs\/\d+\/cancel$/.test(suffix));
     if(!allowed)throw new GitHubAuthenticationError('GitHub cleanup operation is not authorized.');

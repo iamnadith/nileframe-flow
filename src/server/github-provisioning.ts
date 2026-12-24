@@ -5,11 +5,11 @@ import {github,type Account,type GitHubContent} from './github-oauth';
 import {synchronize} from './github-repository';
 import {now} from './security';
 import type {Env} from './types';
+import {capacityProtocol,knownWorkerRepositories} from './github-capacity';
 const workflowPath='.github/workflows/flow-worker.yml';
-export const workerVersion=createHash('sha256').update('purpose-aware-worker-v1\n').update(workerSource).digest('hex');
 export function workerWorkflow(env:Env,account:Account){
   return `name: Nileframe Flow worker
-run-name: Flow \${{ inputs.dispatch_id || github.run_id }}
+run-name: Flow \${{ inputs.dispatch_id || github.run_id }} slot \${{ inputs.slot || '1' }}
 on:
   workflow_dispatch:
     inputs:
@@ -25,16 +25,27 @@ on:
         options:
           - transfer
           - browse
+      slot:
+        description: Durable account runner slot
+        required: true
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+          - '5'
   schedule:
     - cron: '*/15 * * * *'
 permissions:
   contents: read
   id-token: write
 concurrency:
-  group: flow-\${{ inputs.dispatch_id || github.event_name }}
+  group: flow-worker-slot-\${{ inputs.slot || '1' }}
   cancel-in-progress: false
 jobs:
   worker:
+    if: \${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["1","2","3","4","5"]'), inputs.slot)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
@@ -69,9 +80,22 @@ jobs:
         run: python flow-worker.py > /dev/null
 `;
 }
+// Include the actual workflow scheduling protocol, not only the Python worker.
+export const workerVersion=createHash('sha256').update(String(capacityProtocol)).update(workerSource)
+  .update(workerWorkflow({PUBLIC_ORIGIN:'https://protocol.invalid'} as Env,{id:'protocol'} as Account)).digest('hex');
 export const provision=(env:Env,a:Account)=>synchronize(env,a,publish);
 async function publish(env:Env,account:Account,key:string){
   const repository=account.repository!;
+  if((await knownWorkerRepositories(env,account.id)).some(repositoryId=>repositoryId!==account.repository_id)){
+    await env.DB.prepare('UPDATE accounts SET capacity_protocol=0 WHERE id=? AND sync_key=?').bind(account.id,key).run();
+    account.capacity_protocol=0;
+  }
+  // Fence legacy scheduled triggers before replacing their workflow. Existing
+  // transfers drain naturally; no new-protocol run is enabled alongside them.
+  if(account.capacity_protocol!==capacityProtocol){
+    const previous=await github<{state:string}>(env,account,'/repos/'+repository+'/actions/workflows/flow-worker.yml','GET',undefined,true);
+    if(previous?.state==='active')await github(env,account,'/repos/'+repository+'/actions/workflows/flow-worker.yml/disable','PUT');
+  }
   const files:Record<string,string>={'nileframe-flow-worker.json':JSON.stringify({project:'nileframe-flow',version:1,flowOrigin:env.PUBLIC_ORIGIN,accountId:account.id},null,2),[workflowPath]:workerWorkflow(env,account),'flow-worker.py':workerSource};
   for(let attempt=0;attempt<3;attempt++){
     const ref=await github<{object:{sha:string}}>(env,account,'/repos/'+repository+'/git/ref/heads/'+account.branch);
@@ -90,7 +114,9 @@ async function publish(env:Env,account:Account,key:string){
     workflow=await github<{state:string}>(env,account,'/repos/'+repository+'/actions/workflows/flow-worker.yml','GET',undefined,true);
   }
   if(!workflow)throw new HTTPException(409,{message:'Waiting for GitHub to index the workflow. Retry sync shortly.'});
-  if(workflow.state!=='active')await github(env,account,'/repos/'+repository+'/actions/workflows/flow-worker.yml/enable','PUT');
+  if(account.capacity_protocol===capacityProtocol){
+    if(workflow.state!=='active')await github(env,account,'/repos/'+repository+'/actions/workflows/flow-worker.yml/enable','PUT');
+  }else if(workflow.state==='active')await github(env,account,'/repos/'+repository+'/actions/workflows/flow-worker.yml/disable','PUT');
   const pinned=await github<{object:{sha:string}}>(env,account,'/repos/'+repository+'/git/ref/heads/'+account.branch);
   for(const [path,content] of Object.entries(files)){
     const verified=await github<GitHubContent>(env,account,'/repos/'+repository+'/contents/'+path+'?ref='+pinned.object.sha);
@@ -99,16 +125,21 @@ async function publish(env:Env,account:Account,key:string){
   }
   await env.DB.batch([
     env.DB.prepare(`WITH changed AS (
-      UPDATE accounts SET workflow_sha=?,worker_version=?,state='ready',last_error=NULL,sync_key=NULL,sync_until=NULL,updated_at=?
+      UPDATE accounts SET workflow_sha=?,worker_version=?,state='ready',
+        last_error=CASE WHEN capacity_protocol=1 THEN NULL ELSE 'Waiting for legacy GitHub runners to finish before activating five runner slots.' END,
+        sync_key=NULL,sync_until=NULL,updated_at=?
       WHERE id=? AND sync_key=? RETURNING id,repository_id,branch
     ), retired AS (
       UPDATE worker_workflows h SET expires_at=coalesce(h.expires_at,?) FROM changed c
       WHERE h.account_id=c.id AND (h.repository_id<>c.repository_id OR h.branch<>c.branch OR h.sha<>?) RETURNING h.account_id
-    ) INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,expires_at)
-      SELECT id,repository_id,branch,?,?,NULL FROM changed
-      ON CONFLICT(account_id,repository_id,branch,sha) DO UPDATE SET verified_at=excluded.verified_at,expires_at=NULL`)
+    ) INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,expires_at,capacity_protocol)
+      SELECT id,repository_id,branch,?,?,NULL,1 FROM changed
+      ON CONFLICT(account_id,repository_id,branch,sha) DO UPDATE SET verified_at=excluded.verified_at,expires_at=NULL,capacity_protocol=1`)
       .bind(pinned.object.sha,workerVersion,now(),account.id,key,now()+21600,pinned.object.sha,pinned.object.sha,now()),
-    env.DB.prepare('DELETE FROM worker_workflows WHERE expires_at<=?').bind(now()),
+    // Old repository provenance must outlive authorization grace: its separate
+    // GitHub concurrency groups can otherwise silently escape account capacity.
+    env.DB.prepare(`DELETE FROM worker_workflows h USING accounts a WHERE h.account_id=a.id
+      AND h.repository_id=a.repository_id AND h.expires_at<=?`).bind(now()),
   ]);
   return {repository,repositoryId:account.repository_id};
 }

@@ -5,6 +5,7 @@ import {connect,database} from '../src/server/database';
 import {pool} from '../src/server/github-pool';
 import {replaceRetiredRunner} from '../src/server/runner-retirement';
 import {provision,workerVersion,workerWorkflow} from '../src/server/github-provisioning';
+import {removeAccount,reconcileRemoved,removedRuns} from '../src/server/github-removal';
 import {workerSource} from '../src/server/worker-source';
 import {digest,now,seal} from '../src/server/security';
 import {app} from '../src/server/index';
@@ -30,8 +31,11 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort())
     await migrate.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
   const env={DB:db,ENCRYPTION_KEY:'c'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test'} as Env;
-  type FixtureRun={id:number;account:number;display_title:string;status:string;html_url:string;hidden:boolean;purpose:string};
+  type FixtureRun={id:number;account:number;display_title:string;status:string;html_url:string;hidden:boolean;purpose:string;
+    slot:number;event:string;path:string;head_sha:string;run_attempt:number;repository_id?:number};
   const runs:FixtureRun[]=[];
+  const repositoryNames:Record<number,string>={1:'worker',2:'worker'},disabled=new Set<number>();
+  let cancellations=0,delayedCancellation=false,previousMarkerMismatch=false;
   let posts=0,rejectDispatch=false,rejectAccountDispatch=0,uncertainDispatch=false,mismatchedLookup=false,failedLookup=false,runLookups=0,failedAccount=0,failedStatus=401,provisions=0;
   let beforeSource:(()=>Promise<void>)|undefined;
   globalThis.fetch=async(input,options)=>{
@@ -41,15 +45,16 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       if(beforeSource)await beforeSource();
       return Response.json({id:1504166396,owner:{id:999,login:'upstream'},private:false,fork:false});
     }
-    const repo=/^\/repositories\/([12])$/.exec(url.pathname);
-    if(repo){const id=Number(repo[1]);if(id===failedAccount)return Response.json({},{status:failedStatus});
-      return Response.json({id,owner:{id,login:'sample-'+id},full_name:'sample-'+id+'/worker',default_branch:'main',private:false,fork:true,source:{id:1504166396}});}
-    const path=/^\/repos\/sample-([12])\/worker(.*)$/.exec(url.pathname);
+    const repo=/^\/repositories\/([123])$/.exec(url.pathname);
+    if(repo){const id=Number(repo[1]),owner=id===3?1:id;if(id===failedAccount)return Response.json({},{status:failedStatus});
+      return Response.json({id,owner:{id:owner,login:'sample-'+owner},full_name:'sample-'+owner+'/'+(id===3?'previous':repositoryNames[id]),default_branch:'main',private:false,fork:true,source:{id:1504166396}});}
+    const path=/^\/repos\/sample-([12])\/(?:worker|renamed|previous)(.*)$/.exec(url.pathname);
     assert.ok(path,'Unexpected GitHub fixture route');
     const account=Number(path[1]);
+    const repositoryId=url.pathname.startsWith('/repos/sample-1/previous/')?3:account;
     if(path[2].startsWith('/contents/')){
       const file=path[2].slice('/contents/'.length),content=file==='nileframe-flow-worker.json'
-        ?JSON.stringify({project:'nileframe-flow',version:1,flowOrigin:env.PUBLIC_ORIGIN,accountId:String(account)},null,2)
+        ?JSON.stringify({project:'nileframe-flow',version:1,flowOrigin:env.PUBLIC_ORIGIN,accountId:repositoryId===3&&previousMarkerMismatch?'unrelated':String(account)},null,2)
         :file==='flow-worker.py'?workerSource:workerWorkflow(env,{id:String(account)} as Account);
       return Response.json({content:Buffer.from(content).toString('base64')});
     }
@@ -57,9 +62,19 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     if(path[2]==='/git/commits/head')return Response.json({tree:{sha:'tree'}});
     if(path[2]==='/git/trees'){provisions++;return Response.json({sha:'tree'});}
     if(path[2]==='/actions/permissions')return Response.json({enabled:true});
-    if(path[2]==='/actions/workflows/flow-worker.yml')return Response.json({state:'active'});
-    if(path[2]==='/actions/workflows/flow-worker.yml/runs')return Response.json({workflow_runs:runs.filter(run=>run.account===account&&!run.hidden)});
+    if(path[2]==='/actions/workflows/flow-worker.yml')return Response.json({state:disabled.has(repositoryId)?'disabled_manually':'active'});
+    if(path[2]==='/actions/workflows/flow-worker.yml/enable'){disabled.delete(repositoryId);return new Response(null,{status:204});}
+    if(path[2]==='/actions/workflows/flow-worker.yml/disable'){disabled.add(repositoryId);return new Response(null,{status:204});}
+    if(path[2]==='/actions/workflows/flow-worker.yml/runs'){
+      const matching=runs.filter(run=>(run.repository_id??run.account)===repositoryId&&!run.hidden&&(!url.searchParams.has('event')||run.event===url.searchParams.get('event'))
+        &&(!url.searchParams.has('status')||run.status===url.searchParams.get('status')));
+      const page=Number(url.searchParams.get('page')||1);return Response.json({workflow_runs:matching.slice((page-1)*100,page*100)});
+    }
     if(path[2].startsWith('/actions/runs/')){
+      if(path[2].endsWith('/cancel')){
+        cancellations++;const run=runs.find(run=>run.id===Number(path[2].split('/').at(-2))&&(run.repository_id??run.account)===repositoryId);assert.ok(run);
+        if(!delayedCancellation)run.status='completed';return new Response(null,{status:202});
+      }
       runLookups++;
       if(failedLookup)return Response.json({},{status:503});
       const run=runs.find(run=>run.id===Number(path[2].split('/').at(-1)));
@@ -72,7 +87,9 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     const body=JSON.parse(String(options?.body));
     assert.ok(['browse','transfer'].includes(body.inputs.purpose));
     posts++;
-    runs.push({id:posts,account,display_title:'Flow '+body.inputs.dispatch_id,status:'queued',html_url:'https://github.com/fixture',hidden:true,purpose:body.inputs.purpose});
+    assert.ok(['1','2','3','4','5'].includes(body.inputs.slot));
+    runs.push({id:posts,account,display_title:'Flow '+body.inputs.dispatch_id+' slot '+body.inputs.slot,status:'queued',html_url:'https://github.com/fixture',hidden:true,purpose:body.inputs.purpose,
+      slot:Number(body.inputs.slot),event:'workflow_dispatch',path:'.github/workflows/flow-worker.yml',head_sha:'head',run_attempt:1});
     return new Response(null,{status:204});
   };
   for(let i=1;i<=2;i++)await db.prepare(`INSERT INTO accounts(id,login,token,repository,repository_id,github_id,visibility,state,max_workers,workflow_sha,worker_version,updated_at)
@@ -80,12 +97,17 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.example.test','subject','Sample','unused',?)").bind(now()+3600).run();
   await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Sample','https://panel.example.test','installation','admin')").run();
   async function reset(){
+    disabled.clear();repositoryNames[1]='worker';repositoryNames[2]='worker';cancellations=0;delayedCancellation=false;previousMarkerMismatch=false;
     runs.splice(0);posts=0;rejectDispatch=false;rejectAccountDispatch=0;uncertainDispatch=false;mismatchedLookup=false;failedLookup=false;runLookups=0;failedAccount=0;failedStatus=401;provisions=0;beforeSource=undefined;
     await db.prepare('DELETE FROM source_pages').run();await db.prepare('DELETE FROM metadata_tasks').run();
-    await db.prepare('DELETE FROM dispatches').run();await db.prepare('DELETE FROM jobs').run();
+    await db.prepare('DELETE FROM dispatches').run();await db.prepare('DELETE FROM jobs').run();await db.prepare('DELETE FROM worker_workflows').run();
     await db.prepare('UPDATE browse_runtime SET last_activity=0,active_until=0 WHERE id=1').run();
-    for(let i=1;i<=2;i++)await db.prepare("UPDATE accounts SET enabled=1,state='ready',last_error=NULL,runs='[]',sync_key=NULL,sync_until=NULL,workflow_sha='head',worker_version=?,max_workers=CASE WHEN id='1' THEN 2 ELSE 5 END,token=? WHERE id=?")
+    for(let i=1;i<=2;i++){
+      await db.prepare("UPDATE accounts SET repository='sample-'||id||'/worker',enabled=1,state='ready',capacity_protocol=1,capacity_checked_at=NULL,last_error=NULL,runs='[]',sync_key=NULL,sync_until=NULL,workflow_sha='head',worker_version=?,max_workers=CASE WHEN id='1' THEN 2 ELSE 5 END,token=? WHERE id=?")
       .bind(workerVersion,await seal(env,'fixture-access','github:'+i),String(i)).run();
+      await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol) VALUES(?,?,'main','head',?,1)")
+        .bind(String(i),String(i),now()).run();
+    }
   }
   async function listing(page:number){
     await db.prepare("INSERT INTO source_pages(id,cache_key,provider,category,page_number,created_at,updated_at) VALUES(?,?,'jable','latest',?,?,?)")
@@ -230,7 +252,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   });
   await t.test('an unavailable known browser remains unique even after six hours without observation',async()=>{
     await reset();await listing(1);await transfer(1);
-    await db.prepare("INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at) VALUES(?,'1','observed','101','browse',?,?)")
+    await db.prepare("INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at,repository_id,slot,capacity_protocol) VALUES(?,'1','observed','101','browse',?,?,'1',1,1)")
       .bind(crypto.randomUUID(),now()-22000,now()-22000).run();
     failedAccount=1;await pool(env,'auto');assert.equal(posts,1);
     assert.equal(runs[0].purpose,'transfer');assert.equal(runs[0].account,2);
@@ -319,9 +341,10 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   await t.test('removed account runners preserve browse reservations without blocking another account capacity',async()=>{
     await reset();await listing(1);for(let i=1;i<=8;i++)await transfer(i);
     const id=crypto.randomUUID();
-    await db.prepare("INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at) VALUES(?,'1','observed','101','browse',?,?)")
+    await db.prepare("INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at,repository_id,slot,capacity_protocol) VALUES(?,'1','observed','101','browse',?,?,'1',1,1)")
       .bind(id,now()-14400,now()-14400).run();
-    runs.push({id:101,account:1,display_title:'Flow '+id,status:'in_progress',html_url:'https://github.com/fixture',hidden:false,purpose:'browse'});
+    runs.push({id:101,account:1,display_title:'Flow '+id+' slot 1',status:'in_progress',html_url:'https://github.com/fixture',hidden:false,purpose:'browse',
+      slot:1,event:'workflow_dispatch',path:'.github/workflows/flow-worker.yml',head_sha:'head',run_attempt:1});
     await db.prepare("UPDATE accounts SET state='removed',enabled=0,token='' WHERE id='1'").run();
     await pool(env,'auto');assert.equal(posts,5);
     assert.equal(runs.filter(run=>run.purpose==='browse').length,1,'A retired account cannot cause a second active browser');
@@ -465,7 +488,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await reset();await transfer(1);
     await db.prepare("UPDATE jobs SET status='completed',stage='completed',media_id='bound-media',metadata_version=0,metadata_synced_version=0").run();
     await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,require_review,created_at) VALUES('due-metadata','job-1','queued',1,?)").bind(now()).run();
-    await db.prepare("INSERT INTO dispatches(id,account_id,state,purpose,created_at,updated_at) VALUES(?,'1','uncertain','transfer',?,?)").bind(crypto.randomUUID(),now()-3600,now()-3600).run();
+    await db.prepare("INSERT INTO dispatches(id,account_id,state,purpose,created_at,updated_at,repository_id,slot,capacity_protocol) VALUES(?,'1','uncertain','transfer',?,?,'1',1,1)").bind(crypto.randomUUID(),now()-3600,now()-3600).run();
     await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
     await Promise.all(Array.from({length:8},()=>pool(env,'auto')));
     assert.equal(posts,1,'One acknowledged auxiliary dispatch uses the spare slot');
@@ -473,5 +496,96 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.equal(await db.prepare("SELECT count(*)::int n FROM dispatches WHERE state<>'completed'").first('n'),2,'The uncertain predecessor still occupies its slot');
     await db.prepare("UPDATE accounts SET max_workers=1 WHERE id='1'").run();
     runs[0].status='completed';runs[0].hidden=false;await pool(env,'auto');assert.equal(posts,1,'No spare slot means no replacement beyond the limit');
+  });
+  function addRun(extra:Partial<FixtureRun>={}){
+    const run:FixtureRun={id:900+runs.length,account:1,display_title:'Flow '+crypto.randomUUID()+' slot 1',status:'in_progress',
+      html_url:'https://github.com/fixture',hidden:false,purpose:'transfer',slot:1,event:'workflow_dispatch',path:'.github/workflows/flow-worker.yml',head_sha:'head',run_attempt:1,...extra};
+    runs.push(run);return run;
+  }
+  function admitQueued(account:number){
+    const occupied=new Set<number>();
+    for(const run of runs.filter(run=>run.account===account&&run.status!=='completed')){
+      run.status=occupied.has(run.slot)?'pending':'in_progress';occupied.add(run.slot);
+    }
+    return runs.filter(run=>run.account===account&&run.status==='in_progress').length;
+  }
+  await t.test('a scheduled probe and five reservations share five actual runner groups including browsing',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET max_workers=5 WHERE id='1'").run();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    addRun({event:'schedule',purpose:'probe',display_title:'Flow 900 slot 1'});
+    await listing(1);for(let index=1;index<=8;index++)await transfer(index);
+    const result=await pool(env,'auto');assert.equal(posts,5);assert.equal(result.total,5,'A scheduled probe and its queued slot-1 successor count one slot');
+    assert.equal(admitQueued(1),5);assert.equal(runs.filter(run=>run.status==='pending').length,1);
+    assert.equal(runs.filter(run=>run.purpose==='browse').length,1);assert.equal(runs.filter(run=>run.purpose==='transfer').length,4);
+    for(const run of runs)run.hidden=false;await pool(env,'auto');assert.equal(posts,5);assert.equal(admitQueued(1),5);
+  });
+  await t.test('an ambiguous dispatch reserves its slot beyond six hours and cannot be replayed',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();uncertainDispatch=true;
+    await assert.rejects(pool(env,'manual','1'));uncertainDispatch=false;
+    await db.prepare("UPDATE dispatches SET created_at=?,updated_at=? WHERE account_id='1'").bind(now()-172800,now()-172800).run();
+    await pool(env,'manual','1');assert.equal(posts,1);assert.equal(runs[0].slot,2);
+    await pool(env,'manual','1');assert.equal(posts,1);
+    assert.equal(await db.prepare("SELECT count(*)::int n FROM dispatches WHERE state<>'completed' AND account_id='1'").first('n'),2);
+  });
+  await t.test('legacy running and queued workers drain naturally while slot activation stays visibly pending',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await db.prepare("UPDATE accounts SET capacity_protocol=0,workflow_sha='old',worker_version='old' WHERE id='1'").run();
+    await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol) VALUES('1','1','main','old',?,0)").bind(now()).run();
+    for(const status of ['in_progress','queued']){
+      const id=crypto.randomUUID(),run=addRun({display_title:'Flow '+id,status,head_sha:'old',slot:0});
+      await db.prepare("INSERT INTO dispatches(id,account_id,state,run_id,created_at,updated_at,repository_id) VALUES(?,'1','observed',?,?,?,'1')")
+        .bind(id,String(run.id),now(),now()).run();
+    }
+    const token='l'.repeat(43);await db.prepare("INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,'1',?)").bind(await digest(token),now()+3600).run();
+    await transfer(1);await pool(env,'auto');assert.equal(posts,0);assert.equal(cancellations,0);assert.ok(disabled.has(1));
+    assert.deepEqual(await db.prepare("SELECT state,capacity_protocol FROM accounts WHERE id='1'").first(),{state:'ready',capacity_protocol:0});
+    const active=await app.request(env.PUBLIC_ORIGIN+'/api/worker/work-state',{headers:{authorization:'Bearer '+token}},env);assert.equal(active.status,200,'Previously issued credentials keep working during drain');
+    assert.match(String(await db.prepare("SELECT last_error FROM accounts WHERE id='1'").first('last_error')),/legacy|paused/i);
+    for(const run of runs)run.status='completed';await pool(env,'auto');assert.equal(posts,0);
+    await db.prepare("UPDATE accounts SET capacity_checked_at=? WHERE id='1'").bind(now()-31).run();
+    await pool(env,'auto');assert.equal(posts,1);assert.equal(cancellations,0);assert.ok(!disabled.has(1));
+    assert.equal(await db.prepare("SELECT capacity_protocol FROM accounts WHERE id='1'").first('capacity_protocol'),1);
+  });
+  await t.test('an unresolved legacy dispatch cannot activate through clock expiry or repeated empty listings',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await db.prepare("UPDATE accounts SET capacity_protocol=0,capacity_checked_at=? WHERE id='1'").bind(now()-86400).run();disabled.add(1);
+    await db.prepare("INSERT INTO dispatches(id,account_id,state,created_at,updated_at,repository_id) VALUES(?,'1','uncertain',?,?,'1')")
+      .bind(crypto.randomUUID(),now()-172800,now()-172800).run();
+    await transfer(1);for(let index=0;index<3;index++)await pool(env,'auto');
+    assert.equal(posts,0);assert.ok(disabled.has(1));assert.equal(await db.prepare("SELECT capacity_protocol FROM accounts WHERE id='1'").first('capacity_protocol'),0);
+    assert.equal(await db.prepare("SELECT count(*)::int n FROM dispatches WHERE state='uncertain'").first('n'),1);
+  });
+  await t.test('removal cancels all owned pending/running workers including the sixth scheduled run after a rename',async()=>{
+    await reset();repositoryNames[1]='renamed';
+    for(let slot=1;slot<=5;slot++)addRun({display_title:'Flow '+crypto.randomUUID()+' slot '+slot,slot});
+    addRun({event:'schedule',purpose:'probe',display_title:'Flow 905 slot 1',status:'pending'});
+    const result=await removeAccount(env,'1');assert.deepEqual(result,{removed:true});assert.equal(cancellations,6);assert.ok(disabled.has(1));
+    assert.equal((await removedRuns(env)).length,0);
+    assert.equal(await db.prepare("SELECT repository FROM accounts WHERE id='1'").first('repository'),'sample-1/renamed');
+  });
+  await t.test('unconfirmed removal keeps durable numeric run ownership across rename and elapsed time',async()=>{
+    await reset();const run=addRun();delayedCancellation=true;
+    const result=await removeAccount(env,'1');assert.ok(result.warning);assert.equal((await removedRuns(env)).length,1);
+    await db.prepare("UPDATE dispatches SET updated_at=? WHERE account_id='1'").bind(now()-172800).run();
+    repositoryNames[1]='renamed';const reader=(await db.prepare("SELECT * FROM accounts WHERE id='2'").first<Account>())!;
+    assert.equal(await reconcileRemoved(env,reader),1,'An old observation or accepted cancellation cannot release a live run');
+    run.status='completed';assert.equal(await reconcileRemoved(env,reader),0);
+  });
+  await t.test('a previous enrolled repository has its own runner groups and must drain before current activation',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,expires_at) VALUES('1','3','main','previous-source',?,?)").bind(now()-86400,now()-1).run();
+    const previous=addRun({repository_id:3,head_sha:'previous-source',display_title:'Flow '+crypto.randomUUID(),slot:0});
+    await transfer(1);await pool(env,'auto');assert.equal(posts,0);assert.equal(cancellations,0);assert.ok(disabled.has(1)&&disabled.has(3));
+    assert.equal(await db.prepare("SELECT capacity_protocol FROM accounts WHERE id='1'").first('capacity_protocol'),0);
+    previous.status='completed';await pool(env,'auto');assert.equal(posts,0);
+    await db.prepare("UPDATE accounts SET capacity_checked_at=? WHERE id='1'").bind(now()-31).run();await pool(env,'auto');assert.equal(posts,1);
+    assert.ok(disabled.has(3));assert.ok(!disabled.has(1));
+    await provision(env,(await db.prepare("SELECT * FROM accounts WHERE id='1'").first<Account>())!);
+    assert.equal(await db.prepare("SELECT count(*)::int n FROM worker_workflows WHERE repository_id='3'").first('n'),1,'Expired authorization must not erase previous-repository capacity provenance');
+  });
+  await t.test('an unrelated previous repository enrollment is never disabled and current activation fails closed',async()=>{
+    await reset();previousMarkerMismatch=true;await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at) VALUES('1','3','main','previous-source',?)").bind(now()).run();
+    await transfer(1);await pool(env,'auto');assert.equal(posts,0);assert.ok(disabled.has(1));assert.ok(!disabled.has(3));assert.equal(cancellations,0);
+    assert.equal(await db.prepare("SELECT capacity_protocol FROM accounts WHERE id='1'").first('capacity_protocol'),0);
   });
 });
