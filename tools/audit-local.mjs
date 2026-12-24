@@ -263,7 +263,8 @@ if(process.argv.includes('--test-build')){
     export async function POST(){return Response.json({status:await syncAccessMembership()});}
     import {ensureWebSessionTables} from '@/auth/web-sessions';
     export async function GET(){await ensureAuthTables();await ensureWebSessionTables();return Response.json({ready:true,groupCatalog:await getGroupCatalog()});}`);
-  const panelProcess=processRun('panel',process.execPath,[panelRequire.resolve('next/dist/bin/next'),'dev','--webpack','--hostname','127.0.0.1','--port',String(panelPort)],{cwd:panelRoot,env:panelEnvironment});
+  const startSamplePanel=()=>processRun('panel',process.execPath,[panelRequire.resolve('next/dist/bin/next'),'dev','--webpack','--hostname','127.0.0.1','--port',String(panelPort)],{cwd:panelRoot,env:panelEnvironment});
+  let panelProcess=startSamplePanel();
   console.log('Waiting for sample Media Panel');const panelFixture=await expect(await waitHttp(panelOrigin+'/api/fixture-ready',panelProcess),200);console.log('Panel schema ready');
   // The isolated fixture initializes the normal local account schema. The fixture account
   // is an active verified local superadmin; no production account is touched.
@@ -374,6 +375,15 @@ if(process.argv.includes('--test-build')){
 
   });
   const directorGroup='custom-fixture-director',manualGroup='custom-fixture-manual';
+  // Drop the development compiler graph after the consent + full-cast phase.
+  // Preserve the same database, storage, identities and HTTP origin.
+  console.log('Restarting isolated Media Panel to release compiler memory');
+  if(process.platform==='win32'){
+    const stop=spawn('taskkill',['/PID',String(panelProcess.pid),'/T','/F'],{stdio:'ignore',windowsHide:true});await once(stop,'exit');
+  }else panelProcess.kill();
+  await panelProcess.done;
+  panelProcess=startSamplePanel();
+  await expect(await waitHttp(panelOrigin+'/api/fixture-ready',panelProcess),200);
   await scenario('Existing panel groups map metadata to the exact media and preserve manual assignments',async()=>{
     const fixtures=[
       {id:directorGroup,slug:'fixture-director',label:'Fixture directors',scope:'video',enabled:true,removed:false},
@@ -428,7 +438,16 @@ if(process.argv.includes('--test-build')){
     const media=(await panel.db.query('SELECT transcode_status FROM media WHERE id=$1',[job.media_id])).rows[0];
     assert.equal(media.transcode_status,'ready',processor.auditLog.slice(-1800));
     await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);await runWorker();
-    const trace=await expect(await flowCall('/jobs/'+job.id),200);
+    // Processing-only jobs are observed by the dashboard, not reclaimed by a runner.
+    // Exercise its real queue polling path and wait through the observer's 30s lease.
+    let trace;
+    const readyDeadline=Date.now()+60000;
+    do{
+      await expect(await flowCall('/jobs'),200);
+      trace=await expect(await flowCall('/jobs/'+job.id),200);
+      if(trace.job.status==='completed')break;
+      await new Promise(resolve=>setTimeout(resolve,1000));
+    }while(Date.now()<readyDeadline);
     assert.equal(trace.job.status,'completed',JSON.stringify(trace.job));assert.equal(trace.job.media_id,job.media_id);
   });
   await scenario('Manual file upload resumes under the same ID and registers separately',async()=>{
