@@ -145,6 +145,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call(review+'/approve',approval),200);
     await expect(await call(review+'/approve',approval),409);
     await expect(await call(review+'/approve',{patch:{referenceCode:'SAMPLE-01'}}),409);
+    await expect(await call('/jobs/'+task.jobId+'/control',{operation:'pause'}),200);
   });
   await t.test('scanner separates history, unknown dates and current entries and rejects stopped scans',async()=>{
     const watcher=await db.prepare('SELECT id,baseline FROM watchers LIMIT 1').first<{id:string;baseline:number}>();
