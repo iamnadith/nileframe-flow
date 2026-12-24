@@ -37,7 +37,7 @@ This records the user's requested end state. Passing a local check is not a clai
 
 The three actual references are JUR-944, NACT-231 and ROE-503. A live audit on 2026-12-24 confirmed completed jobs, matching synchronized metadata versions, registered ready Media Panel records, distinct English titles/descriptions and the newly credited cast. This does not prove every optional field is available. Later tag cleanup and UI changes still require deployment verification.
 
-Local evidence includes database recovery, Actions demand, metadata/receipt fencing, large-cast, tag-policy and browser regression logs in ignored runtime artifacts. The expanded three-service sample audit passed migration/setup/enrollment but stalled at its local Media Panel startup; it is not counted as a completed transfer audit. Keep local, pushed, deployed and live behavior distinct in release reports.
+Local evidence includes database recovery, Actions demand, metadata/receipt fencing, large-cast, tag-policy and browser regression logs in ignored runtime artifacts. The expanded three-service sample audit subsequently completed all 15 scenarios with exit zero; see the dated closeout in manual-workflow-release-2026-12-24.md. Keep local, pushed, deployed and live behavior distinct in release reports.
 
 ## Complete request register - 2026-12-24
 
@@ -70,6 +70,7 @@ This is an acceptance register consolidated from the conversation, including sup
 | R23 | Clear workspace and factory reset options with appropriate scope and safety. | Existing reset functions retained; new preference preserved on workspace clear and reset by factory clear. Recheck reset/UI tests without touching production data. |
 | R24 | Media Panel Stats becomes Workers with integrated multi-account worker management in the same Nileframe repository and consistent design. | Separate Media Panel workstream; must not be silently counted as completed by this Flow release or overwritten here. |
 | R25 | Coordinate concurrent sessions, audit local services and live data, push scoped changes, verify deployment; archive every requirement and evidence. | This register and release audit are tracked. Full local three-service audit and final live release verification remain open. No unrelated repository deletion or source edits authorized. |
+| R26 | Resolve the actual release identifier from source records across supported platforms, independently of whether the title is accurate. Never confuse routing or episode IDs with a JAV release code. | Source-first worker/API path and guarded MissAV route repair published in 1f7e73f. Nine actual source-route corrections and original identities verified live. Generic explicit fields are tested; per-platform live coverage and unavailable/non-JAV source handling remain open. |
 
 ## Release evidence ledger - manual workflow and video Library
 

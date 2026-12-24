@@ -788,6 +788,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal(JSON.parse(saved!).projectData.evidence.length,40000);
     await expect(await call('/jobs/'+job.id+'/metadata/approve',{...input,expectedVersion:1,projectData:{evidence:'x'.repeat(1_000_001)}}),413);
     assert.equal(await db.prepare('SELECT metadata_version FROM jobs WHERE id=?').bind(job.id).first('metadata_version'),1);
+
   });
   await t.test('source identifier resolution is bound to its metadata claim and preserves transfer identity',async()=>{
     const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/source-id-fixture/',panelId:'panel',title:'No title code'}),201)).job;
@@ -827,6 +828,10 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     for(const protectedJob of protectedJobs)assert.deepEqual(await db.prepare('SELECT * FROM jobs WHERE id=?').bind(protectedJob!.id as string).first(),protectedJob);
     await migrationClient.begin(tx=>tx.unsafe(script));
     assert.equal(await db.prepare('SELECT metadata_version FROM jobs WHERE id=?').bind(job.id).first('metadata_version'),1);
+    await db.prepare("UPDATE jobs SET status='failed',error='metadata_sync_pending',attempts=5,sha256=?,object_key='fixture-object',metadata_revision=0 WHERE id=?").bind('a'.repeat(64),done.id).run();
+    const recovery=await readFile(new URL('../migrations/0025_repaired_reference_sync_recovery.sql',import.meta.url),'utf8');
+    await migrationClient.unsafe(recovery);
+    assert.deepEqual(await db.prepare('SELECT status,stage,attempts,error,media_id,asset_id,upload_id,bytes,uploaded_bytes FROM jobs WHERE id=?').bind(done.id).first(),{status:'queued',stage:'completed',attempts:0,error:null,media_id:'fixture-media',asset_id:done.asset_id,upload_id:done.upload_id,bytes:100,uploaded_bytes:100});
   });
   await t.test('cleanup failure does not replace a committed mutation response',async()=>{
     const prepare=db.prepare;
