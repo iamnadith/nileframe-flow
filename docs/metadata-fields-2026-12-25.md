@@ -29,7 +29,7 @@ Reproduce from local snapshots with `node --import tsx tools/audit-metadata-fiel
 
 ## Repair preview follow-up
 
-Fresh translation service checks succeeded. Regenerated candidates recover the five previously missing English descriptions for IPTD-306, IPTD-318, KIBD-016, URAD-056 and WNZ-305. Machine translations retain engine/source-hash provenance and reviewed=false; they are not claimed to be human-verified translations. FSET-335 resolves four collected source identities to English, and the MNT-010 targeted budget check resolves Saki Koto plus Ry? Natsume within 25 seconds.
+Fresh translation service checks succeeded. Regenerated candidates recover the five previously missing English descriptions for IPTD-306, IPTD-318, KIBD-016, URAD-056 and WNZ-305. Machine translations retain engine/source-hash provenance and reviewed=false; they are not claimed to be human-verified translations. FSET-335 resolves four collected source identities to English, and the MNT-010 targeted budget check resolves Saki Koto plus Ryō Natsume within 25 seconds.
 
 The worker no longer repeats profile lookup for an exact native name already mapped to English by a trusted bilingual credit. This preserves time for genuinely unresolved names. The follow-up passes 165 Python tests and the production build at 2026-12-24T21:36:48Z.
 

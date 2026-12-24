@@ -333,9 +333,16 @@ if(process.argv.includes('--test-build')){
     const enrollment=await expect(await fetch(hubOrigin+'/api/v1/connector/sync',{headers:{Authorization:'Bearer '+connector}}),200);
     assert.deepEqual({installationId:enrollment.installationId,origin:enrollment.origin,enabled:enrollment.enabled},
       {installationId,origin:panelOrigin,enabled:true},'The running Dashboard must expose the current connector enrollment contract');
-    const synced=await expect(await fetch(panelOrigin+'/api/fixture-ready',{method:'POST'}),200);
-    assert.equal(synced.status,'synced');
-    const member=await hub.db.query('SELECT role,email_verified FROM nileframe_access.members WHERE installation_id=$1 AND local_id=$2',[installationId,localId]);
+    // Startup can own the short snapshot transaction. Busy is not completion:
+    // retry boundedly and require the exact member to exist on the Dashboard.
+    const deadline=Date.now()+45000;let member;
+    do{
+      const synced=await expect(await fetch(panelOrigin+'/api/fixture-ready',{method:'POST',signal:AbortSignal.timeout(Math.max(1,Math.min(15000,deadline-Date.now())))}),200);
+      assert.ok(['busy','synced'].includes(synced.status),'Unexpected membership sync state: '+synced.status);
+      member=await hub.db.query('SELECT role,email_verified FROM nileframe_access.members WHERE installation_id=$1 AND local_id=$2',[installationId,localId]);
+      if(member.rows[0]?.email_verified===true&&member.rows[0]?.role==='superadmin')break;
+      await new Promise(resolve=>setTimeout(resolve,1000));
+    }while(Date.now()<deadline);
     assert.equal(member.rows[0]?.email_verified,true);assert.equal(member.rows[0]?.role,'superadmin');
   });
   const webSessionId=randomUUID();

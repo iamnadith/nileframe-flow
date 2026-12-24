@@ -22,3 +22,10 @@ The synthetic video contains no audio. External metadata providers, production s
 The Windows-only audit shutdown helper additionally passed two tests, including terminating its owned synthetic process tree while preserving an unrelated sentinel. It avoids this host's hanging WMI/taskkill path. Native media binaries are supplied locally when consuming the Linux fixture artifact; exact traced package versions are checked when restoring dependency links. The fixture refuses occupied fixed ports instead of terminating another application.
 
 The Panel allocator is pushed at `4a903297f64c035103cd10449c716075a55ff792`. Both observed Coolify deployment records for that revision failed; the last read-only production check found the allocator absent. Live activation and its deployment error remain open. Preserve newer identity high-water marks/reservations during restores as documented in the Panel identity audit.
+
+
+## Refreshed current-source run
+
+The current compiled Flow source completed all sixteen scenarios again with exit zero at 2026-12-24T21:46:59Z, including the new metadata source/identity hint paths. The first attempt exposed an audit synchronization race: the startup scheduler could hold the short membership snapshot transaction, returning busy. The fixture now retries within 45 seconds, limits each request to the remaining deadline (at most 15 seconds), rejects other states, and requires the exact Dashboard member role/email verification before continuing. Busy alone never counts as success.
+
+The refreshed run passed real transfer/registration, lost-response recovery, manual metadata Apply, groups/manual-edit preservation, actual processing completion, resumable local upload, exact deleted-media archival and consent revocation. This remains an isolated test fixture; it did not apply the private production repair plan or resolve the production legacy worker reservation.
