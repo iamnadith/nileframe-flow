@@ -14,6 +14,22 @@ runner=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 class CatalogIdentity(unittest.TestCase):
+    def test_multiple_search_hits_require_one_exact_profile_and_complete_checks(self):
+        from bs4 import BeautifulSoup
+        listing='<a href="/performer/first">First</a><a href="/performer/second">Second</a>'
+        def profile(name,native):
+            return BeautifulSoup('<h1 class="person-hero-name">'+name+'</h1><p class="person-aliases"><span class="aliases-label">Also credited as:</span>'+native+'</p>','html.parser')
+        with patch.object(runner,'public_html',side_effect=[profile('Unrelated','別名'),profile('English Name','例名')]) as fetch:
+            result=runner.releaseindex_performer('例名',listing)
+        self.assertEqual(result['name'],'English Name');self.assertEqual(result['sourceId'],'/performer/second');self.assertEqual(fetch.call_count,2)
+        with patch.object(runner,'public_html',side_effect=[profile('First','例名'),profile('Second','例名')]),self.assertRaises(ValueError):
+            runner.releaseindex_performer('例名',listing)
+        with patch.object(runner,'public_html',side_effect=[profile('English Name','例名'),TimeoutError('Fixture unavailable')]),self.assertRaises(TimeoutError):
+            runner.releaseindex_performer('例名',listing)
+        with patch.object(runner,'public_html') as fetch,self.assertRaises(ValueError):
+            runner.releaseindex_performer('例名',''.join('<a href="/performer/person-'+str(i)+'">Person</a>' for i in range(6)))
+        fetch.assert_not_called()
+
     def test_additional_native_male_credit_gets_profile_name_without_replacing_lead(self):
         profile={'provider':'releaseindex','sourceId':'/performer/english-actor','sourceUrl':'https://releaseindex.app/performer/english-actor','name':'English Actor','originalName':'男優','aliases':['男優'],'status':'verified','fetchedAt':'2026-12-24T00:00:00Z'}
         proof={'provider':'javdb','referenceCode':'ABC-001','sourceUrl':'https://javdb.com/v/example','fetchedAt':'2026-12-24T00:00:00Z'}

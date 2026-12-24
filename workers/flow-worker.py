@@ -274,16 +274,22 @@ def releaseindex_performer(native,listing=None,profile=None):
         if not anchor['href'].startswith(('/performer/','https://releaseindex.app/performer/')):continue
         address=urllib.parse.urljoin('https://releaseindex.app/',anchor['href']);parts=checked_url(address)
         if parts.hostname=='releaseindex.app' and parts.port in (None,443) and re.fullmatch(r'/performer/[a-z0-9-]+',parts.path) and not parts.query:links.add(address)
-    if len(links)!=1:raise ValueError('Performer profile is missing or ambiguous')
-    source=links.pop()
-    soup=public_html(source,allowed_hosts=hosts,timeout=8) if profile is None else BeautifulSoup(profile,'html.parser')
-    heading=soup.select_one('h1.person-hero-name');aliases=soup.select_one('.person-aliases')
-    if not heading or not aliases:raise ValueError('Performer profile identity mismatch')
-    name=heading.get_text(' ',strip=True);label=aliases.select_one('.aliases-label')
-    if not label or label.get_text(' ',strip=True)!='Also credited as:':raise ValueError('Performer profile identity mismatch')
-    label.extract();names=[value.strip() for value in aliases.get_text(' ',strip=True).split(',') if value.strip()]
-    if native not in names or not latin_text(name) or len(name)>80:raise ValueError('Performer profile identity mismatch')
-    result={'provider':'releaseindex','sourceId':urllib.parse.urlsplit(source).path,'sourceUrl':source,'name':name,'originalName':native,'aliases':names[:30],'status':'verified','fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
+    if not 1<=len(links)<=5:raise ValueError('Performer profile is missing or ambiguous')
+    matches=[]
+    for source in sorted(links):
+        soup=public_html(source,allowed_hosts=hosts,timeout=8) if profile is None else BeautifulSoup(profile,'html.parser')
+        heading=soup.select_one('h1.person-hero-name');aliases=soup.select_one('.person-aliases')
+        if not heading or not aliases:raise ValueError('Performer profile identity mismatch')
+        name=heading.get_text(' ',strip=True);label=aliases.select_one('.aliases-label')
+        if not label or label.get_text(' ',strip=True)!='Also credited as:':raise ValueError('Performer profile identity mismatch')
+        label.extract();names=[value.strip() for value in aliases.get_text(' ',strip=True).split(',') if value.strip()]
+        if native not in names:continue
+        if not latin_text(name) or len(name)>80:raise ValueError('Performer profile identity mismatch')
+        matches.append({'provider':'releaseindex','sourceId':urllib.parse.urlsplit(source).path,'sourceUrl':source,'name':name,'originalName':native,'aliases':names[:30],'status':'verified','fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')})
+    # An inaccessible or malformed candidate must fail the whole check rather
+    # than making an incomplete search appear to have one unique identity.
+    if len(matches)!=1:raise ValueError('Performer profile is missing or ambiguous')
+    result=matches[0]
     if listing is None and profile is None:
         if len(_catalog_profile_cache)>=128:_catalog_profile_cache.pop(next(iter(_catalog_profile_cache)))
         _catalog_profile_cache[key]=result.copy()
