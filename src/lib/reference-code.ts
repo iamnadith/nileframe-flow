@@ -1,7 +1,21 @@
 export function normalizeReferenceCode(value:string){
   return value.trim().normalize('NFKC').toUpperCase().replace(/[\u2010\u2011\u2013\u2014_]/g,'-');
 }
-export function inferReferenceCode(...values:string[]){
+export function sourceReferenceCode(value:string):string{
+  try{
+    const url=new URL(value);
+    if(!/^(?:www\.)?missav\.(?:ai|ws|live)$|^(?:www\.)?missav123\.com$/.test(url.hostname))return '';
+    const match=/^\/(?:dm\d+\/)?(?:(?:en|ja|zh|cn|tw)\/)?([^/]+)\/?$/.exec(url.pathname);
+    if(!match)return '';
+    const leaf=normalizeReferenceCode(decodeURIComponent(match[1]));
+    if(!/^(?:FC2-(?:PPV-)?\d{5,10}|[A-Z]{2,12}-?\d{2,8})$/.test(leaf))return '';
+    return inferReferenceCode(leaf);
+  }catch{return '';}
+}
+export function inferReferenceCode(...values:string[]):string{
+  const routed=new Set(values.filter(value=>/^https?:\/\//i.test(value)).map(sourceReferenceCode).filter(Boolean));
+  if(routed.size)return routed.size===1?[...routed][0]:'';
+
   const ordered=[...values.filter(value=>!/^https?:\/\//i.test(value)),...values.filter(value=>/^https?:\/\//i.test(value))];
   for(const value of ordered){
     let text=value;

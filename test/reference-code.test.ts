@@ -13,7 +13,7 @@ test('reference inference recognizes release URLs and filenames without joining 
 });
 test('explicit reference codes remain authoritative over inferred file and URL hints',()=>{
   assert.equal(referenceCode('custom-009','ABC-001.mp4'),'custom-009');
-  assert.equal(referenceCode('','https://missav.ws/en/ABC-001/','DEF-002'),'DEF-002');
+  assert.equal(referenceCode('','https://missav.ws/en/ABC-001/','DEF-002'),'ABC-001');
   assert.equal(normalizeReferenceCode('  abc_001 '),'ABC-001');
 });
 
@@ -22,4 +22,10 @@ test('title codes outrank URL identifiers and ambiguous compilations remain unre
   assert.equal(inferReferenceCode('ABC-001 DEF-002','https://example.test/dm-13'),'');
   assert.equal(inferReferenceCode('EP 10 HD1080 Example'),'');
   assert.equal(inferReferenceCode('https://cdn-dm-13.example.test/watch?id=ABC-001'),'');
+});
+
+test('MissAV route identifiers exclude dm routing prefixes and do not depend on titles',()=>{
+ assert.equal(inferReferenceCode('Wrong heading ABC-001','https://missav.ai/dm80/iptd-318'),'IPTD-318');
+ assert.equal(inferReferenceCode('https://missav.ws/dm13/en/fset-335'),'FSET-335');
+ assert.equal(inferReferenceCode('https://notmissav.ai/dm80/iptd-318'),'');
 });

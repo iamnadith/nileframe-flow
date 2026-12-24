@@ -1017,6 +1017,38 @@ class UavContract(unittest.TestCase):
 
 
 class BrowseContract(unittest.TestCase):
+    def test_metadata_resolves_source_before_lookup_and_preserves_original_task(self):
+        class LookupReached(BaseException): pass
+        worker=object.__new__(runner.Worker)
+        worker.api=unittest.mock.Mock(return_value={'referenceCode':'IPTD-318'})
+        task={'id':'fixture','claimToken':'fixture','sourceUrl':'https://missav.ai/dm80/iptd-318','referenceCode':'DM-80','metadataVersion':0}
+        with patch.object(runner,'public_html',return_value='<meta itemprop="productID" content="IPTD-318">'), patch.object(runner,'libredmm_metadata',side_effect=LookupReached) as lookup:
+            with self.assertRaises(LookupReached):worker._lookup_metadata(task)
+            lookup.assert_called_once_with('IPTD-318')
+        self.assertEqual(task['referenceCode'],'DM-80')
+        self.assertEqual(worker.api.call_args.args[0],'/metadata/fixture/reference')
+        self.assertEqual(worker.api.call_args.args[1]['expectedVersion'],0)
+
+    def test_source_conflict_finishes_for_review_without_looking_up_wrong_code(self):
+        worker=object.__new__(runner.Worker)
+        worker.api=unittest.mock.Mock(side_effect=[runner.RemoteError(409),{}])
+        task={'id':'fixture','claimToken':'fixture','sourceUrl':'https://missav.ai/dm80/iptd-318','referenceCode':'DM-80','metadataVersion':1}
+        with patch.object(runner,'public_html',return_value=''),patch.object(runner,'libredmm_metadata') as lookup:
+            worker._lookup_metadata(task)
+            lookup.assert_not_called()
+        self.assertEqual(worker.api.call_count,2)
+        self.assertEqual(worker.api.call_args.args[0],'/metadata/fixture/result')
+        self.assertEqual(worker.api.call_args.args[1]['candidates'],[])
+
+    def test_source_identifier_does_not_depend_on_title_or_url(self):
+        source='https://jable.tv/videos/dm-13/'
+        for markup in ['<h1>Unrelated title</h1><dl><dt>\u54c1\u756a</dt><dd>IPTD-318</dd></dl>', '<meta itemprop="productID" content="IPTD-318">', '<script type="application/ld+json">{"@type":"VideoObject","identifier":"IPTD-318"}</script>']:
+            result=runner.reference_from_source_record(source, markup)
+            self.assertEqual(result['status'], 'verified')
+            self.assertEqual(result['referenceCode'], 'IPTD-318')
+        self.assertEqual(runner.reference_from_source_record(source, '<h1>FSET-335</h1>')['status'], 'unavailable')
+        self.assertEqual(runner.reference_from_source_record(source, '<meta itemprop="sku" content="IPTD-318"><meta itemprop="sku" content="FSET-335">')['status'], 'conflict')
+
     def test_distribution_tags_are_not_genres(self):
         for tag in ['LTX Crack', 'LTX\u7834\u89e3']:
             self.assertEqual(runner.non_content_tag_reason(tag), 'technical_format')

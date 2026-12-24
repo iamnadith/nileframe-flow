@@ -789,6 +789,45 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/jobs/'+job.id+'/metadata/approve',{...input,expectedVersion:1,projectData:{evidence:'x'.repeat(1_000_001)}}),413);
     assert.equal(await db.prepare('SELECT metadata_version FROM jobs WHERE id=?').bind(job.id).first('metadata_version'),1);
   });
+  await t.test('source identifier resolution is bound to its metadata claim and preserves transfer identity',async()=>{
+    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/source-id-fixture/',panelId:'panel',title:'No title code'}),201)).job;
+    await db.prepare("UPDATE metadata_tasks SET status='no_match'").run();
+    await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
+    const task=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
+    assert.equal(task.jobId,job.id);assert.equal(task.sourceUrl,job.source_url);assert.equal(task.metadataVersion,0);
+    const path='/worker/metadata/'+task.id+'/reference';
+    const payload={claimToken:task.claimToken,sourceUrl:task.sourceUrl,referenceCode:'FSET-335',expectedReferenceCode:'',expectedVersion:0,evidence:['jsonld.identifier']};
+    await expect(await call(path,{...payload,sourceUrl:'https://jable.tv/videos/other/'},workerToken),409);
+    await expect(await call(path,payload,workerToken),200);
+    const after=await db.prepare('SELECT asset_id,upload_id,generation,status,reference_code,metadata_version FROM jobs WHERE id=?').bind(job.id).first();
+    assert.deepEqual(after,{asset_id:job.asset_id,upload_id:job.upload_id,generation:job.generation,status:job.status,reference_code:'FSET-335',metadata_version:1});
+    await expect(await call(path,payload,workerToken),409);
+    await expect(await call(path,{...payload,expectedReferenceCode:'FSET-335',expectedVersion:1,referenceCode:'IPTD-318'},workerToken),409);
+  });
+  await t.test('route repair migration corrects routing IDs without changing transfer identity or attempts',async()=>{
+    const job=(await expect(await call('/jobs',{sourceUrl:'https://missav.ai/dm80/iptd-318',panelId:'panel',title:'No identifying title',referenceCode:'DM-80'}),201)).job;
+    await db.prepare("UPDATE metadata_tasks SET status='lookup_failed' WHERE job_id=?").bind(job.id).run();
+    const before=await db.prepare('SELECT asset_id,upload_id,generation,status,attempts,stage,bytes,uploaded_bytes FROM jobs WHERE id=?').bind(job.id).first();
+    const protectedJobs=[];
+    for(const [suffix,kind] of [['319','edited'],['320','active'],['321','explicit']]){
+      const other=(await expect(await call('/jobs',{sourceUrl:'https://missav.ai/dm80/iptd-'+suffix,panelId:'panel',title:'Unrelated heading',referenceCode:kind==='explicit'?'CUSTOM-001':'DM-80'}),201)).job;
+      if(kind!=='active')await db.prepare("UPDATE metadata_tasks SET status='lookup_failed' WHERE job_id=?").bind(other.id).run();
+      if(kind==='edited')await db.prepare("UPDATE jobs SET metadata_version=1,metadata=? WHERE id=?").bind(JSON.stringify({patch:{title:'Manual edit'}}),other.id).run();
+      protectedJobs.push(await db.prepare('SELECT * FROM jobs WHERE id=?').bind(other.id).first());
+    }
+    const done=(await expect(await call('/jobs',{sourceUrl:'https://missav.ai/dm80/iptd-322',panelId:'panel',title:'Completed fixture',referenceCode:'DM-80'}),201)).job;
+    await db.prepare("UPDATE jobs SET status='completed',stage='completed',media_id='fixture-media',attempts=4,bytes=100,uploaded_bytes=100 WHERE id=?").bind(done.id).run();
+    await db.prepare("UPDATE metadata_tasks SET status='lookup_failed' WHERE job_id=?").bind(done.id).run();
+    const script=await readFile(new URL('../migrations/0024_missav_route_reference_repair.sql',import.meta.url),'utf8');
+    await migrationClient.begin(tx=>tx.unsafe(script));
+    assert.deepEqual(await db.prepare('SELECT asset_id,upload_id,generation,status,attempts,stage,bytes,uploaded_bytes FROM jobs WHERE id=?').bind(job.id).first(),before);
+    assert.equal(await db.prepare('SELECT reference_code FROM jobs WHERE id=?').bind(job.id).first('reference_code'),'IPTD-318');
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(job.id).first('status'),'not_requested');
+    assert.deepEqual(await db.prepare('SELECT status,stage,media_id,asset_id,upload_id,bytes,uploaded_bytes,attempts,reference_code FROM jobs WHERE id=?').bind(done.id).first(),{status:'queued',stage:'completed',media_id:'fixture-media',asset_id:done.asset_id,upload_id:done.upload_id,bytes:100,uploaded_bytes:100,attempts:0,reference_code:'IPTD-322'});
+    for(const protectedJob of protectedJobs)assert.deepEqual(await db.prepare('SELECT * FROM jobs WHERE id=?').bind(protectedJob!.id as string).first(),protectedJob);
+    await migrationClient.begin(tx=>tx.unsafe(script));
+    assert.equal(await db.prepare('SELECT metadata_version FROM jobs WHERE id=?').bind(job.id).first('metadata_version'),1);
+  });
   await t.test('cleanup failure does not replace a committed mutation response',async()=>{
     const prepare=db.prepare;
     db.prepare=(query:string)=>{

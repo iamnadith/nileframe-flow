@@ -33,7 +33,23 @@ _libredmm_request_lock=threading.Lock()
 _libredmm_last_request=None
 _metadata_deadline=ContextVar('flow_metadata_deadline',default=None)
 
+def source_url_reference_code(value):
+    try:
+        parts = urllib.parse.urlsplit(str(value))
+        if not re.fullmatch(r'(?:www\.)?(?:missav\.(?:ai|ws|live)|missav123\.com)', parts.hostname or ''):
+            return ''
+        match = re.fullmatch(r'/(?:dm\d+/)?(?:(?:en|ja|zh|cn|tw)/)?([^/]+)/?', parts.path)
+        leaf = unicodedata.normalize('NFKC', urllib.parse.unquote(match.group(1))).upper() if match else ''
+        if not re.fullmatch(r'(?:FC2-(?:PPV-)?\d{5,10}|[A-Z]{2,12}-?\d{2,8})', leaf): return ''
+        return infer_reference_code(leaf)
+    except ValueError:
+        return ''
+
+
 def infer_reference_code(*values):
+    routed = {code for value in values if re.match(r'https?://', str(value or ''), re.I) for code in [source_url_reference_code(value)] if code}
+    if routed: return next(iter(routed)) if len(routed) == 1 else ''
+
     ordered = sorted(values, key=lambda value: bool(re.match(r'https?://', str(value or ''), re.I)))
     for value in ordered:
         value = str(value or '')
@@ -46,6 +62,53 @@ def infer_reference_code(*values):
         if codes:
             return next(iter(codes)) if len(codes) == 1 else ''
     return ''
+
+
+
+def reference_from_source_record(url, html):
+    """Resolve only explicit release identifiers; titles and URL slugs are not proof."""
+    from bs4 import BeautifulSoup
+    checked_url(url)
+    soup = BeautifulSoup(html, 'html.parser')
+    route_code = source_url_reference_code(url)
+    found = {route_code: ['source-route.missav']} if route_code else {}
+    def accept(value, location):
+        if not isinstance(value, str):
+            return
+        normalized = re.sub('[\u2010\u2011\u2013\u2014_]', '-', unicodedata.normalize('NFKC', value)).strip()
+        code = infer_reference_code(normalized)
+        if code and re.fullmatch(r'(?:FC2[-\s]*(?:PPV[-\s]*)?\d{5,10}|[A-Z]{2,12}[-\s]?\d{2,8})', normalized, re.I):
+            found.setdefault(code, []).append(location)
+    for selector in ['[itemprop="sku"]', '[itemprop="productID"]', '[itemprop="identifier"]']:
+        for node in soup.select(selector):
+            accept(node.get('content') or node.get_text(' ', strip=True), selector)
+    for node in soup.select('[data-video-code]'):
+        accept(node.get('data-video-code'), 'attribute.data-video-code')
+    def structured(value):
+        if isinstance(value, list):
+            for child in value: structured(child)
+        elif isinstance(value, dict):
+            kinds = value.get('@type', [])
+            if isinstance(kinds, str): kinds = [kinds]
+            if any(kind in {'Movie', 'VideoObject', 'Product'} for kind in kinds):
+                for key in ['sku', 'productID', 'identifier']:
+                    item = value.get(key)
+                    if isinstance(item, dict): item = item.get('value')
+                    accept(item, 'jsonld.' + key)
+            for child in value.values():
+                if isinstance(child, (dict, list)): structured(child)
+    for node in soup.select('script[type="application/ld+json"]'):
+        try: structured(json.loads(node.string or node.get_text()))
+        except (ValueError, TypeError): pass
+    labels = {'\u54c1\u756a', '\u756a\u53f7', '\u756a\u865f', '\u4f5c\u54c1\u756a\u53f7', 'release code', 'catalog number', 'product id'}
+    for node in soup.select('dt, th'):
+        label = node.get_text(' ', strip=True).rstrip(':\uff1a').strip().casefold()
+        sibling = node.find_next_sibling('dd' if node.name == 'dt' else 'td')
+        if label in labels and sibling:
+            accept(sibling.get_text(' ', strip=True), 'label.' + label)
+    return {'status': 'verified' if len(found) == 1 else 'conflict' if found else 'unavailable',
+            'referenceCode': next(iter(found)) if len(found) == 1 else '',
+            'sourceUrl': url, 'identifiers': found}
 
 
 def bounded_text(value, limit):
@@ -1901,6 +1964,32 @@ class Worker:
         finally:_metadata_deadline.reset(token)
 
     def _lookup_metadata(self, task):
+        task = dict(task)
+        if task.get('sourceUrl'):
+            try:
+                address = task['sourceUrl']
+                host = checked_url(address).hostname
+                try: page = public_html(address, allowed_hosts={host}, timeout=15)
+                except Exception:
+                    if not source_url_reference_code(address): raise
+                    page = ''
+                resolution = reference_from_source_record(address, str(page))
+                if resolution['status'] != 'verified':
+                    raise ValueError('The source page did not expose one explicit release identifier.')
+                reply = self.api('/metadata/' + task['id'] + '/reference', {
+                    'claimToken': task['claimToken'], 'sourceUrl': address,
+                    'referenceCode': resolution['referenceCode'], 'expectedReferenceCode': task.get('referenceCode', ''),
+                    'expectedVersion': task['metadataVersion'], 'evidence': resolution['identifiers'][resolution['referenceCode']]})
+                task['referenceCode'] = reply['referenceCode']
+            except Exception as error:
+                if isinstance(error, RemoteError) and error.status == 409:
+                    try:
+                        self.api('/metadata/' + task['id'] + '/result', {'claimToken': task['claimToken'], 'candidates': [], 'errors': [{'provider': 'source-identifier', 'error': 'The source record reports ' + resolution['referenceCode'] + '. Review the reference code before replacing reviewed metadata.'}]})
+                    except RemoteError as changed:
+                        if changed.status != 409: raise
+                    return
+                self.api('/metadata/' + task['id'] + '/result', {'claimToken': task['claimToken'], 'candidates': [], 'errors': [{'provider': 'source-identifier', 'error': 'The source identifier could not be verified. Review its source record before matching metadata.'}]})
+                return
         candidates, errors = [], []
         overall_deadline = _metadata_deadline.get()
         # Slow optional catalogs must not consume the time needed to resolve
@@ -1940,6 +2029,8 @@ class Worker:
                 finally:
                     _metadata_deadline.reset(profile_budget)
                 candidates=[english_metadata(task['referenceCode'],candidates,task.get('sourceTitle'),translate_missing=True)]
+                if task.get('sourceUrl'):
+                    candidates[0].setdefault('projectData', {})['sourceReference'] = resolution
             except Exception as error:
                 report_failure(error,phase='validating English metadata')
                 candidates=[];errors.append({'provider':'multi-source','error':'Provider fields failed identity or language validation.'})

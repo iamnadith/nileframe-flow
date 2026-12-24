@@ -23,3 +23,19 @@ Read-only inspection found nine mismatches. All were unregistered (`media_id` nu
 | 62f74e1d | DM-79 | IPTD-306 |
 
 The computer-use browser session could not initialize (`failed to write kernel assets`), so no authenticated production correction has been performed. Other testing continues. Health release `pg-client-pool-title-reference` distinguishes a deployment containing both the pg adapter and title-first inference changes from the previous shared marker.
+
+## Source-record resolution work in progress
+
+Live read-only inspection established the precise MissAV source format: `/dm70/kibd-016`, `/dm13/mnt-010`, `/dm80/iptd-318`. The routing prefix is not the release identifier; the last segment is the source record's release key. Local inference now recognizes this site-specific contract independently of the title. Explicit page identifiers (JSON-LD Movie/VideoObject/Product identifier/sku/productID, matching microdata, data-video-code and labeled definition/table fields) are extracted with per-field evidence; contradictory identifiers are held as conflicts.
+
+Direct normal HTTP checks returned 403 for the two queued MissAV domains and 200 for Huangguo. This is not evidence that every platform has an independent JAV release code. The resolver must distinguish route evidence, fetched fields and missing identifiers rather than treating a blocked page or episode-local ID as a verified movie reference.
+
+An unpublished worker/API path supports source resolution before metadata lookup, including requests with no initial code. It fences source URL, metadata task token/account/lease and expected code/version, preserving transfer identities and reviewed metadata. A source conflict terminates lookup for review rather than repeatedly dispatching tasks. The API suite passes 32 tests, including resolution fencing and an unpublished migration limited to the demonstrated dm routing bug. Migration tests preserve transfer state/attempts/bytes, skip reviewed metadata, queued metadata work and unrelated explicit codes, and prove idempotence. No deployment or production repair is claimed for this unfinished work.
+
+## Resolver release gates
+
+The resolver implementation is ready for scoped publication: combined Next build, TypeScript, scoped ESLint, four inference tests, 119 offline worker tests and 32 PostgreSQL API tests pass. New worker tests prove resolution precedes provider lookup and reviewed conflicts finish for review without querying the wrong ID. The UI can request source resolution with a blank code. Same-host page fetch failures may use the explicitly recognized MissAV source-route contract; this is recorded as route evidence, not a fetched HTML field.
+
+Migration 0024 repairs only version-zero, patch-free records whose old DM code exactly matches their source routing prefix. It locks metadata task rows, rechecks eligibility, invalidates obsolete candidates, and does not queue a metadata provider fetch. Previously completed registered media retain their completed transfer stage and file binding; only metadata sync is queued. Failed transfers remain failed and are not automatically restarted. Tests cover idempotence, edited records, active requests, unrelated explicit codes and completed registered media.
+
+Broader platform field coverage remains open: MissAV's demonstrated route format is verified, generic explicit identifier parsing is fixture-tested, direct source HTTP was blocked for MissAV in this environment, and unrelated episode platforms may have no JAV release code. Publication must not be described as universal source coverage or guaranteed source availability. Live migration application and all nine actual repair outcomes still require verification.
