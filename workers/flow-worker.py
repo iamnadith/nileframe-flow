@@ -486,13 +486,17 @@ def jav321_metadata(code, html=None, source_url=None):
     info=panel.select_one('.col-md-9') if panel else None
     if not heading or not info:raise ValueError('The provider did not return a recognized metadata page')
     fields={}
+    cast_rows=[]
+    cast_labels={'\u51fa\u6f14\u8005','\u5973\u512a','\u7537\u512a','actor','actors','actor(s)','cast','actress','actresses','actress(es)','male actor','male actors','female actor','female actors'}
     for label in info.select('b'):
         key=label.get_text(' ',strip=True).rstrip(':\uff1a').strip().casefold()
         fragments=[]
         for sibling in label.next_siblings:
             if getattr(sibling,'name',None) in {'br','b','div','section'}:break
             fragments.append(str(sibling))
-        fields.setdefault(key,[]).append(BeautifulSoup(''.join(fragments),'html.parser'))
+        parsed=BeautifulSoup(''.join(fragments),'html.parser')
+        fields.setdefault(key,[]).append(parsed)
+        if key in cast_labels:cast_rows.append(parsed)
     def field(*labels):
         rows=[row for label in labels for row in fields.get(label,[])]
         return rows[0] if len(rows)==1 else None
@@ -505,7 +509,7 @@ def jav321_metadata(code, html=None, source_url=None):
     if not title:raise ValueError('The provider returned no title')
     patch={'referenceCode':requested,'title':bounded_text(title,1000)}
     project={'locale':'ja','original':{'title':title},'entities':[]}
-    cast=field('\u51fa\u6f14\u8005','\u5973\u512a','actor','cast')
+    cast=BeautifulSoup('\u00a0'.join(str(row) for row in cast_rows),'html.parser') if cast_rows else None
     if cast:
         # Delimiters separate unlinked credits, but punctuation/NBSP inside an
         # actual performer link belongs to that one credited name.
