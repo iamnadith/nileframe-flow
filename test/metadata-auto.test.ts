@@ -18,6 +18,21 @@ function candidate(title='Published English title',formatVersion=7){
     projectData:{presentation:{language:'en',formatVersion},tagPolicyVersion:1}});
 }
 
+test('a translation preview fills only an empty description and never sticks to a later complete translation',()=>{
+  const incoming=candidate(),preview='First sentence. …';
+  incoming.patch.semanticDescription=preview;incoming.provenance.semanticDescription=proof;
+  incoming.projectData.translations={semanticDescription:{text:'Full translation',panelPreview:preview}};
+  assert.equal(mergeAutomaticMetadata(incoming,'{}',code)?.patch.semanticDescription,preview);
+  const saved=JSON.stringify({patch:{semanticDescription:'Published synopsis'},provenance:{semanticDescription:proof}});
+  const retained=mergeAutomaticMetadata(incoming,saved,code)!;
+  assert.equal(retained.patch.semanticDescription,'Published synopsis');
+  incoming.patch.semanticDescription='New synopsis';
+  incoming.projectData.translations={semanticDescription:{text:'New synopsis'}};
+  const updated=mergeAutomaticMetadata(incoming,JSON.stringify(retained),code)!;
+  assert.equal(updated.patch.semanticDescription,'New synopsis');
+  assert.deepEqual(updated.projectData.translations,incoming.projectData.translations);
+});
+
 test('automatic merge preserves manual fields repeatedly and retains omitted source descriptions',()=>{
   const incoming=candidate(),previous={patch:{title:'My title',caption:'My caption',semanticDescription:'Published JPD description'},
     provenance:{caption:{...proof,provider:'manual'},semanticDescription:proof},projectData:{presentation:{language:'en',formatVersion:7},

@@ -59,6 +59,7 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
   const record=snapshot.record;
   const releaseConflict=ambiguousRelease(record.projectData);
   const presentation=(record.projectData?.presentation??{}) as Presentation;
+  const synopsis=(record.projectData?.translations as {semanticDescription?:{text?:unknown;panelPreview?:unknown}}|undefined)?.semanticDescription;
   const completeness=(record.projectData?.completeness??{}) as {missingFields?:unknown[]};
   const unavailable=Array.isArray(completeness.missingFields)?completeness.missingFields.filter((field):field is string=>typeof field==='string'):[];
   const originals=Object.entries(presentation.original??{}).filter(([,value])=>typeof value==='string'&&value||Array.isArray(value)&&value.length);
@@ -120,6 +121,7 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
     {presentation.language==='en'&&missing.length>0&&<Alert><AlertTitle>Some English fields are unavailable</AlertTitle><AlertDescription><p>{missing.map(field=>metadataLabels[field]??field).join(', ')}. Flow keeps accurate original source values when a verified English value is unavailable. The video title and reference code stay separate.</p><p>Actor and studio names use verified provider aliases when available.</p></AlertDescription></Alert>}
     {unavailable.length>0&&<Alert><AlertTitle>Some metadata is unavailable</AlertTitle><AlertDescription>{unavailable.map(field=>metadataLabels[field]??field).join(', ')}. The checked sources have not supplied these fields.</AlertDescription></Alert>}
     {Array.isArray(presentation.notes)&&presentation.notes.length>0&&<p className="text-sm text-muted-foreground">{presentation.notes.filter(note=>typeof note==='string').map(note=>note==='edition_specific_title'?'The provider title may describe a particular product edition. Review the release before applying it.':note.replaceAll('_',' ')).join(' ')}</p>}
+    {typeof synopsis?.panelPreview==='string'&&typeof synopsis.text==='string'&&<details className="rounded-md border p-3"><summary className="cursor-pointer text-sm font-medium">Full machine-translated synopsis</summary><p className="mt-2 break-words text-sm">{synopsis.text}</p></details>}
     {data.job.metadata_synced_version===data.job.metadata_version&&receipt.applied?.includes('referenceCode')&&['pending','review','no_match','lookup_failed'].includes(data.job.metadata_status)&&<p className="text-sm text-muted-foreground">The reference code reached Media Panel. Verified fields sync automatically when available.</p>}
     {receipt.ignored&&receipt.ignored.length>0&&<p className="text-sm">Fields not synchronized / {receipt.ignored.join(', ')}</p>}
     {receipt.warnings?.filter(warning=>warning.reason==='invalid_group_value').map((warning,index)=><p key={index} className="text-sm text-muted-foreground">{metadataLabels[warning.source??'']??warning.source??'A source field'} could not fit its mapped group. Other eligible metadata synchronized. Edit the source value or remove that group mapping.</p>)}

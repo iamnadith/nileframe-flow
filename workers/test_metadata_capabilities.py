@@ -11,6 +11,26 @@ spec=importlib.util.spec_from_file_location('flow_capabilities',Path(__file__).w
 
 class MetadataCapabilities(unittest.TestCase):
     def setUp(self):runner._translation_cache.clear()
+    def test_long_synopsis_keeps_the_full_translation_and_sentence_boundary(self):
+        first='A'*800+'.'
+        full=first+' '+'B'*320+'.'
+        with patch.object(runner,'public_html',return_value={'responseStatus':200,'responseData':{'translatedText':full}}):
+            result=runner.english_metadata('URAD-056',runner.metadata_text_candidates('URAD-056',[hint()]),translate_missing=True)
+        translated=result['projectData']['translations']['semanticDescription']
+        self.assertEqual(translated['text'],full)
+        self.assertEqual(result['patch']['semanticDescription'],first+' …')
+        self.assertEqual(translated['panelPreview'],first+' …')
+        with self.assertRaises(runner.TranslationValidationError):runner.synopsis_preview('A'*1001)
+        self.assertEqual(runner.synopsis_preview('A'*1000),'A'*1000)
+        self.assertEqual(runner.synopsis_preview(first+' '+'😀'*110+'. More.'),first+' …')
+    def test_invalid_synopsis_retries_once_without_restarting_the_lookup(self):
+        fail=runner.TranslationValidationError('non_English')
+        valid={'text':'English synopsis.','engine':'fixture'}
+        for responses in [[fail,valid],[fail,fail]]:
+            with patch.object(runner,'translate_source_text',side_effect=responses) as translate:
+                result=runner.english_metadata('URAD-056',runner.metadata_text_candidates('URAD-056',[hint()]),translate_missing=True)
+            self.assertEqual(translate.call_count,2)
+            self.assertEqual(result['patch'].get('semanticDescription'),valid['text'] if responses[-1] is valid else None)
     def test_capabilities_are_sent_only_to_flow_control(self):
         with TemporaryDirectory() as root:
             worker=runner.Worker('https://flow.example.test','fixture',root)

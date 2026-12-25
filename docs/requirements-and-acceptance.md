@@ -4,9 +4,11 @@ This records the user's requested end state. Passing a local check is not a clai
 
 ## Automatic metadata policy - 2026-12-25 user instruction
 
-The latest instruction supersedes the earlier mandatory Fetch/Review/Apply workflow: fetch missing metadata and synchronize verified exact-media results automatically, including existing pending records. Review remains an optional correction tool. A later explicit automation opt-out retains the manual workflow.
+Flow requests the first lookup automatically by default. After a settled lookup, only a user request may start a fresh provider search. The first-fetch preference does not disable synchronization of verified manual fetches or saved edits. Temporary failures before a result may retry within the same bounded request. Incomplete results do not schedule another search. Background reconciliation may use existing evidence without contacting providers.
 
-This does not authorize replacing manual fields, guessing missing cast members, or repeatedly dispatching workers for unavailable optional fields. Saved verified candidates should be promoted without refetching; actual source-backed temporary language gaps receive bounded delayed retries. Exact asset/upload/media identity, version fences and Panel conflict handling remain required. Implementation and combined local/production validation are in progress; earlier manual-only acceptance rows below describe the previous release.
+Release 881b8df passed 103 targeted tests and deployed successfully. A read-only comparison matched 16 registered asset, upload and media identities and found no differences in the supplied cast, title, description, studio or tag values. Matching saved values do not prove complete source coverage. Missing credits, manual edits, release ambiguity and independent Panel edits still require separate checks.
+
+For a long translated synopsis, keep the complete machine translation in project data. Use a marked sentence preview only when it fits the Panel limit and no existing Flow description would be displaced. Never use a title as a synopsis. A local replay of two previously rejected source synopses produced a 993-character preview of a 1,084-character translation and a 782-character full description. These were local results with no production refresh or verification of translation accuracy.
 
 ## Immediate reliability release
 

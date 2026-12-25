@@ -153,8 +153,10 @@ export function mergeAutomaticMetadata(incoming:MetadataCandidate,saved:string,r
   }
   const retained=preserveVerifiedEnglish(incoming,JSON.stringify({automatic:true,patch:automaticPatch,provenance:automaticProof,projectData:project}),referenceCode);
   const patch:Record<string,unknown>={...retained.patch},provenance={...retained.provenance};
+  const preview=(retained.projectData.translations as {semanticDescription?:{panelPreview?:unknown}}|undefined)?.semanticDescription?.panelPreview;
   for(const [field,value] of Object.entries(priorPatch)){
-    if(!proof[field]||proof[field].provider.trim().toLowerCase()==='manual'||patch[field]===undefined){
+    const keepDescription=field==='semanticDescription'&&!!value&&typeof preview==='string'&&preview===patch[field];
+    if(keepDescription||!proof[field]||proof[field].provider.trim().toLowerCase()==='manual'||patch[field]===undefined){
       patch[field]=value;
       if(proof[field])provenance[field]=proof[field];else delete provenance[field];
     }
@@ -173,6 +175,9 @@ export function mergeAutomaticMetadata(incoming:MetadataCandidate,saved:string,r
     return output;
   };
   const projectData=mergeProject(project,retained.projectData);
+  // A later complete translation must not inherit the previous preview marker.
+  const translations=retained.projectData.translations as Record<string,unknown>|undefined;
+  if(translations?.semanticDescription)projectData.translations={...(projectData.translations as Record<string,unknown>),semanticDescription:translations.semanticDescription};
   if(Array.isArray(project.textSources)&&Array.isArray(retained.projectData.textSources)){
     const texts=new Map<string,unknown>();
     for(const entry of [...project.textSources,...retained.projectData.textSources]){

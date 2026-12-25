@@ -1677,6 +1677,15 @@ class TranslationValidationError(ValueError):
         super().__init__('TranslationValidationFailed:'+self.reason)
 
 
+def synopsis_preview(text):
+    """Fit a long synopsis without splitting a sentence or a UTF-16 character."""
+    if len(text.encode('utf-16-le'))<=2000:return text
+    prefix=bounded_text(text,998)
+    ends=[match.end() for match in re.finditer(r"""[.!?]["')\]]*(?=\s)""",text) if match.end()<=len(prefix)]
+    if not ends or ends[-1]<len(prefix)//2:raise TranslationValidationError('field_limit')
+    return text[:ends[-1]]+' …'
+
+
 def translate_source_text(code,value,cast):
     source=source_text(value);protected=source;tokens={}
     for person in cast:
@@ -1709,8 +1718,10 @@ def translate_source_text(code,value,cast):
         if not isinstance(data,dict) or data.get('responseStatus')!=200 or data.get('quotaFinished'):raise ValueError('Translation service unavailable or limited')
         text=data.get('responseData',{}).get('translatedText')
         if not isinstance(text,str) or not text.strip():raise TranslationValidationError('empty')
-        if not latin_text(text):raise TranslationValidationError('non_English')
-        output.append(source_text(text))
+        cleaned=source_text(text,4096)
+        if not latin_text(cleaned):raise TranslationValidationError('non_English')
+        if len(cleaned.encode('utf-16-le'))>=8192:raise TranslationValidationError('field_limit')
+        output.append(cleaned)
     english=' '.join(output)
     for token,name in tokens.items():
         if english.count(token)!=protected.count(token):raise TranslationValidationError('placeholder_mismatch')
@@ -2003,9 +2014,17 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
             proof=owner.get('provenance',{}).get(field) or owner.get('provenance',{}).get('referenceCode')
             if not proof:continue
             try:
-                translation=translate_source_text(code,native,cast+(protected_cast or []))
-                if len(translation['text'].encode('utf-16-le'))//2>(255 if field=='title' else 1000):raise TranslationValidationError('field_limit')
-                patch[field]=translation['text'];provenance[field]=proof;translated.add(field);untranslated.discard(field)
+                try:translation=translate_source_text(code,native,cast+(protected_cast or []))
+                except TranslationValidationError as error:
+                    # One in-request retry for an invalid synopsis. Never retry quota failures.
+                    if field!='semanticDescription' or error.reason!='non_English':raise
+                    translation=translate_source_text(code,native,cast+(protected_cast or []))
+                display=synopsis_preview(translation['text']) if field=='semanticDescription' else translation['text']
+                if len(display.encode('utf-16-le'))//2>(255 if field=='title' else 1000):raise TranslationValidationError('field_limit')
+                if display!=translation['text']:
+                    translation={**translation,'panelPreview':display}
+                    notes.append('The English synopsis exceeds the panel limit. Flow keeps the full translation and sends a sentence preview when the description is empty.')
+                patch[field]=display;provenance[field]=proof;translated.add(field);untranslated.discard(field)
                 extras.setdefault('translations',{})[field]=translation
             except Exception as error:
                 extras.setdefault('translationPending',[]).append(field)
