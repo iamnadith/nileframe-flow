@@ -84,6 +84,18 @@ test('automatic metadata promotion uses current exact verified candidates with i
     const id=crypto.randomUUID();await db.prepare('INSERT INTO metadata_candidates(id,job_id,provider,reference_code,data,provenance,created_at) VALUES(?,?,?,?,?,?,?)')
       .bind(id,f.id,value.provider,value.referenceCode,JSON.stringify({patch:value.patch,projectData:value.projectData}),JSON.stringify(value.provenance),f.created+offset).run();return id;
   }
+  await t.test('saved-text claims carry exact source evidence and retain an existing title on sync preparation',async()=>{
+    const previous=candidate('Existing title');
+    const f=await fixture({...previous,automatic:true,projectData:{...previous.projectData,textSources:[{field:'semanticDescription',sourceField:'semanticDescription',language:'ja',value:'\u3053\u308c\u306f\u8aac\u660e\u3067\u3059',provider:'libredmm',referenceCode:code,sourceUrl:'https://www.libredmm.com/api/v1/movies/AUTO-001',fetchedAt:'2026-01-01T00:00:00.000Z'}]}},1,'queued');
+    await db.prepare("UPDATE metadata_tasks SET provider_scope='saved-text' WHERE id=?").bind(f.taskId).run();
+    const claimed=await api.request('/metadata/claim',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'},env);
+    assert.equal(claimed.status,200);const {task}=await claimed.json();assert.equal(task.id,f.taskId);
+    assert.deepEqual(task.lookupProviders,['saved-text']);assert.equal(task.textHints.length,1);assert.equal(task.textHints[0].referenceCode,code);
+    const value=candidate('Different title');value.patch.semanticDescription='Recovered English synopsis';value.provenance.semanticDescription=proof;
+    const applied=await api.request('/metadata/'+f.taskId+'/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({claimToken:task.claimToken,candidates:[value]})},env);
+    assert.equal(applied.status,200);assert.equal((await applied.json()).autoApproved,true);
+    const job=await read(f.id);assert.equal(job.metadata.patch.title,'Existing title');assert.equal(job.metadata.patch.semanticDescription,'Recovered English synopsis');
+  });
   await t.test('explicit Fetch expands queued provider scope once and never hijacks a running lookup',async()=>{
     const f=await fixture({},0,'queued');
     await db.prepare("UPDATE metadata_tasks SET provider_scope='jav321',attempts=2 WHERE id=?").bind(f.taskId).run();

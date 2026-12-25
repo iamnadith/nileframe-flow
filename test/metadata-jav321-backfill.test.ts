@@ -49,6 +49,14 @@ test('unresolved new Romanized names stay evidence rather than guessed cast addi
   assert.deepEqual(merged.patch.performers,['Existing Actor']);assert.equal((merged.projectData.cast as unknown[]).length,2);
   assert.equal((merged.projectData.castSummary as {needsIdentityReview:boolean}).needsIdentityReview,true);
 });
+test('source-backed native narratives recover English while manual fields stay authoritative',()=>{
+  const old=prior();old.patch.title='\u65e5\u672c\u8a9e';old.patch.semanticDescription='\u65e5\u672c\u8a9e';
+  const restored=mergeAutomaticMetadata(incoming(),JSON.stringify(old),code,{supplemental:true})!;
+  assert.equal(restored.patch.title,'Another source title');assert.equal(restored.patch.semanticDescription,'Another source synopsis');
+  old.provenance.semanticDescription={...oldProof,provider:'manual'};
+  assert.equal(mergeAutomaticMetadata(incoming(),JSON.stringify(old),code,{supplemental:true})!.patch.semanticDescription,'\u65e5\u672c\u8a9e');
+});
+
 test('only a known source-censored title is replaced during supplementation',()=>{
   const old=prior();old.patch.title='Censored ** title';
   assert.equal(mergeAutomaticMetadata(incoming(),JSON.stringify(old),code,{supplemental:true})!.patch.title,'Another source title');
@@ -61,7 +69,7 @@ test('new-source migration queues finite eligible generations only',async t=>{
   const migration=connect(url.href),db=database(url.href,8);t.after(async()=>{await db.close();await migration.end();await admin`DROP SCHEMA ${admin(schema)} CASCADE`;await admin.end();});
   await migration`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
   const files=(await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort();
-  for(const name of files.filter(name=>!name.startsWith('0033')))await migration.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
+  for(const name of files.filter(name=>name<'0033'))await migration.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
   await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.test','sample','Sample','unused',0)").run();await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Panel','https://panel.test',?,'admin')").bind(crypto.randomUUID()).run();
   function complete(){const value=prior();return {...value,projectData:{...value.projectData,series:'Known series',director:'Known director'}};}
   async function fixture(data:string,status='approved',jobStatus='completed'){

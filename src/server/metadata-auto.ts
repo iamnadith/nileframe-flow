@@ -36,7 +36,7 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
     let value;
     try{value=metadataCandidate.safeParse({...JSON.parse(row.data),provider:row.provider,referenceCode:row.reference_code,provenance:JSON.parse(row.provenance)});}catch{continue;}
     if(!value.success||!verifiedCandidate(value.data,task.reference_code)||value.data.patch.referenceCode&&normalizeReferenceCode(value.data.patch.referenceCode)!==normalizeReferenceCode(task.reference_code))continue;
-    const merged=mergeAutomaticMetadata(value.data,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'});
+    const merged=mergeAutomaticMetadata(value.data,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'||task.provider_scope==='saved-text'});
     if(!merged)continue;
     const requestId=crypto.randomUUID(),metadata=JSON.stringify({requestId,automatic:true,patch:merged.patch,provenance:merged.provenance,projectData:merged.projectData});
     const [, , ,changed]=await env.DB.batch([

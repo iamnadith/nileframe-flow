@@ -154,7 +154,7 @@ if(process.argv.includes('--test-build')){
   // Include the published identity allocator and its native registration paths,
   // rather than testing new receipts against pre-allocator upload helpers.
   for(const path of ['src/platforms/postgres.ts','src/db/migration.ts','src/media/query.ts','src/media/actions.ts',
-    'src/admin/processing/server.ts','workers/backend-orchestrator/src/media-identity.mjs']){
+    'src/admin/processing/server.ts','workers/backend-orchestrator/src/media-identity.mjs','workers/backend-orchestrator/src/index.ts']){
     await mkdir(dirname(join(panelRoot,path)),{recursive:true});
     await copyFile(join(panelSource,path),join(panelRoot,path));
   }
@@ -498,6 +498,21 @@ if(process.argv.includes('--test-build')){
     const supplementalMedia=(await panel.db.query('SELECT m.title,m.performers,p.project_data FROM media m JOIN nileframe_project_assets p ON p.media_id=m.id WHERE p.asset_id=$1',[job.asset_id])).rows[0];
     assert.equal(supplementalMedia.title,'Automatically synchronized sample title');assert.deepEqual(supplementalMedia.performers,credits);
     assert.equal(supplementalMedia.project_data.series,'Provider-scoped sample series');assert.equal(puts,before);
+    const savedText=(await flow.db.query('SELECT metadata FROM jobs WHERE id=$1',[job.id])).rows[0].metadata;
+    const savedTextMetadata=typeof savedText==='string'?JSON.parse(savedText):savedText;
+    delete savedTextMetadata.patch.semanticDescription;
+    savedTextMetadata.projectData.textSources=[{field:'semanticDescription',sourceField:'semanticDescription',language:'ja',value:'\u3053\u308c\u306f\u8aac\u660e\u3067\u3059',provider:'libredmm',referenceCode:'SAMPLE-001',sourceUrl:'https://www.libredmm.com/api/v1/movies/SAMPLE-001',fetchedAt:new Date().toISOString()}];
+    await flow.db.query('UPDATE jobs SET metadata=$2 WHERE id=$1',[job.id,JSON.stringify(savedTextMetadata)]);
+    await flow.db.query('UPDATE pool_lock SET maintained_at=0 WHERE id=1');
+    await expect(await fetch(flowOrigin+'/api/worker/work-state',{headers:{authorization:'Bearer '+workerToken}}),200);
+    const textTask=(await expect(await workerCall('/metadata/claim',{}),200)).task;
+    assert.equal(textTask.jobId,job.id);assert.deepEqual(textTask.lookupProviders,['saved-text']);assert.equal(textTask.textHints.length,1);
+    const textPatch={referenceCode:'SAMPLE-001',semanticDescription:'Recovered source synopsis.'};
+    const textProof={provider:'libredmm',referenceCode:'SAMPLE-001',sourceUrl:textTask.textHints[0].sourceUrl,fetchedAt:textTask.textHints[0].fetchedAt};
+    assert.equal((await expect(await workerCall('/metadata/'+textTask.id+'/result',{claimToken:textTask.claimToken,candidates:[{provider:'libredmm',referenceCode:'SAMPLE-001',patch:textPatch,provenance:{referenceCode:textProof,semanticDescription:textProof},projectData:{presentation:{language:'en',formatVersion:7}}}]}),200)).autoApproved,true);
+    await runWorker();
+    const textMedia=(await panel.db.query('SELECT title,semantic_description,performers FROM media WHERE id=$1',[job.media_id])).rows[0];
+    assert.equal(textMedia.semantic_description,'Recovered source synopsis.');assert.equal(textMedia.title,'Automatically synchronized sample title');assert.deepEqual(textMedia.performers,credits);assert.equal(puts,before);
 
   });
   const directorGroup='custom-fixture-director',manualGroup='custom-fixture-manual';

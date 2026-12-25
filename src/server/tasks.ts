@@ -1,4 +1,5 @@
 import {metadataSourceHints,metadataIdentityHints} from './metadata-source-hints';
+import {metadataTextHints} from './metadata-text-hints';
 import {inferReferenceCode} from '../lib/reference-code';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
@@ -71,7 +72,7 @@ workerTasks.post('/metadata/claim',async c=>{
     .bind(await digest(token),c.get('account'),now()+240,c.get('workerRun'),now(),now()).first<{id:string;job_id:string;provider_scope:string|null}>();
   if(!task)return c.json({task:null});
   const job=await c.env.DB.prepare('SELECT reference_code,title,source_url,metadata_version,metadata FROM jobs WHERE id=?').bind(task.job_id).first<{reference_code:string;title:string;source_url:string;metadata_version:number;metadata:string}>();
-  return c.json({task:{id:task.id,jobId:task.job_id,referenceCode:job!.reference_code,sourceTitle:job!.title,sourceUrl:/^https?:\/\//.test(job!.source_url)?job!.source_url:undefined,metadataVersion:job!.metadata_version,...(task.provider_scope==='jav321'?{lookupProviders:['jav321']}:{}),providerHints:metadataSourceHints(job!.metadata,job!.reference_code),identityHints:metadataIdentityHints(job!.metadata,job!.reference_code),claimToken:token}});
+  return c.json({task:{id:task.id,jobId:task.job_id,referenceCode:job!.reference_code,sourceTitle:job!.title,sourceUrl:/^https?:\/\//.test(job!.source_url)?job!.source_url:undefined,metadataVersion:job!.metadata_version,...(task.provider_scope==='jav321'||task.provider_scope==='saved-text'?{lookupProviders:[task.provider_scope]}:{}),textHints:metadataTextHints(job!.metadata,job!.reference_code),providerHints:metadataSourceHints(job!.metadata,job!.reference_code),identityHints:metadataIdentityHints(job!.metadata,job!.reference_code),claimToken:token}});
 });
 workerTasks.post('/metadata/:id/reference',async c=>{
   const input=z.object({claimToken:z.string().length(43),sourceUrl:z.string().url().max(2048),referenceCode:z.string().regex(/^(?:FC2-PPV-\d{5,10}|[A-Z]{2,12}-\d{2,8})$/),expectedReferenceCode:z.string().max(255),expectedVersion:z.number().int().nonnegative(),evidence:z.array(z.string().min(1).max(120)).min(1).max(20)}).strict().parse(await boundedJson(c.req.raw));
@@ -113,7 +114,7 @@ workerTasks.post('/metadata/:id/result',async c=>{
   statements.push(c.env.DB.prepare(`UPDATE jobs SET metadata_status=? WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) AND metadata_status NOT IN ('approved','synced','conflict','partial') AND ${editable}`).bind(status,...args));
   let exact=(automatic||task.require_review===0)&&candidates.length===1&&verifiedCandidate(candidates[0].value,task.reference_code)?candidates[0]:null;
   if(exact&&automatic){
-    const merged=mergeAutomaticMetadata(exact.value,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'});
+    const merged=mergeAutomaticMetadata(exact.value,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'||task.provider_scope==='saved-text'});
     exact=merged?{...exact,value:merged}:null;
   }
   const requestId=crypto.randomUUID();

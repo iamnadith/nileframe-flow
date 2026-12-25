@@ -1274,6 +1274,45 @@ def clean_cast_title(title, cast):
 
 
 _translation_cache={}
+def metadata_text_candidates(code,hints):
+    """Reuse exact saved plaintext/provenance, never request its source URL."""
+    hosts={'libredmm':{'libredmm.com'},'r18dev':{'r18.dev'},'javtrailers':{'javtrailers.com'},'javdb':{'javdb.com'},'jav321':{'jav321.com','jp.jav321.com'},'javdatabase':{'javdatabase.com'},'javmost':{'javmost.ws','javmost.com'},'javguru':{'jav.guru'},'javlibrary':{'javlibrary.com'},'javbus':{'javbus.com'}}
+    fields={'title':{'title','title_ja','title_jp','japaneseTitle','originalTitle'},'semanticDescription':{'semanticDescription','description','plot','synopsis','summary','story','introduction'},'caption':{'caption'}}
+    if not isinstance(hints,list) or len(hints)>3:return []
+    output=[];seen=set();size=0
+    for hint in hints:
+        try:
+            field=hint['field'];text=hint['value'];provider=hint['provider']
+            if field not in fields or hint.get('sourceField') not in fields[field] or field in seen or hint.get('language')!='ja' or str(hint.get('referenceCode','')).upper()!=code.upper():continue
+            if not isinstance(text,str) or not text.strip() or len(text.encode('utf-16-le'))//2>1000 or source_text(text)!=text or not re.search(r'[\u3040-\u30ff\u3400-\u9fff]',text):continue
+            if hashlib.sha256(text.encode('utf-8')).hexdigest()!=hint.get('sourceHash'):continue
+            if field=='title' and re.search(r'\*{2,}|[\u25cf\u25a0]{2,}|\[(?:censored|redacted)\]',text,re.I):continue
+            address=checked_url(hint['sourceUrl'])
+            if address.hostname.removeprefix('www.') not in hosts.get(provider,set()) or address.port not in (None,443):continue
+            date=datetime.fromisoformat(hint['fetchedAt'].replace('Z','+00:00'))
+            if date.tzinfo is None or date>datetime.now(timezone.utc):continue
+            if size+len(text.encode('utf-8'))>12000:continue
+            proof={key:hint[key] for key in ['provider','referenceCode','sourceUrl','fetchedAt']}
+            output.append({'provider':provider,'referenceCode':code,'patch':{'referenceCode':code},'provenance':{'referenceCode':proof,field:proof.copy()},'projectData':{'locale':'ja','savedTextRecovery':True,'original':{field:text},'textSources':[{**hint,'translationStatus':'not-declared'}]}})
+            size+=len(text.encode('utf-8'));seen.add(field)
+        except (ValueError,TypeError,KeyError,AttributeError):continue
+    return output
+
+
+def text_identity_protection(hints):
+    patterns={'releaseindex':r'https://releaseindex\.app/performer/[a-z0-9-]+','wikidata':r'https://www\.wikidata\.org/wiki/Q[1-9][0-9]*','javdatabase':r'https://www\.javdatabase\.com/idols/[a-z0-9-]+/','javtrailers':r'https://javtrailers\.com/casts/[a-z0-9-]+'}
+    output=[]
+    for row in hints[:1024] if isinstance(hints,list) else []:
+        try:
+            if not isinstance(row,dict) or row.get('status')!='verified' or not latin_text(row.get('name')) or len(row['name'])>80 or not isinstance(row.get('originalName'),str) or not 0<len(row['originalName'])<=80:continue
+            if not re.fullmatch(patterns.get(row.get('provider'),'(?!)'),row.get('sourceUrl','')):continue
+            date=datetime.fromisoformat(row['fetchedAt'].replace('Z','+00:00'));age=(datetime.now(timezone.utc)-date).total_seconds()
+            if not 0<=age<=86400:continue
+            output.append({'name':row['name'],'originalNames':[row['originalName']],'aliases':[],'englishAvailable':True})
+        except (ValueError,TypeError,KeyError):continue
+    return output
+
+
 def translate_source_text(code,value,cast):
     source=source_text(value);protected=source;tokens={}
     for person in cast:
@@ -1329,7 +1368,7 @@ def non_content_tag_reason(value):
     return None
 
 
-def english_metadata(code,candidates,source_title=None,*,translate_missing=False):
+def english_metadata(code,candidates,source_title=None,*,translate_missing=False,protected_cast=None):
     patch={};provenance={};entities={};original={};originals={};provider_data={};extras={};extra_proof={};untranslated=set();translated=set();notes=[];partial_lists=set()
     title_candidates=[]
     profile_names={};profile_candidates={};profile_lookups=[];max_cast_count=0;credited_identities={}
@@ -1461,12 +1500,15 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
             proof=owner.get('provenance',{}).get(field) or owner.get('provenance',{}).get('referenceCode')
             if not proof:continue
             try:
-                translation=translate_source_text(code,native,cast)
+                translation=translate_source_text(code,native,cast+(protected_cast or []))
                 if len(translation['text'].encode('utf-16-le'))//2>(255 if field=='title' else 1000):raise ValueError('English text exceeds the panel field limit')
                 patch[field]=translation['text'];provenance[field]=proof;translated.add(field);untranslated.discard(field)
                 extras.setdefault('translations',{})[field]=translation
-            except Exception:
+            except Exception as error:
                 extras.setdefault('translationPending',[]).append(field)
+                reason=('HTTP '+str(error.code)) if isinstance(error,urllib.error.HTTPError) else type(error).__name__
+                if isinstance(error,ValueError):reason='TranslationServiceUnavailable' if str(error)=='Translation service unavailable or limited' else 'TranslationValidationFailed'
+                extras.setdefault('translationErrors',[]).append({'field':field,'error':reason})
                 notes.append('English '+field+' is pending; the translation service was unavailable, limited, or could not preserve the source safely.')
     # Originals remain in the audit graph. Only English source/translated
     # values enter the panel's display fields under the English-only policy.
@@ -2141,7 +2183,7 @@ class Worker:
     def _lookup_metadata(self, task):
         task = dict(task)
         scope=task.get('lookupProviders')
-        if scope is not None and scope!=['jav321']:raise ValueError('Unsupported metadata lookup scope')
+        if scope is not None and scope not in (['jav321'],['saved-text']):raise ValueError('Unsupported metadata lookup scope')
         if task.get('sourceUrl') and scope is None:
             try:
                 address = task['sourceUrl']
@@ -2167,7 +2209,7 @@ class Worker:
                     return
                 self.api('/metadata/' + task['id'] + '/result', {'claimToken': task['claimToken'], 'candidates': [], 'errors': [{'provider': 'source-identifier', 'error': 'The source identifier could not be verified. Review its source record before matching metadata.'}]})
                 return
-        candidates, errors = [], []
+        candidates, errors = metadata_text_candidates(task['referenceCode'],task.get('textHints',[])), []
         overall_deadline = _metadata_deadline.get()
         # Slow optional catalogs must not consume the time needed to resolve
         # credited identities and translate an already fetched synopsis.
@@ -2207,7 +2249,10 @@ class Worker:
                     enrich_cast_profiles(candidates)
                 finally:
                     _metadata_deadline.reset(profile_budget)
-                candidates=[english_metadata(task['referenceCode'],candidates,task.get('sourceTitle'),translate_missing=True)]
+                candidates=[english_metadata(task['referenceCode'],candidates,task.get('sourceTitle'),translate_missing=True,protected_cast=text_identity_protection(task.get('identityHints',[])))]
+                if scope==['saved-text'] and not any(field!='referenceCode' for field in candidates[0].get('patch',{})):
+                    errors.extend({'provider':'translation','error':row['error']} for row in candidates[0].get('projectData',{}).get('translationErrors',[])[:3])
+                    candidates=[]
                 if task.get('sourceUrl') and scope is None:
                     candidates[0].setdefault('projectData', {})['sourceReference'] = resolution
             except Exception as error:

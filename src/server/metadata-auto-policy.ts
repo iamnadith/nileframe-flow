@@ -181,8 +181,12 @@ function mergeSupplement(incoming:MetadataCandidate,priorPatch:z.infer<typeof ed
   const patch={...incoming.patch,...priorPatch},provenance={...incoming.provenance,...proof};
   for(const field of Object.keys(priorPatch))if(!proof[field])delete provenance[field];
   const manual=(field:keyof typeof priorPatch)=>Object.hasOwn(priorPatch,field)&&(!proof[field]||proof[field].provider.trim().toLowerCase()==='manual');
-  if(priorPatch.title&&!manual('title')&&/(?:\*{2,}|\u25cf{2,}|\u25a0{2,}|\[(?:censored|redacted)\])/i.test(priorPatch.title)&&incoming.patch.title){
-    patch.title=incoming.patch.title;provenance.title=incoming.provenance.title;
+  for(const field of ['title','semanticDescription','caption'] as const){
+    const previous=priorPatch[field],next=incoming.patch[field];
+    const needsEnglish=typeof previous==='string'&&(/[\u3040-\u30ff\u3400-\u9fff]/u.test(previous)||field==='title'&&/(?:\*{2,}|\u25cf{2,}|\u25a0{2,}|\[(?:censored|redacted)\])/i.test(previous));
+    if(needsEnglish&&!manual(field)&&next&&!/[\u3040-\u30ff\u3400-\u9fff]/u.test(next)){
+      patch[field]=next;provenance[field]=incoming.provenance[field];
+    }
   }
   const records=(value:unknown):Record<string,unknown>[]=>Array.isArray(value)?value.filter((entry):entry is Record<string,unknown>=>!!entry&&typeof entry==='object'&&!Array.isArray(entry)):[];
   const strings=(value:unknown):string[]=>Array.isArray(value)?value.filter((entry):entry is string=>typeof entry==='string'):[];
