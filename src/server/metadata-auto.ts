@@ -1,6 +1,6 @@
 import {normalizeReferenceCode} from '../lib/reference-code';
 import {indexMetadata} from './metadata-library';
-import {metadataCandidate,verifiedCandidate,mergeAutomaticMetadata} from './metadata-auto-policy';
+import {metadataCandidate,verifiedCandidate,mergeAutomaticMetadata,englishSupplement} from './metadata-auto-policy';
 import {now} from './security';
 import type {Env} from './types';
 
@@ -35,6 +35,7 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
     if(normalizeReferenceCode(row.reference_code)!==normalizeReferenceCode(task.reference_code))continue;
     let value;
     try{value=metadataCandidate.safeParse({...JSON.parse(row.data),provider:row.provider,referenceCode:row.reference_code,provenance:JSON.parse(row.provenance)});}catch{continue;}
+    if(value.success&&task.provider_scope)value={...value,data:englishSupplement(value.data)};
     if(!value.success||!verifiedCandidate(value.data,task.reference_code)||value.data.patch.referenceCode&&normalizeReferenceCode(value.data.patch.referenceCode)!==normalizeReferenceCode(task.reference_code))continue;
     const merged=mergeAutomaticMetadata(value.data,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'||task.provider_scope==='saved-text'});
     if(!merged)continue;

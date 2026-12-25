@@ -12,7 +12,7 @@ import { boundedJson, digest, now, random, externalJson } from './security';
 import type { ContextEnv } from './types';
 import {indexMetadata} from './metadata-library';
 import {mappedGroups,assertGroupMapping} from './panel-groups';
-import {editorialPatch,metadataCandidate as candidate,metadataProvenance as provenance,verifiedCandidate,preserveVerifiedEnglish,mergeAutomaticMetadata} from './metadata-auto-policy';
+import {editorialPatch,metadataCandidate as candidate,metadataProvenance as provenance,verifiedCandidate,preserveVerifiedEnglish,mergeAutomaticMetadata,englishSupplement} from './metadata-auto-policy';
 export {editorialPatch} from './metadata-auto-policy';
 import {metadataRetryAt,metadataRetryLimit} from './metadata-policy';
 
@@ -113,7 +113,8 @@ workerTasks.post('/metadata/:id/result',async c=>{
   const status=accepted.length?'review':input.errors.length?'lookup_failed':'no_match';
   const editable="(metadata::jsonb->>'automatic'='true' OR ((metadata_version=0 OR metadata::jsonb->>'referenceOnly'='true') AND (metadata::jsonb->'patch' IS NULL OR metadata::jsonb->'patch'='{}'::jsonb)))";
   statements.push(c.env.DB.prepare(`UPDATE jobs SET metadata_status=? WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) AND metadata_status NOT IN ('approved','synced','conflict','partial') AND ${editable}`).bind(status,...args));
-  let exact=(automatic||task.require_review===0)&&candidates.length===1&&verifiedCandidate(candidates[0].value,task.reference_code)?candidates[0]:null;
+  const usable=candidates.length===1?{...candidates[0],value:task.provider_scope?englishSupplement(candidates[0].value):candidates[0].value}:null;
+  let exact=(automatic||task.require_review===0)&&usable&&verifiedCandidate(usable.value,task.reference_code)?usable:null;
   if(exact&&automatic){
     const merged=mergeAutomaticMetadata(exact.value,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'||task.provider_scope==='saved-text'});
     exact=merged?{...exact,value:merged}:null;

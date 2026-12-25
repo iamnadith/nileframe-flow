@@ -5,7 +5,7 @@ import {Hono} from 'hono';
 import {connect,database} from '../src/server/database';
 import {workerTasks,metadataRoutes} from '../src/server/tasks';
 import {reconcileAutomaticMetadata} from '../src/server/metadata-auto';
-import {mergeAutomaticMetadata,metadataCandidate} from '../src/server/metadata-auto-policy';
+import {mergeAutomaticMetadata,metadataCandidate,englishSupplement,verifiedCandidate} from '../src/server/metadata-auto-policy';
 import {digest,now} from '../src/server/security';
 import type {ContextEnv,Env} from '../src/server/types';
 
@@ -223,4 +223,29 @@ test('supplemental English text clears only resolved stale language flags',()=>{
   assert.equal(merged.patch.semanticDescription,'An English source synopsis.');
   assert.deepEqual((merged.projectData.presentation as {untranslatedFields:string[]}).untranslatedFields,['caption']);
   assert.deepEqual(merged.projectData.translationPending,['caption']);
+});
+
+
+test('supplemental fields are verified independently without mutating source evidence',()=>{
+  const raw=candidate();raw.patch.tags=['\u65e5\u672c\u8a9e'];raw.patch.performers=['\u65e5\u672c\u8a9e'];
+  raw.provenance.tags=proof;raw.provenance.performers=proof;
+  assert.equal(verifiedCandidate(raw,code),false);
+  const english=englishSupplement(raw);
+  assert.equal(verifiedCandidate(english,code),true);
+  assert.equal(english.patch.tags,undefined);assert.equal(english.patch.performers,undefined);
+  assert.deepEqual(raw.patch.tags,['\u65e5\u672c\u8a9e']);
+  const bad={...english,provenance:{...english.provenance,title:{...proof,referenceCode:'WRONG-001'}}};
+  assert.equal(verifiedCandidate(bad,code),false);
+});
+
+
+test('partial supplements cannot mark a retained English title as untranslated',()=>{
+  const incoming=candidate();delete incoming.patch.title;delete incoming.provenance.title;
+  incoming.projectData.presentation={language:'en',formatVersion:7,untranslatedFields:['title']};
+  incoming.projectData.translationPending=['title'];
+  const previous=candidate('Existing English title');
+  const merged=mergeAutomaticMetadata(incoming,JSON.stringify({...previous,automatic:true}),code,{supplemental:true})!;
+  assert.equal(merged.patch.title,'Existing English title');
+  assert.deepEqual((merged.projectData.presentation as {untranslatedFields:string[]}).untranslatedFields,[]);
+  assert.deepEqual(merged.projectData.translationPending,[]);
 });

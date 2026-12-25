@@ -39,3 +39,11 @@ The production Turbopack build passed with all 35 migrations and TypeScript chec
 Saved-text validation failures now retain strict output checks and receive bounded retry timers (10/30 minutes, three total attempts). Existing failed saved-text work can recover its missing timer without resetting attempts or modifying metadata. Input-limit failures remain terminal. These checks do not prove external catalog completeness or resolve every live missing field; deployment and subsequent exact-media receipt checks remain necessary.
 
 Final full repository PostgreSQL-backed TypeScript suite: 337 passed, zero failures (.runtime/pg-audit-80a9f305-bea6-4a70-abe4-90720cd1ae4a).
+
+## Supplemental English fields and saved language flags
+
+A supplemental provider can return a mixture of English and unresolved native fields. Only for server-authorized supplemental tasks, field selection now omits untranslated/non-Latin patch fields before validating the remaining candidate; original candidate data stays unchanged for source review. Each retained field still requires exact-code authorized provenance. The merge preserves prior values and manual edits, and preserves full cast evidence. Saved review candidates use the same admission logic without fetching them again.
+
+A bounded maintenance pass also repairs stale language flags using exactly one latest, current-task-generation approved candidate with verified English value/proof matching the saved value/proof. It changes warning entries only, advances the version once and queues normal sync. It does not fetch providers, reset attempts, repair ambiguous evidence, or overwrite patch/provenance/manual edits. Tests include concurrency, repeats, stale generations, missing/multiple candidates, opt-out, conflicts, paused/deleted/running media and exhausted lookup budgets.
+
+Validation: combined automatic/scoped/language-recovery PostgreSQL suites passed 26 tests; agent additional three recovery suites, full TypeScript, scoped ESLint and diff-check passed; production Turbopack build with 35 migrations passed. Live run 51785406645 completed successfully; URAD-056 version5 description was confirmed synced to exact Panel media081810060920. Remaining absent provider fields are not claimed complete.

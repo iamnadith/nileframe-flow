@@ -36,6 +36,18 @@ export function verifiedCandidate(value:z.infer<typeof metadataCandidate>,refere
     }catch{return false;}
   });
 }
+// Supplemental lookups may contribute independently verified English fields.
+// Keep the original candidate untouched in storage for source comparison.
+export function englishSupplement(value:MetadataCandidate):MetadataCandidate{
+  const patch={...value.patch},provenance={...value.provenance};
+  const presentation=value.projectData.presentation as {untranslatedFields?:unknown[]}|undefined;
+  for(const field of Object.keys(patch) as (keyof typeof patch)[]){
+    if(field==='referenceCode')continue;
+    if(presentation?.untranslatedFields?.includes(field)||[...JSON.stringify(patch[field])].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character))){delete patch[field];delete provenance[field];}
+  }
+  return {...value,patch,provenance};
+}
+
 export function preserveVerifiedEnglish(incoming:z.infer<typeof metadataCandidate>,saved:string,referenceCode:string){
   let previous:Record<string,unknown>;
   try{previous=JSON.parse(saved);}catch{return incoming;}
@@ -253,8 +265,12 @@ function mergeSupplement(incoming:MetadataCandidate,priorPatch:z.infer<typeof ed
     return typeof patch[key]==='string'&&!!patch[key]&&patch[key]===incoming.patch[key]&&
       JSON.stringify(provenance[key])===JSON.stringify(incoming.provenance[key])&&!strings(newPresentation.untranslatedFields).includes(field);
   }));
-  const untranslated=unique([...strings(oldPresentation.untranslatedFields),...strings(newPresentation.untranslatedFields)]).filter(field=>!resolved.has(String(field)));
-  projectData.translationPending=unique([...strings(project.translationPending),...strings(incoming.projectData.translationPending)]).filter(field=>!resolved.has(String(field)));
+  const retained=new Set(['title','semanticDescription','caption'].filter(field=>{
+    const key=field as 'title'|'semanticDescription'|'caption';
+    return typeof priorPatch[key]==='string'&&!!priorPatch[key]&&patch[key]===priorPatch[key]&&JSON.stringify(provenance[key])===JSON.stringify(proof[key]);
+  }));
+  const untranslated=unique([...strings(oldPresentation.untranslatedFields),...strings(newPresentation.untranslatedFields)]).filter(field=>!resolved.has(String(field))&&(!retained.has(String(field))||strings(oldPresentation.untranslatedFields).includes(String(field))));
+  projectData.translationPending=unique([...strings(project.translationPending),...strings(incoming.projectData.translationPending)]).filter(field=>!resolved.has(String(field))&&(!retained.has(String(field))||strings(project.translationPending).includes(String(field))));
   projectData.presentation={...newPresentation,...oldPresentation,untranslatedFields:untranslated};
   return metadataCandidate.parse({...incoming,provider:'multi-source',patch,provenance,projectData});
 }
