@@ -30,6 +30,10 @@ class JavdbCastLabels(unittest.TestCase):
         sidebar='<div class="related">'+row('Actress(es)',[('wrong','Unrelated Person')])+'</div>'
         result=self.parse([row('Actress(es)',[('one','Credit One')]),row('Recommendations',[('wrong','Unrelated Person')])],sidebar)
         self.assertEqual(result['patch']['performers'],['Credit One'])
+    def test_repeated_cast_labels_do_not_overwrite_earlier_rows(self):
+        result=self.parse([row('Actors',[('one','Credit One')]),row('Actors',[('two','Credit Two')])])
+        self.assertEqual(result['patch']['performers'],['Credit One','Credit Two'])
+        self.assertEqual(len([v for v in result['projectData']['entities'] if v['kind']=='performer']),2)
     def test_reference_mismatch_still_rejected(self):
         with self.assertRaises(ValueError):
             runner.javdb_metadata('OTHER-001',html=detail([row('Actress(es)',[('one','Credit One')])]),source_url='https://javdb.com/v/fixture')
