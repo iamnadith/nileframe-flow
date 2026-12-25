@@ -1,3 +1,4 @@
+import {recoverMetadataCastCredits} from './metadata-cast-recovery';
 import {recoverMetadataLanguageFlags} from './metadata-language-recovery';
 import {recoverSavedTextValidationRetries} from './metadata-validation-retry';
 import {queueMissingInitialMetadata} from './metadata-preferences';
@@ -17,6 +18,7 @@ export async function maintain(env: Env) {
   await queueMissingInitialMetadata(env);
   await reconcileAutomaticMetadata(env,5);
   await recoverMetadataLanguageFlags(env,5);
+  await recoverMetadataCastCredits(env,5);
   await reconcileTechnicalTags(env,5);
   await queueSavedTextRecovery(env,5);
   await scheduleDeferredMetadata(env);

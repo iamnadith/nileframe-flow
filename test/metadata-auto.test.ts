@@ -5,7 +5,7 @@ import {Hono} from 'hono';
 import {connect,database} from '../src/server/database';
 import {workerTasks,metadataRoutes} from '../src/server/tasks';
 import {reconcileAutomaticMetadata} from '../src/server/metadata-auto';
-import {mergeAutomaticMetadata,metadataCandidate,englishSupplement,verifiedCandidate} from '../src/server/metadata-auto-policy';
+import {mergeAutomaticMetadata,metadataCandidate,englishSupplement,verifiedCandidate,deferUnlinkedSupplementalCast} from '../src/server/metadata-auto-policy';
 import {digest,now} from '../src/server/security';
 import type {ContextEnv,Env} from '../src/server/types';
 
@@ -248,4 +248,50 @@ test('partial supplements cannot mark a retained English title as untranslated',
   assert.equal(merged.patch.title,'Existing English title');
   assert.deepEqual((merged.projectData.presentation as {untranslatedFields:string[]}).untranslatedFields,[]);
   assert.deepEqual(merged.projectData.translationPending,[]);
+});
+
+
+function supplementalCredit(name='MARINA',sourceId='credit/AUTO-001/6955a90eee39555a4c78e56b'){
+  return {name,identityVerified:true,englishAvailable:true,originalNames:[name],aliases:[name],sources:[{provider:'jav321',sourceId,referenceCode:code,sourceUrl:'https://www.jav321.com/video/fixture'}]};
+}
+function confirmedCredit(name='MARINA',sourceId='24032'){
+  return {name,identityVerified:true,englishAvailable:true,originalNames:[name],aliases:[name],sources:[{provider:'r18dev',sourceId,referenceCode:code,sourceUrl:'https://r18.dev/videos/vod/movies/detail/-/combined=fixture/json'}]};
+}
+test('unlinked same-name supplemental credit is retained as evidence rather than another person',()=>{
+  const prior=candidate();prior.patch.performers=['MARINA'];prior.provenance.performers=proof;
+  prior.projectData.cast=[confirmedCredit()];prior.projectData.castSummary={count:1};
+  const incoming=candidate();incoming.patch.performers=['MARINA'];incoming.provenance.performers=proof;
+  incoming.projectData.cast=[supplementalCredit()];incoming.projectData.entities=[{kind:'performer',provider:'jav321',sourceId:'original-entity'}];
+  const merged=mergeAutomaticMetadata(incoming,JSON.stringify({...prior,automatic:true}),code,{supplemental:true})!;
+  assert.equal((merged.projectData.cast as unknown[]).length,1);
+  assert.deepEqual(merged.projectData.unresolvedCastCredits,[supplementalCredit()]);
+  assert.deepEqual(merged.patch.performers,['MARINA']);
+  assert.deepEqual(merged.projectData.entities,incoming.projectData.entities);
+  assert.equal((incoming.projectData.cast as unknown[]).length,1);
+});
+test('saved synthetic duplicate can be deferred once without merging real homonyms or losing proof',()=>{
+  const unlinked=supplementalCredit(),confirmed=confirmedCredit(),other=confirmedCredit('MARINA','24033');
+  const project={cast:[confirmed,other,unlinked],castSummary:{count:3,englishNames:3},providerData:{keep:true},unresolvedCastCredits:[{name:'Other spelling'}]};
+  const fixed=deferUnlinkedSupplementalCast(project,code)!;
+  assert.deepEqual(fixed.cast,[confirmed,other]);
+  assert.deepEqual(fixed.unresolvedCastCredits,[{name:'Other spelling'},unlinked]);
+  assert.deepEqual(fixed.providerData,{keep:true});
+  assert.equal((fixed.castSummary as {count:number}).count,2);
+  assert.equal(deferUnlinkedSupplementalCast(fixed,code),null);
+  assert.equal(project.cast.length,3);
+});
+test('synthetic classification fails closed on wrong reference, profile evidence, other provider or missing confirmed identity',()=>{
+  for(const person of [supplementalCredit('MARINA','credit/OTHER-001/6955a90eee39555a4c78e56b'),{...supplementalCredit(),nameProvenance:{provider:'wikidata',sourceId:'Q123'}},{...supplementalCredit(),sources:[{provider:'javdb',sourceId:'real-second-person',referenceCode:code,sourceUrl:'https://javdb.com/v/fixture'}]}]){
+    assert.equal(deferUnlinkedSupplementalCast({cast:[confirmedCredit(),person]},code),null);
+  }
+  assert.equal(deferUnlinkedSupplementalCast({cast:[{...confirmedCredit(),identityVerified:false},supplementalCredit()]},code),null);
+  assert.equal(deferUnlinkedSupplementalCast({cast:[supplementalCredit('Unique Name')]},code),null);
+});
+
+
+test('saved deferral never drops malformed or oversized evidence',()=>{
+  const cast=[confirmedCredit(),supplementalCredit()];
+  for(const project of [{cast:[...cast,'opaque-credit']},{cast,unresolvedCastCredits:['opaque-credit']},{cast,castSummary:[]},{cast,unresolvedCastCredits:Array.from({length:1024},(_,i)=>({name:'Credit '+i}))}]){
+    assert.equal(deferUnlinkedSupplementalCast(project,code),null);
+  }
 });

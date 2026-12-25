@@ -187,6 +187,46 @@ export function mergeAutomaticMetadata(incoming:MetadataCandidate,saved:string,r
   return metadataCandidate.parse({...retained,patch,provenance,projectData});
 }
 
+type CastRecord=Record<string,unknown>;
+const castRecords=(value:unknown):CastRecord[]=>Array.isArray(value)?value.filter((entry):entry is CastRecord=>!!entry&&typeof entry==='object'&&!Array.isArray(entry)):[];
+const castNameKey=(value:unknown)=>typeof value==='string'?value.normalize('NFKC').trim().toLowerCase().replace(/\s+/g,' '):'';
+function syntheticReleaseCredit(person:CastRecord,referenceCode:string){
+  const sources=castRecords(person.sources),reference=normalized(referenceCode);
+  if(!reference||!sources.length||!Array.isArray(person.sources)||sources.length!==person.sources.length||person.nameProvenance!==undefined)return false;
+  return sources.every(source=>{
+    if(source.provider!=='jav321'||normalized(String(source.referenceCode??''))!==reference||typeof source.sourceId!=='string')return false;
+    const parts=source.sourceId.split('/');
+    if(parts.length!==3||parts[0]!=='credit'||normalized(parts[1])!==reference||!/^([a-f0-9]{24})$/.test(parts[2]))return false;
+    try{const url=new URL(String(source.sourceUrl??''));return url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&['jav321.com','www.jav321.com','jp.jav321.com'].includes(url.hostname);}catch{return false;}
+  });
+}
+function independentlyIdentified(person:CastRecord,referenceCode:string){
+  if(person.identityVerified!==true)return false;
+  return castRecords(person.sources).some(source=>{
+    const id=String(source.sourceId??'');
+    const hosts:Record<string,string[]>={libredmm:['libredmm.com','www.libredmm.com'],r18dev:['r18.dev','www.r18.dev'],javdb:['javdb.com','www.javdb.com'],javdatabase:['javdatabase.com','www.javdatabase.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
+    if(typeof source.provider!=='string'||!hosts[source.provider]||!id||id.startsWith('credit/')||normalized(String(source.referenceCode??''))!==normalized(referenceCode))return false;
+    if(['libredmm','r18dev'].includes(source.provider)&&!/^\d+$/.test(id))return false;
+    try{const url=new URL(String(source.sourceUrl??''));return url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&hosts[source.provider].includes(url.hostname);}catch{return false;}
+  });
+}
+function unlinkedCollision(person:CastRecord,cast:CastRecord[],referenceCode:string){
+  const name=castNameKey(person.name);
+  return !!name&&syntheticReleaseCredit(person,referenceCode)&&cast.some(other=>other!==person&&castNameKey(other.name)===name&&independentlyIdentified(other,referenceCode));
+}
+// A release-local name hash is not evidence of another person. Preserve its
+// complete source object for review; never merge verified homonyms by name.
+export function deferUnlinkedSupplementalCast(project:Record<string,unknown>,referenceCode:string):Record<string,unknown>|null{
+  const cast=castRecords(project.cast);
+  if(!Array.isArray(project.cast)||cast.length!==project.cast.length||cast.length>1024||project.unresolvedCastCredits!==undefined&&(!Array.isArray(project.unresolvedCastCredits)||castRecords(project.unresolvedCastCredits).length!==project.unresolvedCastCredits.length)||project.castSummary!==undefined&&(!project.castSummary||typeof project.castSummary!=='object'||Array.isArray(project.castSummary)))return null;
+  const deferred=cast.filter(person=>unlinkedCollision(person,cast,referenceCode));
+  if(!deferred.length)return null;
+  const confirmed=cast.filter(person=>!deferred.includes(person));
+  const unresolved=[...new Map([...castRecords(project.unresolvedCastCredits),...deferred].map(person=>[JSON.stringify(person),person])).values()];
+  if(unresolved.length>1024)return null;
+  return {...project,cast:confirmed,unresolvedCastCredits:unresolved,castSummary:{...((project.castSummary??{}) as Record<string,unknown>),count:confirmed.length,englishNames:confirmed.filter(person=>person.englishAvailable!==false).length,needsIdentityReview:true}};
+}
+
 // Only the server's durable lookup scope may select supplementation. A new
 // catalog fills gaps without replacing existing editorial/narrative decisions.
 function mergeSupplement(incoming:MetadataCandidate,priorPatch:z.infer<typeof editorialPatch>,proof:MetadataCandidate['provenance'],project:Record<string,unknown>):MetadataCandidate|null{
@@ -212,6 +252,7 @@ function mergeSupplement(incoming:MetadataCandidate,priorPatch:z.infer<typeof ed
   ];
   const cast=oldCast.map(person=>({...person}));
   const addedNames:string[]=[];
+  const deferredCredits:Record<string,unknown>[]=[];
   let identityReview=!!(project.castSummary as Record<string,unknown>|undefined)?.needsIdentityReview;
   const covered=(priorPatch.performers??[]).every(name=>cast.some(person=>person.name===name));
   const profileIdentity=(person:Record<string,unknown>)=>{
@@ -224,6 +265,7 @@ function mergeSupplement(incoming:MetadataCandidate,priorPatch:z.infer<typeof ed
   for(const person of newCast){
     const identity=keys(person),matches=cast.filter(old=>keys(old).some(key=>identity.includes(key)));
     if(matches.length!==1){
+      if(matches.length===0&&unlinkedCollision(person,cast,incoming.referenceCode)){deferredCredits.push({...person});identityReview=true;continue;}
       cast.push({...person});
       if(matches.length===0&&identity.length>0&&covered&&profileIdentity(person)&&person.englishAvailable!==false&&typeof person.name==='string'&&incoming.patch.performers?.includes(person.name))addedNames.push(person.name);
       else identityReview=true;
@@ -256,6 +298,9 @@ function mergeSupplement(incoming:MetadataCandidate,priorPatch:z.infer<typeof ed
   const entities=unique([...records(project.entities),...records(incoming.projectData.entities)]);
   if(entities.length>1024||cast.length>1024)return null;
   projectData.entities=entities;projectData.cast=cast;
+  const unresolved=unique([...records(project.unresolvedCastCredits),...records(incoming.projectData.unresolvedCastCredits),...deferredCredits]);
+  if(unresolved.length>1024)return null;
+  if(unresolved.length)projectData.unresolvedCastCredits=unresolved;
   projectData.castSummary={count:cast.length,englishNames:cast.filter(person=>person.englishAvailable!==false).length,needsIdentityReview:identityReview||cast.some(person=>person.englishAvailable===false)};
   const missing=strings((incoming.projectData.completeness as Record<string,unknown>|undefined)?.missingFields).filter(field=>!(field in patch)&&!projectData[field]);
   projectData.completeness={...((incoming.projectData.completeness??{}) as Record<string,unknown>),missingFields:missing};

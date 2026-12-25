@@ -1246,9 +1246,56 @@ def complete_cast(candidates, entities, ambiguous_names):
             matches=[key for key,person in people.items() if any(name_key(alias)==normalized for alias in person['aliases'])]
             key=matches[0] if len(matches)==1 else ('credit',provider,normalized)
             add(key,name,value,[],provider)
+    # A profile may improve a catalog's Romanization only through an exact
+    # shared external identity. A spelling/alias match alone never selects it.
+    def profile_name(entity):
+        proof=entity.get('nameProvenance');name=entity.get('name')
+        hosts={'javtrailers':'javtrailers.com','javdatabase':'javdatabase.com','releaseindex':'releaseindex.app','wikidata':'wikidata.org'}
+        if entity.get('identityEvidence')!='profile' or not isinstance(proof,dict) or not isinstance(name,str) or not latin_text(name) or len(name.encode('utf-16-le'))//2>80:return None
+        if proof.get('provider') not in hosts or not isinstance(proof.get('sourceId'),str) or not proof['sourceId'].strip():return None
+        try:
+            address=urllib.parse.urlsplit(proof.get('sourceUrl',''));host=hosts[proof['provider']]
+            if address.scheme!='https' or address.hostname not in {host,'www.'+host} or address.username or address.password or address.port or address.fragment:return None
+            if address.query:return None
+            provider=proof['provider'];source_id=proof['sourceId']
+            if provider=='javtrailers' and (not re.fullmatch(r'[a-f0-9]{24}',source_id) or not re.fullmatch(r'/casts/[a-z0-9-]+',address.path)):return None
+            if provider=='javdatabase' and (source_id!=address.path or not re.fullmatch(r'/idols/[a-z0-9-]+/',address.path)):return None
+            if provider=='releaseindex' and (source_id!=address.path or not re.fullmatch(r'/performer/[a-z0-9-]+',address.path)):return None
+            if provider=='wikidata' and (not re.fullmatch(r'Q[1-9][0-9]*',source_id) or address.path!='/wiki/'+source_id):return None
+            fetched=datetime.fromisoformat(proof['fetchedAt'].replace('Z','+00:00'))
+            if fetched.tzinfo is None or fetched>datetime.now(timezone.utc):return None
+        except (ValueError,TypeError,KeyError,AttributeError):return None
+        return name.strip(),proof
+    exact_profiles={};exact_catalog={};profile_attempts=set()
+    for entity in performers:
+        identity=dmm_id(entity)
+        if not identity:continue
+        if entity.get('identityEvidence')=='profile':profile_attempts.add(identity)
+        choice=profile_name(entity)
+        if choice:
+            name,proof=choice;key=' '.join(unicodedata.normalize('NFKC',name).split()).casefold()
+            exact_profiles.setdefault(identity,{}).setdefault(key,[]).append((name,proof))
+        elif entity.get('identityEvidence')!='profile' and latin_text(entity.get('name')):
+            exact_catalog.setdefault(identity,[]).append(entity)
+    profile_conflict=False
+    for identity in sorted(profile_attempts):
+        choices=exact_profiles.get(identity,{})
+        person=people.get(('dmm',identity))
+        if not person:continue
+        if len(choices)==1:
+            name,proof=min(next(iter(choices.values())),key=lambda value:(value[0],json.dumps(value[1],sort_keys=True)))
+            person['name']=name;person['nameProvenance']=proof.copy()
+        else:
+            profile_conflict=profile_conflict or len(choices)>1
+            catalog=exact_catalog.get(identity,[])
+            if catalog:
+                chosen=min(catalog,key=lambda item:({'r18dev':0,'libredmm':1}.get(item.get('provider'),2),item.get('provider',''),item['name']))
+                person['name']=bounded_text(chosen['name'],80)
+            elif choices:person['name']=min(name for values in choices.values() for name,_ in values)
+            person.pop('nameProvenance',None)
     cast=list(people.values())
     for person in cast:person['englishAvailable']=latin_text(person['name'])
-    return cast,bool(ambiguous)
+    return cast,bool(ambiguous) or profile_conflict
 
 
 def clean_cast_title(title, cast):
