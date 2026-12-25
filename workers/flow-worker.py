@@ -688,7 +688,7 @@ def javdb_metadata(code, html=None, source_url=None):
         label, value = block.select_one('strong'), block.select_one('.value')
         if label and value:
             fields[label.get_text(' ', strip=True).rstrip(':：').lower()] = value
-    cast_labels={'演員','演员','actors','actor(s)','actor','cast','actress','actresses','女優','女优','male actor','male actors','female actor','female actors','男優','男优','男演员','男演員','女演员','女演員'}
+    cast_labels={'演員','演员','actors','actor(s)','actor','cast','\u51fa\u6f14\u8005','actress','actresses','actress(es)','女優','女优','male actor','male actors','female actor','female actors','男優','男优','男演员','男演員','女演员','女演員'}
     cast_rows=[value for label,value in fields.items() if label in cast_labels]
     cast_value=BeautifulSoup('<div>'+''.join(str(row) for row in cast_rows)+'</div>','html.parser').div if cast_rows else None
     def field(*labels):
