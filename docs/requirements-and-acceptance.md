@@ -97,3 +97,13 @@ The expanded three-service HTTP audit completed all 16 scenarios with exit zero 
 
 
 The Dec25 companion Panel audit changed no Panel source. Worker management: 61 tests/eight suites passed, then the independent real PostgreSQL reservation/reconciliation tool passed 28 pool/policy tests plus its managed processor integration case. Counts overlap and are not summed as unique coverage.
+
+## Current verified follow-up — 2026-12-25
+
+This supersedes older pending-state snapshots above without changing the requirements. Flow3fc7260 deployed successfully (deployment8843404423). Scope compatibility fencing, saved-text retries and approved supplemental field recovery are active. The previous full repository run passed337 TypeScript tests;186 Python tests and16 compiled three-service HTTP checks passed. The latest supplemental/language-recovery change passed26 focused PostgreSQL tests and a production build with35 migrations.
+
+Live exact-media checks confirmed eleven registered ready media rows, with titles distinct from descriptions where descriptions exist. URAD-056 received its saved-source English description automatically and then recovered stale language warnings (version6 synchronized); WNZ-305 recovered its stale pending-language warning (version4 synchronized, now synced rather than partial). Three saved Jav321 review records were automatically approved without a fresh provider lookup. Their final sync receipts are still being checked. Missing cast/description fields remain unresolved requirements, not inferred success.
+
+A subsequent live demand audit found metadata-only synchronization jobs counted as parallel file demand. A dedicated regression fix is under validation; existing uncertain admission reservations remain protected. Do not interpret green historical worker tests as proof of this newly observed case. Authenticated visual UI verification and the broader remaining source/cast audit remain open.
+
+The metadata-only demand regression fix subsequently passed46 real PostgreSQL tests, full TypeScript, scoped ESLint and diff-check. It preserves actual file parallelism, admission reservations and claim semantics; deployment observation remains separate.

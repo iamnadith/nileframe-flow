@@ -340,6 +340,34 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await pool(env,'auto');assert.equal(posts,2,'An active final-attempt transfer remains demand, not a free slot');
     runs[0].status='completed';await pool(env,'auto');assert.equal(posts,3,'Only one retired runner is replaced');
   });
+  await t.test('five completed files needing metadata sync use one reusable auxiliary runner',async()=>{
+    await reset();for(let i=1;i<=5;i++){
+      await transfer(i);
+      await db.prepare("UPDATE jobs SET stage='completed',media_id=?,metadata_version=2,metadata_synced_version=1 WHERE id=?").bind('media-'+i,'job-'+i).run();
+    }
+    await pool(env,'auto');assert.equal(posts,1,'Metadata-only sync is not five file transfers');
+    await pool(env,'auto');assert.equal(posts,1,'Acknowledged dispatch counts before GitHub lists its runner');
+    runs[0].hidden=false;runs[0].status='in_progress';
+    await db.prepare("UPDATE jobs SET status='running',lease_until=? WHERE id='job-1'").bind(now()+90).run();
+    await pool(env,'auto');assert.equal(posts,1,'A running sync worker drains the remaining metadata queue');
+    await reset();await transfer(1);await transfer(2);
+    for(let i=3;i<=7;i++){
+      await transfer(i);
+      await db.prepare("UPDATE jobs SET stage='completed',media_id=?,metadata_version=2,metadata_synced_version=1 WHERE id=?").bind('media-'+i,'job-'+i).run();
+    }
+    await pool(env,'auto');assert.equal(posts,2,'Two file workers also drain metadata synchronization');
+  });
+  await t.test('metadata-only sync demand excludes future exhausted review and already processed media',async()=>{
+    for(const variant of ['future','exhausted','review','processed']){
+      await reset();await transfer(1);
+      await db.prepare("UPDATE jobs SET stage='completed',media_id='media-1',metadata_version=2,metadata_synced_version=1 WHERE id='job-1'").run();
+      if(variant==='future')await db.prepare("UPDATE jobs SET available_at=? WHERE id='job-1'").bind(now()+600).run();
+      if(variant==='exhausted')await db.prepare("UPDATE jobs SET attempts=max_attempts WHERE id='job-1'").run();
+      if(variant==='review')await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,require_review,created_at) VALUES('review','job-1','review',1,?)").bind(now()).run();
+      if(variant==='processed')await db.prepare("UPDATE jobs SET stage='processing',metadata_synced_version=metadata_version WHERE id='job-1'").run();
+      await pool(env,'auto');assert.equal(posts,0,variant+' does not create runner demand');
+    }
+  });
   await t.test('metadata without transfer demand only wakes one auxiliary runner',async()=>{
     await reset();for(let i=1;i<=4;i++){
       await transfer(i);
