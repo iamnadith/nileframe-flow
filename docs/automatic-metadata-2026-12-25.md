@@ -25,3 +25,10 @@ Commit `91165f7` deployed successfully (GitHub deployment `8835694674`), and mig
 The compiled Metadata page browser audit passed at 03:37:53 UTC: desktop/mobile review, automation preference, selected-only explicit refresh, source diagnostics, preserved unsaved edits and stale-approval guards. Its first attempt stopped at an outdated checkbox label; only the test selector/text changed before the successful rerun.
 
 Local tests and a successful deployment do not prove that production media has changed. Provider omissions remain explicit; no minimum cast count is fabricated.
+
+## Further acceptance checks
+
+- Compiled Library browser audit passed at 03:39:48 UTC: desktop/mobile, 32-person cast, all tags, combined filters/URL/reset, empty search, exact asset Trace and no overflow.
+- Browsing-runner browser audit passed at 03:41:10 UTC: manual start, duplicate-start prevention, running GitHub identity, cached selection through failures, capacity messages, retry recovery and mobile width.
+- Live public checks returned homepage 200, health 200 and unauthenticated jobs 401. These do not prove authenticated page performance.
+- Read-only Panel comparison again matched all eleven exact asset/upload/media bindings and found processing ready. Existing technical `LTX Crack` tags remain on older records. This is a real outstanding data-cleanup item, distinct from the five saved pending metadata candidates; do not claim the full metadata goal complete.
