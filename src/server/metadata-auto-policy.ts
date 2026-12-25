@@ -1,6 +1,7 @@
 import {z} from 'zod';
 import {normalizeReferenceCode} from '../lib/reference-code';
 import {customGroupAssignmentsInput} from './panel-groups';
+import {nonContentTagReason} from '../lib/metadata-tags';
 
 const list=z.array(z.string().trim().min(1).max(80)).max(24);
 const performers=z.array(z.string().trim().min(1).max(80)).max(128);
@@ -144,6 +145,10 @@ export function mergeAutomaticMetadata(incoming:MetadataCandidate,saved:string,r
       if(proof[field])provenance[field]=proof[field];else delete provenance[field];
     }
   }
+  // Apply the current content-tag policy even when an older admitted runner
+  // returns stale labels. Authored tag fields retain their exact values.
+  if(Array.isArray(patch.tags)&&provenance.tags&&provenance.tags.provider.trim().toLowerCase()!=='manual')
+    patch.tags=patch.tags.filter(value=>!nonContentTagReason(value));
   const mergeProject=(old:Record<string,unknown>,next:Record<string,unknown>):Record<string,unknown>=>{
     const output={...old,...next};
     for(const [key,value] of Object.entries(next)){

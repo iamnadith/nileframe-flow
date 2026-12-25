@@ -32,3 +32,15 @@ Local tests and a successful deployment do not prove that production media has c
 - Browsing-runner browser audit passed at 03:41:10 UTC: manual start, duplicate-start prevention, running GitHub identity, cached selection through failures, capacity messages, retry recovery and mobile width.
 - Live public checks returned homepage 200, health 200 and unauthenticated jobs 401. These do not prove authenticated page performance.
 - Read-only Panel comparison again matched all eleven exact asset/upload/media bindings and found processing ready. Existing technical `LTX Crack` tags remain on older records. This is a real outstanding data-cleanup item, distinct from the five saved pending metadata candidates; do not claim the full metadata goal complete.
+
+## Live automatic-sync confirmation
+
+At approximately 03:45 UTC, all five pending saved results were automatically promoted and synchronized. All eleven Flow metadata versions match their synchronized versions. All four admitted worker runs (`51719133751`, `51719137093`, `51719140512`, `51719143738`) completed successfully. A subsequent read-only Panel audit matched all eleven exact identities and confirmed MNT-010's two-name cast and KIBD-016's eleven-name cast plus its English description. No per-record Apply operation was used for those five results.
+
+Missing source fields remain separate: JPDRS-1665 has no verified credited cast in checked records; FSET-335 and MNT-010 still lack source descriptions; URAD-056 has a source-backed pending English synopsis; IPTD-318 has a censored source title scheduled for bounded repair. Additional exact-release source research remains open.
+
+## Existing technical-tag cleanup follow-up
+
+The follow-up adds a fair bounded scan over saved registered metadata, using exact-release verified tag provenance. It creates a normal metadata version/request ID and preserves all file identity and processing fields. It neither resets lookup tasks nor creates provider demand. Manual or missing-provenance tag fields remain untouched; original provider evidence is retained alongside excluded-tag reasons. Automatic merges also reject returning technical tags from older runner results.
+
+Combined PostgreSQL regressions passed 105 tests (`E:/nf-test-2657f/flow-slots-41557c1c-1353-4800-b3d7-33473a0296c2/test.log`); the production build passed at 03:48:10 UTC. All 16 extended HTTP scenarios passed, including saved technical-tag cleanup through normal maintenance and the real worker, with the same exact media ID and unchanged upload count. Release verification is pending at this checkpoint.

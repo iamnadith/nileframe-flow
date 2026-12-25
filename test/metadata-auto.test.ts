@@ -31,6 +31,15 @@ test('automatic merge preserves manual fields repeatedly and retains omitted sou
   assert.equal(second.patch.title,'My title');assert.equal(second.patch.semanticDescription,'Published JPD description');
 });
 
+test('automatic tag policy blocks stale technical labels while preserving authored tags',()=>{
+  const incoming=candidate();incoming.patch.tags=['Drama','4K','LTX Crack','DOD','4K documentary'];
+  assert.deepEqual(mergeAutomaticMetadata(incoming,'{}',code)!.patch.tags,['Drama','4K documentary']);
+  for(const provenance of [{},{tags:{...proof,provider:'manual'}}]){
+    const saved=JSON.stringify({patch:{tags:['4K','My tag']},provenance});
+    assert.deepEqual(mergeAutomaticMetadata(incoming,saved,code)!.patch.tags,['4K','My tag']);
+  }
+});
+
 test('an older result cannot replace newer verified fields even alongside a manual override',()=>{
   const prior=candidate('Current verified title',7);
   const previous={...prior,automatic:true,patch:{...prior.patch,studio:'My studio'},projectData:{...prior.projectData,cast:[{name:'Verified actor'}]}};

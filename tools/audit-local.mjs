@@ -424,7 +424,7 @@ if(process.argv.includes('--test-build')){
     const {task}=await expect(await workerCall('/metadata/claim',{}),200);
     assert.equal(task.jobId,job.id);
     const credits=Array.from({length:128},(_,index)=>index===0?'Verified sample performer':index===127?'例示出演者':'Verified sample performer '+(index+1));
-    const patch={referenceCode:'SAMPLE-001',title:'Verified sample title',studio:'Verified sample studio',performers:credits,tags:['sample'],caption:'Verified source caption.',semanticDescription:'Verified source description.'};
+    const patch={referenceCode:'SAMPLE-001',title:'Verified sample title',studio:'Verified sample studio',performers:credits,tags:['Drama'],caption:'Verified source caption.',semanticDescription:'Verified source description.'};
     const provenance=Object.fromEntries(Object.keys(patch).map(field=>[field,{provider:'javtrailers',referenceCode:'SAMPLE-001',sourceUrl:'https://javtrailers.com/video/fixture00001',fetchedAt:new Date().toISOString()}]));
     const result=await expect(await workerCall('/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[{provider:'javtrailers',referenceCode:'SAMPLE-001',patch,provenance,projectData:{presentation:{language:'en',formatVersion:4,original:{title:'Original fixture title'},untranslatedFields:['performers']},releaseDate:'2026-12-20',director:'Verified sample director',englishTitleSource:'source-published',titleTranslationStatus:'not-declared',
       performerLookups:[{provider:'javtrailers',sourceId:'fixture-actor',name:'Verified sample performer',originalName:'Original performer',sourceUrl:'https://javtrailers.com/casts/fixture-actor',status:'verified',fetchedAt:new Date().toISOString()}],
@@ -447,7 +447,7 @@ if(process.argv.includes('--test-build')){
     const media=(await panel.db.query('SELECT title,studio,reference_code FROM media WHERE id=$1',[job.media_id])).rows[0];
     assert.deepEqual(media,{title:'Verified sample title',studio:'Verified sample studio',reference_code:'SAMPLE-001'});
     const cast=(await panel.db.query('SELECT performers,tags,categories,caption,semantic_description FROM media WHERE id=$1',[job.media_id])).rows[0];
-    assert.deepEqual(cast.performers,credits);assert.deepEqual(cast.tags,['sample']);assert.deepEqual(cast.categories,['Panel category']);
+    assert.deepEqual(cast.performers,credits);assert.deepEqual(cast.tags,['Drama']);assert.deepEqual(cast.categories,['Panel category']);
     assert.equal(cast.caption,patch.caption);assert.equal(cast.semantic_description,patch.semanticDescription);
     const linked=await expect(await flowCall('/library/movies/SAMPLE-001'),200);
     assert.equal(linked.assets.length,1);assert.equal(linked.assets[0].assetId,job.asset_id);
@@ -476,6 +476,17 @@ if(process.argv.includes('--test-build')){
     assert.equal(automaticallySynced.job.media_id,job.media_id);
     assert.equal(puts,before);
     assert.equal((await panel.db.query('SELECT title FROM media WHERE id=$1',[job.media_id])).rows[0].title,'Automatically synchronized sample title');
+    // Simulate an older saved source record, then let normal maintenance and
+    // the real worker repair its taxonomy without another lookup or upload.
+    await flow.db.query(`UPDATE jobs SET metadata=jsonb_set(metadata::jsonb,'{patch,tags}','["Drama","4K","LTX Crack"]'::jsonb)::text WHERE id=$1`,[job.id]);
+    await flow.db.query('UPDATE pool_lock SET maintained_at=0 WHERE id=1');
+    await expect(await fetch(flowOrigin+'/api/worker/work-state',{headers:{authorization:'Bearer '+workerToken}}),200);
+    await runWorker();
+    const cleaned=await expect(await flowCall('/jobs/'+job.id),200);
+    assert.equal(cleaned.job.metadata_status,'synced');
+    assert.equal(Number(cleaned.job.metadata_version),Number(automaticallySynced.job.metadata_version)+1);
+    assert.deepEqual((await panel.db.query('SELECT tags FROM media WHERE id=$1',[job.media_id])).rows[0].tags,['Drama']);
+    assert.equal(puts,before);
 
   });
   const directorGroup='custom-fixture-director',manualGroup='custom-fixture-manual';

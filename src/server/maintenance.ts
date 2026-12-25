@@ -1,6 +1,7 @@
 import {queueMissingInitialMetadata} from './metadata-preferences';
 import {reconcileAutomaticMetadata} from './metadata-auto';
 import {scheduleDeferredMetadata} from './metadata-retry';
+import {reconcileTechnicalTags} from './metadata-tag-cleanup';
 import {now} from './security';
 import type {Env} from './types';
 import {blockUnavailableConnections} from './connection-recovery';
@@ -12,6 +13,7 @@ export async function maintain(env: Env) {
   await blockUnavailableConnections(env);
   await queueMissingInitialMetadata(env);
   await reconcileAutomaticMetadata(env,5);
+  await reconcileTechnicalTags(env,5);
   await scheduleDeferredMetadata(env);
   await env.DB.batch([
     env.DB.prepare('DELETE FROM flow_operations WHERE expires_at<?').bind(now()),
