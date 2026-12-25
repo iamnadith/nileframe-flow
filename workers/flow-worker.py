@@ -28,7 +28,7 @@ import uuid
 import unicodedata
 
 STAGES = ['queued', 'downloading', 'downloaded', 'uploading', 'uploaded', 'registering', 'registered', 'processing', 'completed']
-METADATA_PROVIDERS = frozenset({'avchecker','r18dev','libredmm','javtrailers','javlibrary','javdb','javbus','javguru','javdatabase','javmost','jav321'})
+METADATA_PROVIDERS = frozenset({'avchecker','r18dev','libredmm','javtrailers','javlibrary','javdb','javbus','javguru','javdatabase','javmost','jav321','avdanyu'})
 _libredmm_request_lock=threading.Lock()
 _libredmm_last_request=None
 _metadata_deadline=ContextVar('flow_metadata_deadline',default=None)
@@ -466,6 +466,210 @@ def english_catalog_metadata(code,provider,html=None,*,fetch_profiles=None):
     proof={'provider':provider,'referenceCode':requested,'sourceUrl':source,'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
     project['fieldProvenance']={field:proof.copy() for field in ['releaseDate','durationMinutes','director','series'] if project.get(field)}
     return {'provider':provider,'referenceCode':requested,'patch':patch,'provenance':{field:proof.copy() for field in patch},'projectData':project}
+
+
+_AVDANYU_HOSTS = {'avdanyuwiki.com', 'www.avdanyuwiki.com'}
+_AVDANYU_PRODUCT = '\u54c1\u756a'
+_AVDANYU_MALE = {'\u51fa\u6f14AV\u7537\u512a', '\u51fa\u6f14\u7537\u512a', '\u7537\u512a'}
+_AVDANYU_FEMALE = {'\u51fa\u6f14AV\u5973\u512a', '\u51fa\u6f14\u5973\u512a', '\u5973\u512a'}
+_AVDANYU_EXCLUDE = 'aside,nav,footer,header,.related,.related-posts,.recommendations,.widget,.yarpp-related,script,style'
+
+def _avdanyu_https_url(value, hosts):
+    if not isinstance(value, str):
+        raise ValueError('Missing source URL')
+    url = urllib.parse.urlsplit(value)
+    if url.scheme != 'https' or url.hostname not in hosts or url.username or url.password or url.port or url.fragment:
+        raise ValueError('Untrusted source URL')
+    return url
+
+def _avdanyu_verified_content_id(code, identity):
+    """Consume an already verified provider identity; never infer CID from code."""
+    if not re.fullmatch(r'[A-Z]{2,12}-[0-9]{2,8}', code):
+        raise ValueError('Invalid reference code')
+    if not isinstance(identity, dict) or identity.get('provider') not in {'libredmm', 'r18dev'} or str(identity.get('referenceCode','')).upper() != code:
+        raise ValueError('Unverified release identity')
+    project = identity.get('projectData', {})
+    if not isinstance(project,dict) or not isinstance(identity.get('provenance'),dict):
+        raise ValueError('Unverified release identity')
+    cid = project.get('contentId')
+    if not isinstance(cid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', cid):
+        raise ValueError('Missing exact product identity')
+    proof = identity.get('provenance', {}).get('referenceCode', {})
+    if not isinstance(proof,dict):
+        raise ValueError('Release provenance mismatch')
+    if proof.get('provider') != identity['provider'] or str(proof.get('referenceCode','')).upper() != code:
+        raise ValueError('Release provenance mismatch')
+    try:
+        if not isinstance(proof.get('fetchedAt'), str):
+            raise ValueError('Missing provenance date')
+        fetched = datetime.fromisoformat(proof['fetchedAt'].replace('Z', '+00:00'))
+        if fetched.tzinfo is None or fetched > datetime.now(timezone.utc):
+            raise ValueError('Invalid provenance date')
+    except (KeyError, TypeError):
+        raise ValueError('Missing provenance date')
+    if identity['provider'] == 'libredmm':
+        origin = _avdanyu_https_url(proof.get('sourceUrl'), {'libredmm.com', 'www.libredmm.com'})
+        if urllib.parse.unquote(origin.path) != '/api/v1/movies/' + code or origin.query:
+            raise ValueError('Release provenance mismatch')
+        preferred = project.get('preferredProduct', {})
+        if not isinstance(preferred,dict):
+            raise ValueError('Preferred product identity mismatch')
+        if preferred.get('contentId') != cid:
+            raise ValueError('Preferred product identity mismatch')
+        product = _avdanyu_https_url(preferred.get('sourceUrl'), {'www.dmm.co.jp', 'video.dmm.co.jp'})
+        ids = [v for k, values in urllib.parse.parse_qs(product.query, keep_blank_values=True).items() if k in {'id', 'cid'} for v in values]
+        ids += re.findall(r'/(?:cid|id)=([^/]+)(?:/|$)', urllib.parse.unquote(product.path))
+        if ids != [cid]:
+            raise ValueError('Product identity mismatch')
+    else:
+        origin = _avdanyu_https_url(proof.get('sourceUrl'), {'r18.dev', 'www.r18.dev'})
+        if origin.path != '/videos/vod/movies/detail/-/combined=' + cid + '/json' or origin.query:
+            raise ValueError('Release provenance mismatch')
+    return cid
+
+def _avdanyu_fields(article):
+    from bs4 import BeautifulSoup, NavigableString
+    content = BeautifulSoup(str(article), 'html.parser').find('article')
+    for node in content.select(_AVDANYU_EXCLUDE + ',article'):
+        node.decompose()
+    content = content.select_one('.entry-content') or content
+    for br in content.select('br'):
+        br.replace_with(NavigableString('\n'))
+    for node in content.select('p,tr,li,div,dd,dt'):
+        node.append(NavigableString('\n'))
+    text = content.get_text(' ', strip=False)
+    fields = []
+    for line in text.splitlines():
+        line = ' '.join(line.split())
+        if not line:
+            continue
+        match = re.match(r'^([^:\uff1a]{1,40})\s*[:\uff1a]\s*(.*?)\s*$', line)
+        if match:
+            label = re.sub(r'\s+', '', match.group(1))
+            fields.append((label, match.group(2)))
+        # Do not pull unlabelled adjacent paragraphs into a credit row.
+    return fields
+
+def _avdanyu_credit_names(value):
+    if not value or re.search(r'[:\uff1a\x00-\x1f<>]', value):
+        raise ValueError('Malformed credit row')
+    chunks = re.split(r'[,\uff0c\u3001;\uff1b\t]+', value)
+    names, unidentified = [], []
+    for chunk in chunks:
+        chunk = chunk.strip()
+        # Historic source separates Japanese names by spaces. English names
+        # keep their internal spaces and require explicit comma delimiters.
+        pieces = chunk.split() if re.search(r'[\u3040-\u30ff\u3400-\u9fff]', chunk) and not re.search(r'[A-Za-z]', chunk) else [chunk]
+        for name in pieces:
+            if not name or len(name) > 80:
+                raise ValueError('Invalid credit name')
+            if name.casefold() in {'unknown', 'n/a', '-', '\u4e0d\u660e', '\u306a\u3057', '\u7121\u3057', '\u7d20\u4eba'}:
+                unidentified.append(name)
+                continue
+            names.append(name)
+    return names, unidentified
+
+def _parse_avdanyu_metadata(code, identity, html, source_url, status=200):
+    from bs4 import BeautifulSoup
+    if status != 200:
+        raise ValueError('Provider unavailable HTTP ' + str(status))
+    cid = _avdanyu_verified_content_id(code, identity)
+    url = _avdanyu_https_url(source_url, _AVDANYU_HOSTS)
+    if url.query:
+        if url.path != '/' or urllib.parse.parse_qs(url.query, keep_blank_values=True) != {'s': [cid]}:
+            raise ValueError('Unbound search URL')
+    elif not re.fullmatch(r'/[A-Za-z0-9_-]+/?', url.path):
+        raise ValueError('Unrecognized article URL')
+    if not isinstance(html, str) or len(html.encode('utf-8')) > 2_000_000:
+        raise ValueError('Invalid metadata page size')
+    if re.search(r'challenge-platform|cf-chl-|captcha|just a moment|age.verification', html, re.I):
+        raise ValueError('Provider did not return a metadata page')
+    soup = BeautifulSoup(html, 'html.parser')
+    articles = soup.select('article')
+    if len(articles) > 100:
+        raise ValueError('Too many metadata articles')
+    matches = []
+    for article in articles:
+        if article.find_parent('article') or any(article.find_parent(tag) for tag in ['aside', 'nav', 'footer', 'header']):
+            continue
+        if any(any(token in {'related', 'related-posts', 'recommendations', 'widget', 'yarpp-related'} for token in (p.get('class') or [])) for p in article.parents if hasattr(p, 'get')):
+            continue
+        fields = _avdanyu_fields(article)
+        ids = [value for label, value in fields if label == _AVDANYU_PRODUCT]
+        if ids == [cid]:
+            matches.append(fields)
+        elif cid in ids:
+            raise ValueError('Conflicting product identities in article')
+    if len(matches) != 1:
+        raise ValueError('Expected one exact product article')
+    credits, unidentified = [], []
+    seen = set()
+    for label, value in matches[0]:
+        gender = 'male' if label in _AVDANYU_MALE else 'female' if label in _AVDANYU_FEMALE else None
+        if not gender:
+            continue
+        row_names, row_unidentified = _avdanyu_credit_names(value)
+        unidentified.extend({'gender': gender, 'marker': marker} for marker in row_unidentified)
+        if len(credits) + len(unidentified) > 1024:
+            raise ValueError('Credit limit exceeded')
+        for name in row_names:
+            key = (gender, name)
+            if key in seen:
+                continue
+            seen.add(key)
+            credits.append({'name': name, 'gender': gender})
+            if len(credits) + len(unidentified) > 1024:
+                raise ValueError('Credit limit exceeded')
+    if not credits:
+        raise ValueError('No explicit performer credits')
+    names = list(dict.fromkeys(c['name'] for c in credits))
+    fetched = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+    proof = {'provider': 'avdanyu', 'referenceCode': code, 'sourceUrl': source_url, 'fetchedAt': fetched}
+    unidentified = [{**row, 'provenance': proof.copy()} for row in unidentified]
+    entities = [{'kind': 'performer', 'provider': 'avdanyu', 'name': c['name'], 'originalName': c['name'], 'gender': c['gender'],
+                 'sourceId': 'credit:' + cid + ':' + c['gender'] + ':' + hashlib.sha256(c['name'].encode()).hexdigest()[:24],
+                 'identityType': 'release-credit', 'aliases': [], 'sourceUrl': source_url} for c in credits]
+    return {'provider': 'avdanyu', 'referenceCode': code, 'patch': {'referenceCode': code, 'performers': names},
+            'provenance': {'referenceCode': proof.copy(), 'performers': proof.copy()},
+            'projectData': {'referenceCode': code, 'contentId': cid, 'entities': entities, 'original': {'performers': names},
+                            **({'unidentifiedCastCredits': unidentified} if unidentified else {}),
+                            'identityProof': {'provider': identity['provider'], 'contentId': cid, 'sourceUrl': identity['provenance']['referenceCode']['sourceUrl']}}}
+
+
+def avdanyu_metadata(code, identity=None, *, content_identity=None, html=None, source_url=None, status=200):
+    """Read explicit public male/female credits for one verified DMM product."""
+    if status!=200:raise ValueError('Provider unavailable HTTP '+str(status))
+    requested=str(code).upper()
+    if content_identity is not None:
+        if identity is not None or not isinstance(content_identity,dict) or set(content_identity)!={'provider','referenceCode','contentId','sourceUrl','fetchedAt'} or content_identity.get('provider')!='r18dev':
+            raise ValueError('The provider did not return a matching release identifier')
+        identity={'provider':'r18dev','referenceCode':content_identity['referenceCode'],
+                  'projectData':{'contentId':content_identity['contentId']},
+                  'provenance':{'referenceCode':{key:content_identity[key] for key in ['provider','referenceCode','sourceUrl','fetchedAt']}}}
+    content=_avdanyu_verified_content_id(requested,identity)
+    address=source_url or 'https://avdanyuwiki.com/?s='+urllib.parse.quote(content,safe='')
+    # Check identity and address before network access. public_html supplies the
+    # existing bounded HTTPS/redirect rules; challenge pages are never solved.
+    parsed=_avdanyu_https_url(address,_AVDANYU_HOSTS)
+    if parsed.query and (parsed.path!='/' or urllib.parse.parse_qs(parsed.query,keep_blank_values=True)!={'s':[content]}):
+        raise ValueError('Unbound search URL')
+    if not parsed.query and not re.fullmatch(r'/[A-Za-z0-9_-]+/?',parsed.path):
+        raise ValueError('Unrecognized article URL')
+    if html is None:
+        page=public_html(address,allowed_hosts=_AVDANYU_HOSTS,language='ja',timeout=8)
+        address=getattr(page,'_flow_source_url',None) or address
+        html=str(page)
+    return _parse_avdanyu_metadata(requested,identity,html,address,status)
+
+
+def avdanyu_identity_candidate(code,candidates):
+    for provider in ['r18dev','libredmm']:
+        for candidate in candidates:
+            if candidate.get('provider')!=provider:continue
+            try:_avdanyu_verified_content_id(str(code).upper(),candidate)
+            except (ValueError,TypeError,KeyError):continue
+            return candidate
+    return None
 
 
 def jav321_metadata(code, html=None, source_url=None):
@@ -1450,6 +1654,9 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
             raise ValueError('The provider returned a different reference code')
         data=candidate.get('projectData') or {};raw=candidate.get('patch') or {}
         provider_data[candidate['provider']]={k:v for k,v in data.items() if k not in {'entities','original'}}
+        for row in data.get('unidentifiedCastCredits',[]):
+            if row not in extras.setdefault('unidentifiedCastCredits',[]):extras['unidentifiedCastCredits'].append(row)
+            if len(extras['unidentifiedCastCredits'])>1024:raise ValueError('Credit limit exceeded')
         for key in ['releaseDate','durationMinutes','duration','director','series','label','contentId']:
             value=data.get(key)
             if value is None or value=='':continue
@@ -1527,7 +1734,7 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
         if unmatched:extras['unresolvedCastCredits']=unmatched;notes.append('Some source spellings do not match a verified performer identity; they remain available for review.')
     if cast:
         extras['cast']=cast
-        extras['castSummary']={'count':len(cast),'englishNames':sum(person['englishAvailable'] for person in cast),'needsIdentityReview':cast_ambiguous or bool(extras.get('unresolvedCastCredits'))}
+        extras['castSummary']={'count':len(cast),'englishNames':sum(person['englishAvailable'] for person in cast),'needsIdentityReview':cast_ambiguous or bool(extras.get('unresolvedCastCredits')) or bool(extras.get('unidentifiedCastCredits'))}
         if len(cast)<=128 and not cast_ambiguous:
             patch['performers']=[person['name'] for person in cast]
             contributor=max((candidate for candidate in candidates if candidate.get('provenance',{}).get('performers')),key=lambda item:len(item.get('patch',{}).get('performers',[])),default=None)
@@ -1900,7 +2107,7 @@ class Worker:
             if timeout <= 0:
                 raise TimeoutError('Control API recovery deadline expired')
         try:
-            return json_request(self.origin + '/api/worker' + path, self.token, data, headers={'X-Flow-Metadata-Scopes':'jav321,saved-text'},expected_origin=self.origin, timeout=timeout)
+            return json_request(self.origin + '/api/worker' + path, self.token, data, headers={'X-Flow-Metadata-Scopes':'jav321,saved-text,avdanyu'},expected_origin=self.origin, timeout=timeout)
         except RemoteError as error:
             error.operation=error.operation or operation
             raise
@@ -2245,7 +2452,7 @@ class Worker:
     def _lookup_metadata(self, task):
         task = dict(task)
         scope=task.get('lookupProviders')
-        if scope is not None and scope not in (['jav321'],['saved-text']):raise ValueError('Unsupported metadata lookup scope')
+        if scope is not None and scope not in (['jav321'],['saved-text'],['avdanyu']):raise ValueError('Unsupported metadata lookup scope')
         if task.get('sourceUrl') and scope is None:
             try:
                 address = task['sourceUrl']
@@ -2271,16 +2478,18 @@ class Worker:
                     return
                 self.api('/metadata/' + task['id'] + '/result', {'claimToken': task['claimToken'], 'candidates': [], 'errors': [{'provider': 'source-identifier', 'error': 'The source identifier could not be verified. Review its source record before matching metadata.'}]})
                 return
-        candidates, errors = metadata_text_candidates(task['referenceCode'],task.get('textHints',[])), []
+        candidates, errors = ([] if scope==['avdanyu'] else metadata_text_candidates(task['referenceCode'],task.get('textHints',[]))), []
         overall_deadline = _metadata_deadline.get()
         # Slow optional catalogs must not consume the time needed to resolve
         # credited identities and translate an already fetched synopsis.
         provider_deadline = min(time.monotonic() + 135, overall_deadline - 65) if overall_deadline is not None else time.monotonic() + 135
         for provider, lookup in [('libredmm', libredmm_metadata),('r18dev',lambda code:r18dev_metadata(code,identity=next((item for item in candidates if item['provider']=='libredmm'),None))),
+                                 ('avdanyu',lambda code:avdanyu_metadata(code,content_identity=task.get('contentIdentity')) if scope==['avdanyu'] else avdanyu_metadata(code,identity=avdanyu_identity_candidate(code,candidates))),
                                  ('jav321',jav321_metadata),('javdatabase',lambda code:english_catalog_metadata(code,'javdatabase')),('javmost',lambda code:english_catalog_metadata(code,'javmost')),('avchecker',avchecker_metadata),
                                  ('javtrailers',lambda code:javtrailers_metadata(code,next((item for item in candidates if item['provider']=='libredmm'),None))),
                                  ('javlibrary', javlibrary_metadata), ('javdb', lambda code:javdb_with_hints(code,task.get('providerHints',{}).get('javdb',[]))), ('javbus', javbus_metadata),('javguru',javguru_metadata)]:
             if scope is not None and provider not in scope:continue
+            if provider=='avdanyu' and scope is None and avdanyu_identity_candidate(task['referenceCode'],candidates) is None:continue
             phase_budget = _metadata_deadline.set(provider_deadline)
             try:
                 _phase.set('looking up reference-code metadata')
@@ -2312,6 +2521,7 @@ class Worker:
                 finally:
                     _metadata_deadline.reset(profile_budget)
                 candidates=[english_metadata(task['referenceCode'],candidates,task.get('sourceTitle'),translate_missing=True,protected_cast=text_identity_protection(task.get('identityHints',[])))]
+                if scope==['avdanyu']:candidates[0]['provider']='avdanyu'
                 if scope==['saved-text'] and not any(field!='referenceCode' for field in candidates[0].get('patch',{})):
                     errors.extend({'provider':'translation','error':row['error']} for row in candidates[0].get('projectData',{}).get('translationErrors',[])[:3])
                     candidates=[]

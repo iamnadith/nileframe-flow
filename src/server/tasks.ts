@@ -1,3 +1,4 @@
+import {metadataContentIdentity,metadataContentIdentityHash} from './metadata-content-identity';
 import {metadataScopeHeader,metadataClaimableSql,metadataClaimableTimes,metadataRunningSql,metadataPublicStatusSql} from './metadata-scope';
 import {metadataSourceHints,metadataIdentityHints} from './metadata-source-hints';
 import {metadataTextHints} from './metadata-text-hints';
@@ -69,11 +70,25 @@ workerTasks.post('/metadata/claim',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
   const token=random();
   const task=await c.env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN provider_scope IS NULL THEN 'running' ELSE 'scoped_running' END,claim_hash=?,account_id=?,lease_until=?,attempts=attempts+1,run_id=?
-    WHERE id=(SELECT t.id FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE j.panel_deleted_at=0 AND t.attempts<${metadataRetryLimit} AND t.next_retry_at<=? AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))} ORDER BY t.created_at LIMIT 1 FOR UPDATE OF t SKIP LOCKED) RETURNING *`)
+    WHERE id=(SELECT t.id FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE j.panel_deleted_at=0 AND t.attempts<${metadataRetryLimit} AND t.next_retry_at<=? AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested'))
+      AND (t.provider_scope IS DISTINCT FROM 'avdanyu' OR (t.require_review=0 AND j.status='completed' AND j.metadata_status IN ('synced','partial') AND j.metadata_version=j.metadata_synced_version AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed') AND j.metadata::jsonb->>'automatic'='true' AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)))
+      AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))} ORDER BY t.created_at LIMIT 1 FOR UPDATE OF t SKIP LOCKED) RETURNING *`)
     .bind(await digest(token),c.get('account'),now()+240,c.get('workerRun'),now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now())).first<{id:string;job_id:string;provider_scope:string|null}>();
   if(!task)return c.json({task:null});
-  const job=await c.env.DB.prepare('SELECT reference_code,title,source_url,metadata_version,metadata FROM jobs WHERE id=?').bind(task.job_id).first<{reference_code:string;title:string;source_url:string;metadata_version:number;metadata:string}>();
-  return c.json({task:{id:task.id,jobId:task.job_id,referenceCode:job!.reference_code,sourceTitle:job!.title,sourceUrl:/^https?:\/\//.test(job!.source_url)?job!.source_url:undefined,metadataVersion:job!.metadata_version,...(task.provider_scope==='jav321'||task.provider_scope==='saved-text'?{lookupProviders:[task.provider_scope]}:{}),textHints:metadataTextHints(job!.metadata,job!.reference_code),providerHints:metadataSourceHints(job!.metadata,job!.reference_code),identityHints:metadataIdentityHints(job!.metadata,job!.reference_code),claimToken:token}});
+  const job=await c.env.DB.prepare('SELECT reference_code,title,source_url,metadata_version,metadata,avdanyu_lookup_hash FROM jobs WHERE id=?').bind(task.job_id).first<{reference_code:string;title:string;source_url:string;metadata_version:number;metadata:string;avdanyu_lookup_hash:string|null}>();
+  const contentIdentity=metadataContentIdentity(job!.metadata,job!.reference_code);
+  if(task.provider_scope==='avdanyu'&&(!contentIdentity||await metadataContentIdentityHash(contentIdentity)!==job!.avdanyu_lookup_hash)){
+    await c.env.DB.batch([
+      c.env.DB.prepare('SELECT id FROM metadata_tasks WHERE id=? FOR UPDATE').bind(task.id),
+      c.env.DB.prepare('SELECT id FROM jobs WHERE id=? FOR UPDATE').bind(task.job_id),
+      c.env.DB.prepare(`UPDATE metadata_tasks SET status='scoped_no_match',next_retry_at=0,claim_hash=NULL,lease_until=NULL
+        WHERE id=? AND provider_scope='avdanyu' AND status='scoped_running' AND claim_hash=?
+        AND EXISTS(SELECT 1 FROM jobs WHERE id=metadata_tasks.job_id AND metadata=? AND metadata_version=? AND reference_code=? AND avdanyu_lookup_hash IS NOT DISTINCT FROM ?)`)
+        .bind(task.id,await digest(token),job!.metadata,job!.metadata_version,job!.reference_code,job!.avdanyu_lookup_hash),
+    ]);
+    return c.json({task:null});
+  }
+  return c.json({task:{id:task.id,jobId:task.job_id,referenceCode:job!.reference_code,sourceTitle:job!.title,sourceUrl:/^https?:\/\//.test(job!.source_url)?job!.source_url:undefined,metadataVersion:job!.metadata_version,...(task.provider_scope==='jav321'||task.provider_scope==='saved-text'||task.provider_scope==='avdanyu'?{lookupProviders:[task.provider_scope]}:{}),contentIdentity,textHints:metadataTextHints(job!.metadata,job!.reference_code),providerHints:metadataSourceHints(job!.metadata,job!.reference_code),identityHints:metadataIdentityHints(job!.metadata,job!.reference_code),claimToken:token}});
 });
 workerTasks.post('/metadata/:id/reference',async c=>{
   const input=z.object({claimToken:z.string().length(43),sourceUrl:z.string().url().max(2048),referenceCode:z.string().regex(/^(?:FC2-PPV-\d{5,10}|[A-Z]{2,12}-\d{2,8})$/),expectedReferenceCode:z.string().max(255),expectedVersion:z.number().int().nonnegative(),evidence:z.array(z.string().min(1).max(120)).min(1).max(20)}).strict().parse(await boundedJson(c.req.raw));
@@ -91,11 +106,14 @@ workerTasks.post('/metadata/:id/reference',async c=>{
 });
 workerTasks.post('/metadata/:id/result',async c=>{
   const input=z.object({claimToken:z.string().length(43),candidates:z.array(candidate).max(10),errors:z.array(z.object({provider:z.string().max(100),error:z.string().max(200)})).max(16).default([])}).parse(await boundedJson(c.req.raw,1_000_000));
-  const task=await c.env.DB.prepare(`SELECT t.job_id,t.attempts,t.require_review,t.provider_scope,j.reference_code,j.metadata,j.metadata_version FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND ${metadataRunningSql(c.req.header(metadataScopeHeader))} AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?`)
-    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;metadata:string;metadata_version:number;require_review:number;provider_scope:string|null}>();
+  const task=await c.env.DB.prepare(`SELECT t.job_id,t.attempts,t.require_review,t.provider_scope,j.reference_code,j.metadata,j.metadata_version,j.avdanyu_lookup_hash FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND ${metadataRunningSql(c.req.header(metadataScopeHeader))} AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?`)
+    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;metadata:string;metadata_version:number;require_review:number;provider_scope:string|null;avdanyu_lookup_hash:string|null}>();
   if(!task)throw new HTTPException(409,{message:'The metadata claim expired.'});
   const automatic=await c.env.DB.prepare('SELECT auto_fetch_new FROM metadata_preferences WHERE id=1').first<number>('auto_fetch_new')===1;
-  const accepted=input.candidates.filter(value=>normalized(value.referenceCode)===normalized(task.reference_code)&&(!value.patch.referenceCode||normalized(value.patch.referenceCode)===normalized(task.reference_code))).map(value=>{
+  const contentIdentity=task.provider_scope==='avdanyu'?metadataContentIdentity(task.metadata,task.reference_code):null;
+  const currentIdentity=!!contentIdentity&&await metadataContentIdentityHash(contentIdentity)===task.avdanyu_lookup_hash;
+  const staleContent=task.provider_scope==='avdanyu'&&(!currentIdentity||input.candidates.some(value=>value.provider==='avdanyu'&&value.projectData.contentId!==contentIdentity?.contentId));
+  const accepted=input.candidates.filter(value=>(task.provider_scope!=='avdanyu'||value.provider==='avdanyu'&&currentIdentity&&value.projectData.contentId===contentIdentity?.contentId)&&normalized(value.referenceCode)===normalized(task.reference_code)&&(!value.patch.referenceCode||normalized(value.patch.referenceCode)===normalized(task.reference_code))).map(value=>{
     if(value.patch.title&&normalized(value.patch.title)===normalized(task.reference_code)){
       const patch={...value.patch},proof={...value.provenance};delete patch.title;delete proof.title;
       return {...value,patch,provenance:proof};
@@ -110,13 +128,13 @@ workerTasks.post('/metadata/:id/result',async c=>{
     c.env.DB.prepare(`SELECT id FROM jobs WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) FOR UPDATE`).bind(...args),
     ...candidates.map(({value,id})=>c.env.DB.prepare('INSERT INTO metadata_candidates(id,job_id,provider,reference_code,data,provenance,created_at) SELECT ?,job_id,?,?,?,?,? FROM metadata_tasks WHERE '+fence)
     .bind(id,value.provider,task.reference_code,JSON.stringify({patch:value.patch,projectData:value.projectData}),JSON.stringify(value.provenance),now(),...args))];
-  const status=accepted.length?'review':input.errors.length?'lookup_failed':'no_match';
+  const status=accepted.length?'review':!staleContent&&input.errors.length?'lookup_failed':'no_match';
   const editable="(metadata::jsonb->>'automatic'='true' OR ((metadata_version=0 OR metadata::jsonb->>'referenceOnly'='true') AND (metadata::jsonb->'patch' IS NULL OR metadata::jsonb->'patch'='{}'::jsonb)))";
   statements.push(c.env.DB.prepare(`UPDATE jobs SET metadata_status=? WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) AND metadata_status NOT IN ('approved','synced','conflict','partial') AND ${editable}`).bind(status,...args));
   const usable=candidates.length===1?{...candidates[0],value:task.provider_scope?englishSupplement(candidates[0].value):candidates[0].value}:null;
   let exact=(automatic||task.require_review===0)&&usable&&verifiedCandidate(usable.value,task.reference_code)?usable:null;
   if(exact&&automatic){
-    const merged=mergeAutomaticMetadata(exact.value,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'||task.provider_scope==='saved-text'});
+    const merged=mergeAutomaticMetadata(exact.value,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'||task.provider_scope==='saved-text'||task.provider_scope==='avdanyu'});
     exact=merged?{...exact,value:merged}:null;
   }
   const requestId=crypto.randomUUID();
@@ -129,9 +147,12 @@ workerTasks.post('/metadata/:id/result',async c=>{
       attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,updated_at=?,available_at=?
       WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) AND reference_code=? AND metadata_version=? AND metadata=?
       AND panel_deleted_at=0 AND status NOT IN ('cancelled','cancel_requested')
+      AND (?<>1 OR avdanyu_lookup_hash IS NOT DISTINCT FROM ?)
+      AND (?<>1 OR (status='completed' AND metadata_status IN ('synced','partial') AND metadata_version=metadata_synced_version AND media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND metadata::jsonb->>'automatic'='true' AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)
+        AND EXISTS(SELECT 1 FROM metadata_tasks WHERE ${fence} AND require_review=0)))
       AND ((?=1 AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)) OR
         (EXISTS(SELECT 1 FROM metadata_tasks WHERE ${fence} AND require_review=0) AND ${editable}))`)
-      .bind(approved,now(),now(),...args,task.reference_code,task.metadata_version,task.metadata,Number(automatic),...args));
+      .bind(approved,now(),now(),...args,task.reference_code,task.metadata_version,task.metadata,Number(task.provider_scope==='avdanyu'),task.avdanyu_lookup_hash,Number(task.provider_scope==='avdanyu'),...args,Number(automatic),...args));
     statements.push(c.env.DB.prepare("UPDATE metadata_candidates SET status='approved' WHERE id=? AND job_id=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)")
       .bind(exact.id,task.job_id,task.job_id,approved));
     statements.push(c.env.DB.prepare(`INSERT INTO events(job_id,kind,data,dedupe,created_at)
@@ -140,8 +161,10 @@ workerTasks.post('/metadata/:id/result',async c=>{
   }
   statements.push(c.env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE id=metadata_tasks.job_id AND metadata=? AND metadata_status='approved') THEN CASE WHEN provider_scope IS NULL THEN 'approved' ELSE 'scoped_approved' END ELSE ? END,
     require_review=CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE id=metadata_tasks.job_id AND metadata=? AND metadata_status='approved') THEN 0 ELSE require_review END,
-    error=?,next_retry_at=?,lease_until=NULL,claim_hash=NULL WHERE ${fence}`)
-    .bind(approved,task.provider_scope?'scoped_'+status:status,approved,JSON.stringify(input.errors),metadataRetryAt(task.attempts,!!exact,status==='review',input.errors,now(),{savedText:task.provider_scope==='saved-text'}),...args));
+    error=?,next_retry_at=?,lease_until=NULL,claim_hash=NULL WHERE ${fence}
+    AND (?<>1 OR EXISTS(SELECT 1 FROM jobs WHERE id=metadata_tasks.job_id AND reference_code=? AND avdanyu_lookup_hash IS NOT DISTINCT FROM ? AND ((metadata_version=? AND metadata=?) OR (metadata_version=? AND metadata=?))))`)
+    .bind(approved,task.provider_scope?'scoped_'+status:status,approved,JSON.stringify(input.errors),staleContent?0:metadataRetryAt(task.attempts,!!exact,status==='review',input.errors,now(),{savedText:task.provider_scope==='saved-text'}),...args,
+      Number(task.provider_scope==='avdanyu'),task.reference_code,task.avdanyu_lookup_hash,task.metadata_version,task.metadata,task.metadata_version+1,approved));
   const result=await c.env.DB.batch(statements);
   if(!result.at(-1)?.meta.changes)throw new HTTPException(409,{message:'The metadata claim expired.'});
   await appendEvent(c.env,task.job_id,'metadata_candidates',{accepted:accepted.length,rejected:input.candidates.length-accepted.length,errors:input.errors},crypto.randomUUID());

@@ -295,3 +295,35 @@ test('saved deferral never drops malformed or oversized evidence',()=>{
     assert.equal(deferUnlinkedSupplementalCast(project,code),null);
   }
 });
+
+
+test('a supplemental English cast subset remains usable while unresolved native credits stay in evidence',()=>{
+  const incoming=candidate();incoming.patch.performers=['Verified New Person'];incoming.provenance.performers=proof;
+  incoming.projectData.presentation={language:'en',formatVersion:7,untranslatedFields:['performers']};
+  const linked={name:'Verified New Person',englishAvailable:true,originalNames:[],sources:[{provider:'avdanyu',sourceId:'credit/AUTO-001/new'}],nameProvenance:{provider:'wikidata',sourceId:'Q123',sourceUrl:'https://www.wikidata.org/wiki/Q123'}};
+  const unresolved={name:'\u65e5\u672c\u8a9e',englishAvailable:false,originalNames:['\u65e5\u672c\u8a9e'],sources:[{provider:'avdanyu',sourceId:'credit/AUTO-001/unresolved'}]};
+  incoming.projectData.cast=[linked,unresolved];
+  const usable=englishSupplement(incoming);assert.deepEqual(usable.patch.performers,['Verified New Person']);assert.equal(verifiedCandidate(usable,code),true);
+  const prior=candidate();prior.patch.performers=['Existing Person'];prior.provenance.performers=proof;prior.projectData.cast=[{name:'Existing Person',englishAvailable:true,sources:[{provider:'r18dev',sourceId:'123'}]}];
+  const merged=mergeAutomaticMetadata(usable,JSON.stringify({...prior,automatic:true}),code,{supplemental:true})!;
+  assert.deepEqual(merged.patch.performers,['Existing Person','Verified New Person']);
+  assert.equal((merged.projectData.cast as unknown[]).length,3);
+  assert.equal((merged.projectData.castSummary as {needsIdentityReview:boolean}).needsIdentityReview,true);
+  assert.ok((merged.projectData.presentation as {untranslatedFields:string[]}).untranslatedFields.includes('performers'));
+  const native=metadataCandidate.parse({...incoming,patch:{...incoming.patch,performers:['\u65e5\u672c\u8a9e']}});
+  assert.equal(englishSupplement(native).patch.performers,undefined);
+});
+
+test('supplemental English credits fill an empty list while additions beside existing people retain profile gates',()=>{
+  const value=candidate();value.patch.performers=['Source English Person'];value.provenance.performers=proof;
+  value.projectData.cast=[{name:'Source English Person',englishAvailable:true,sources:[{provider:'avdanyu',sourceId:'credit/AUTO-001/english'}]}];
+  const empty=candidate();empty.patch.performers=[];empty.provenance.performers=proof;empty.projectData.cast=[];
+  assert.deepEqual(mergeAutomaticMetadata(value,JSON.stringify({...empty,automatic:true}),code,{supplemental:true})!.patch.performers,['Source English Person']);
+  const prior=candidate();prior.patch.performers=['Existing Person'];prior.provenance.performers=proof;
+  prior.projectData.cast=[{name:'Existing Person',sources:[{provider:'r18dev',sourceId:'123'}]}];
+  const merged=mergeAutomaticMetadata(value,JSON.stringify({...prior,automatic:true}),code,{supplemental:true})!;
+  assert.deepEqual(merged.patch.performers,['Existing Person']);assert.equal((merged.projectData.cast as unknown[]).length,2);
+  assert.equal((merged.projectData.castSummary as {needsIdentityReview:boolean}).needsIdentityReview,true);
+  prior.provenance.performers={...proof,provider:'manual'};
+  assert.deepEqual(mergeAutomaticMetadata(value,JSON.stringify({...prior,automatic:true}),code,{supplemental:true})!.patch.performers,['Existing Person']);
+});

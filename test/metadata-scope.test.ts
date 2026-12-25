@@ -10,7 +10,7 @@ import {metadataScopes,metadataClaimableSql,metadataClaimableTimes} from '../src
 import type {ContextEnv,Env} from '../src/server/types';
 
 test('scope capabilities are a closed set',()=>{
-  assert.deepEqual(metadataScopes("jav321,saved-text,anything,' OR true --,jav321"),['jav321','saved-text']);
+  assert.deepEqual(metadataScopes("jav321,saved-text,avdanyu,anything,' OR true --,jav321"),['jav321','saved-text','avdanyu']);
   assert.deepEqual(metadataScopes(undefined),[]);assert.deepEqual(metadataScopes('JAV321'),[]);
 });
 

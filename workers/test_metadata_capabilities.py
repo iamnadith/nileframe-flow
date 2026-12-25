@@ -17,7 +17,7 @@ class MetadataCapabilities(unittest.TestCase):
             for path in ['/work-state','/claim','/metadata/claim','/metadata/id/result']:
                 with patch.object(runner,'json_request',return_value={}) as request:
                     worker.api(path)
-                    self.assertEqual(request.call_args.kwargs['headers'],{'X-Flow-Metadata-Scopes':'jav321,saved-text'})
+                    self.assertEqual(request.call_args.kwargs['headers'],{'X-Flow-Metadata-Scopes':'jav321,saved-text,avdanyu'})
                     self.assertEqual(request.call_args.kwargs['expected_origin'],'https://flow.example.test')
             job={'generation':1}
             with patch.object(worker,'destination',return_value={'url':'https://panel.example.test','token':'secret','installationId':'fixture'}),patch.object(runner,'json_request',return_value={}) as request:

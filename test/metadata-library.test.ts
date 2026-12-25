@@ -268,6 +268,17 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     detail=await get('/library/movies/FIELDS-001');assert.equal(detail.movie.projectData.durationMinutes,123);
     assert.equal(detail.assets[0].jobId,entry.id);assert.equal(detail.assets[0].assetId,entry.asset);assert.equal(detail.assets[0].uploadId,entry.upload);
   });
+  await t.test('AVDanyu cast evidence survives indexing with exact trusted source links',async()=>{
+    const proof={provider:'avdanyu',referenceCode:'CREDIT-001',sourceUrl:'https://avdanyuwiki.com/fixture-credit/',fetchedAt:'2026-12-21T00:00:00Z'};
+    const person={name:'Fixture Credited Person',originalNames:['Native Credit'],englishAvailable:true,sources:[{...proof,sourceId:'credit/CREDIT-001/0123456789abcdef01234567'}]};
+    const entry=await job('CREDIT-001',{automatic:true,patch:{title:'Fixture release',referenceCode:'CREDIT-001',performers:[person.name]},provenance:{performers:proof},projectData:{cast:[person],unidentifiedCastCredits:[{gender:'female',marker:'Unknown',provenance:proof}],entities:[{kind:'performer',provider:'avdanyu',sourceId:'credit/CREDIT-001/0123456789abcdef01234567',name:person.name,sourceUrl:proof.sourceUrl}]}});
+    await indexMetadata(env,entry.id);
+    const detail=await get('/library/movies/CREDIT-001');
+    assert.equal(detail.movie.projectData.cast[0].sources[0].provider,'avdanyu');
+    assert.equal(detail.movie.projectData.unidentifiedCastCredits[0].marker,'Unknown');
+    assert.equal(detail.movie.projectData.cast[0].sources[0].sourceUrl,proof.sourceUrl);
+    assert.equal(detail.entities.filter((entity:Record<string,unknown>)=>entity.provider==='avdanyu').length,1);
+  });
   await t.test('full cast, individual language gaps and safe name evidence survive the library projection',async()=>{
     const source={provider:'javdb',referenceCode:'CAST-001',sourceUrl:'https://javdb.com/v/cast-fixture',fetchedAt:'2026-12-21T00:00:00Z'};
     const cast=Array.from({length:128},(_,index)=>({name:index===127?'\u4f50\u85e4\u592a\u90ce':'Actor Number '+index,originalNames:['Original '+index],aliases:['Alias '+index],englishAvailable:true,

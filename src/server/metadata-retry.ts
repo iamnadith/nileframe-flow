@@ -17,7 +17,7 @@ export function hasDeferredMetadata(saved:string){
 export async function scheduleDeferredMetadata(env:Env){
   if(await env.DB.prepare('SELECT auto_fetch_new FROM metadata_preferences WHERE id=1').first<number>('auto_fetch_new')!==1)return;
   const rows=await env.DB.prepare(`SELECT t.id,t.job_id,t.attempts,t.created_at,t.next_retry_at,t.provider_scope,j.metadata,j.metadata_version,j.reference_code FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
-    WHERE t.status IN ('approved','scoped_approved') AND (t.next_retry_at>0 OR t.attempts<?) AND j.metadata_status IN ('partial','synced','approved') AND j.panel_deleted_at=0
+    WHERE t.status IN ('approved','scoped_approved') AND t.provider_scope IS DISTINCT FROM 'avdanyu' AND (t.next_retry_at>0 OR t.attempts<?) AND j.metadata_status IN ('partial','synced','approved') AND j.panel_deleted_at=0
       AND j.status NOT IN ('cancelled','cancel_requested','paused','pause_requested')
       AND (t.next_retry_at>0 OR j.metadata LIKE '%"translationPending"%' OR j.metadata LIKE '%"englishAvailable"%'
         OR j.metadata LIKE '%**%' OR j.metadata LIKE '%●●%' OR j.metadata LIKE '%■■%'

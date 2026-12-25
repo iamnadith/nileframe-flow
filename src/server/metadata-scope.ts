@@ -3,7 +3,7 @@
 export const metadataScopeHeader='X-Flow-Metadata-Scopes';
 export function metadataScopes(header:string|undefined):string[]{
   const advertised=new Set((header??'').split(',').map(value=>value.trim()));
-  return ['jav321','saved-text'].filter(value=>advertised.has(value));
+  return ['jav321','saved-text','avdanyu'].filter(value=>advertised.has(value));
 }
 export function metadataClaimableSql(header:string|undefined,alias='t'){
   const scopes=metadataScopes(header).map(value=>"'"+value+"'").join(',');
