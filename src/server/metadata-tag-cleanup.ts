@@ -39,7 +39,7 @@ export async function reconcileTechnicalTags(env:Env,limit=5){
   const rows=(await env.DB.prepare(`SELECT j.id,j.reference_code,j.metadata,j.metadata_version FROM jobs j
     WHERE j.panel_deleted_at=0 AND j.media_id IS NOT NULL AND j.metadata_version>0
       AND j.metadata_status IN ('approved','synced','partial') AND j.status NOT IN ('cancelled','cancel_requested','paused','pause_requested')
-      AND NOT EXISTS(SELECT 1 FROM metadata_tasks t WHERE t.job_id=j.id AND t.status IN ('running','queued','review'))
+      AND NOT EXISTS(SELECT 1 FROM metadata_tasks t WHERE t.job_id=j.id AND t.status IN ('running','queued','scoped_running','scoped_queued','review','scoped_review'))
     ORDER BY j.metadata_tag_checked_at,j.id LIMIT ?`).bind(size).all<{id:string;reference_code:string;metadata:string;metadata_version:number}>()).results;
   let changed=0;
   for(const row of rows){
@@ -56,9 +56,9 @@ export async function reconcileTechnicalTags(env:Env,limit=5){
         WHERE id=? AND metadata=? AND metadata_version=? AND reference_code=? AND panel_deleted_at=0 AND media_id IS NOT NULL
         AND metadata_status IN ('approved','synced','partial') AND status NOT IN ('cancelled','cancel_requested','paused','pause_requested')
         AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)
-        AND NOT EXISTS(SELECT 1 FROM metadata_tasks t WHERE t.job_id=jobs.id AND t.status IN ('running','queued','review'))`)
+        AND NOT EXISTS(SELECT 1 FROM metadata_tasks t WHERE t.job_id=jobs.id AND t.status IN ('running','queued','scoped_running','scoped_queued','review','scoped_review'))`)
         .bind(metadata,now(),now(),row.id,row.metadata,row.metadata_version,row.reference_code),
-      env.DB.prepare(`UPDATE metadata_tasks SET require_review=0 WHERE job_id=? AND status='approved'
+      env.DB.prepare(`UPDATE metadata_tasks SET require_review=0 WHERE job_id=? AND status IN ('approved','scoped_approved')
         AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)`).bind(row.id,row.id,metadata),
       env.DB.prepare(`INSERT INTO events(job_id,kind,data,dedupe,created_at) SELECT id,'metadata_tags_cleaned',?,?,? FROM jobs WHERE id=? AND metadata=? ON CONFLICT(dedupe) DO NOTHING`)
         .bind(JSON.stringify({requestId,referenceCode:row.reference_code}),'tag-cleanup:'+requestId,now(),row.id,metadata),

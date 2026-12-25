@@ -1313,6 +1313,12 @@ def text_identity_protection(hints):
     return output
 
 
+class TranslationValidationError(ValueError):
+    def __init__(self,reason):
+        self.reason=reason if reason in {'placeholder_mismatch','non_English','empty','field_limit','input_limit'} else 'validation'
+        super().__init__('TranslationValidationFailed:'+self.reason)
+
+
 def translate_source_text(code,value,cast):
     source=source_text(value);protected=source;tokens={}
     for person in cast:
@@ -1335,22 +1341,24 @@ def translate_source_text(code,value,cast):
             if boundary>=end//2:end=boundary+1
             for match in re.finditer(r'NFPROTECTEDNAME\d{4}',remaining):
                 if match.start()<end<match.end():end=match.start();break
-        if end<=0:raise ValueError('Translation chunk could not be safely bounded')
+        if end<=0:raise TranslationValidationError('input_limit')
         chunks.append(remaining[:end]);remaining=remaining[end:]
-    if not chunks or len(chunks)>12:raise ValueError('Translation input exceeds the field budget')
+    if not chunks or len(chunks)>12:raise TranslationValidationError('input_limit')
     output=[]
     for chunk in chunks:
         url='https://api.mymemory.translated.net/get?'+urllib.parse.urlencode({'q':chunk,'langpair':'ja|en'})
         data=public_html(url,allowed_hosts={'api.mymemory.translated.net'},as_json=True,timeout=8)
         if not isinstance(data,dict) or data.get('responseStatus')!=200 or data.get('quotaFinished'):raise ValueError('Translation service unavailable or limited')
         text=data.get('responseData',{}).get('translatedText')
-        if not isinstance(text,str) or not text.strip() or not latin_text(text):raise ValueError('Translation did not return English')
+        if not isinstance(text,str) or not text.strip():raise TranslationValidationError('empty')
+        if not latin_text(text):raise TranslationValidationError('non_English')
         output.append(source_text(text))
     english=' '.join(output)
     for token,name in tokens.items():
-        if english.count(token)!=protected.count(token):raise ValueError('Translation changed a protected performer identity')
+        if english.count(token)!=protected.count(token):raise TranslationValidationError('placeholder_mismatch')
         english=english.replace(token,name)
-    if re.search(r'NFPROTECTEDNAME\d+',english) or not latin_text(english):raise ValueError('Translation contains unresolved identities')
+    if re.search(r'NFPROTECTEDNAME\d+',english):raise TranslationValidationError('placeholder_mismatch')
+    if not latin_text(english):raise TranslationValidationError('non_English')
     result={'text':english,'engine':'mymemory','sourceHash':source_hash,'sourceLanguage':'ja','targetLanguage':'en',
             'sourceUrl':'https://api.mymemory.translated.net/get','fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z'),'reviewed':False}
     if len(_translation_cache)>=128:_translation_cache.pop(next(iter(_translation_cache)))
@@ -1501,13 +1509,14 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
             if not proof:continue
             try:
                 translation=translate_source_text(code,native,cast+(protected_cast or []))
-                if len(translation['text'].encode('utf-16-le'))//2>(255 if field=='title' else 1000):raise ValueError('English text exceeds the panel field limit')
+                if len(translation['text'].encode('utf-16-le'))//2>(255 if field=='title' else 1000):raise TranslationValidationError('field_limit')
                 patch[field]=translation['text'];provenance[field]=proof;translated.add(field);untranslated.discard(field)
                 extras.setdefault('translations',{})[field]=translation
             except Exception as error:
                 extras.setdefault('translationPending',[]).append(field)
                 reason=('HTTP '+str(error.code)) if isinstance(error,urllib.error.HTTPError) else type(error).__name__
-                if isinstance(error,ValueError):reason='TranslationServiceUnavailable' if str(error)=='Translation service unavailable or limited' else 'TranslationValidationFailed'
+                if isinstance(error,TranslationValidationError):reason='TranslationValidationFailed:'+error.reason
+                elif isinstance(error,ValueError):reason='TranslationServiceUnavailable' if str(error)=='Translation service unavailable or limited' else 'TranslationValidationFailed'
                 extras.setdefault('translationErrors',[]).append({'field':field,'error':reason})
                 notes.append('English '+field+' is pending; the translation service was unavailable, limited, or could not preserve the source safely.')
     # Originals remain in the audit graph. Only English source/translated
@@ -1838,7 +1847,7 @@ class Worker:
             if timeout <= 0:
                 raise TimeoutError('Control API recovery deadline expired')
         try:
-            return json_request(self.origin + '/api/worker' + path, self.token, data, expected_origin=self.origin, timeout=timeout)
+            return json_request(self.origin + '/api/worker' + path, self.token, data, headers={'X-Flow-Metadata-Scopes':'jav321,saved-text'},expected_origin=self.origin, timeout=timeout)
         except RemoteError as error:
             error.operation=error.operation or operation
             raise

@@ -65,7 +65,7 @@ test('automatic metadata promotion uses current exact verified candidates with i
   const api=new Hono<ContextEnv>();api.use('*',async(c,next)=>{c.set('account','account');c.set('workerRun',null);await next();});api.route('/',workerTasks);api.route('/',metadataRoutes);
   const token='a'.repeat(43),hash=await digest(token);
   async function fixture(metadata:unknown={},version=0,status='running'){
-    await db.prepare("UPDATE metadata_tasks SET status='approved'").run();
+    await db.prepare("UPDATE metadata_tasks SET status=CASE WHEN provider_scope IS NULL THEN 'approved' ELSE 'scoped_approved' END").run();
     await db.prepare('UPDATE metadata_preferences SET auto_fetch_new=1 WHERE id=1').run();
     const id=crypto.randomUUID(),taskId=crypto.randomUUID(),created=now()-60;
     await db.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,status,stage,media_id,object_key,sha256,metadata_revision,metadata_synced_version,metadata_version,metadata,available_at,created_at,updated_at)
@@ -76,7 +76,7 @@ test('automatic metadata promotion uses current exact verified candidates with i
     return {id,taskId,created};
   }
   async function result(f:{taskId:string},values:unknown[],currentEnv=env){
-    const response=await api.request('/metadata/'+f.taskId+'/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({claimToken:token,candidates:values})},currentEnv);
+    const response=await api.request('/metadata/'+f.taskId+'/result',{method:'POST',headers:{'Content-Type':'application/json','X-Flow-Metadata-Scopes':'jav321,saved-text'},body:JSON.stringify({claimToken:token,candidates:values})},currentEnv);
     const text=await response.text();assert.equal(response.status,200,text);return JSON.parse(text);
   }
   async function read(id:string){const row=await db.prepare('SELECT * FROM jobs WHERE id=?').bind(id).first<{metadata:string;metadata_version:number;media_id:string;object_key:string;metadata_revision:number}>();assert.ok(row);return {...row,metadata:JSON.parse(row.metadata)};}
@@ -87,39 +87,48 @@ test('automatic metadata promotion uses current exact verified candidates with i
   await t.test('saved-text claims carry exact source evidence and retain an existing title on sync preparation',async()=>{
     const previous=candidate('Existing title');
     const f=await fixture({...previous,automatic:true,projectData:{...previous.projectData,textSources:[{field:'semanticDescription',sourceField:'semanticDescription',language:'ja',value:'\u3053\u308c\u306f\u8aac\u660e\u3067\u3059',provider:'libredmm',referenceCode:code,sourceUrl:'https://www.libredmm.com/api/v1/movies/AUTO-001',fetchedAt:'2026-01-01T00:00:00.000Z'}]}},1,'queued');
-    await db.prepare("UPDATE metadata_tasks SET provider_scope='saved-text' WHERE id=?").bind(f.taskId).run();
-    const claimed=await api.request('/metadata/claim',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'},env);
+    await db.prepare("UPDATE metadata_tasks SET provider_scope='saved-text',status='scoped_queued' WHERE id=?").bind(f.taskId).run();
+    const claimed=await api.request('/metadata/claim',{method:'POST',headers:{'Content-Type':'application/json','X-Flow-Metadata-Scopes':'jav321,saved-text'},body:'{}'},env);
     assert.equal(claimed.status,200);const {task}=await claimed.json();assert.equal(task.id,f.taskId);
     assert.deepEqual(task.lookupProviders,['saved-text']);assert.equal(task.textHints.length,1);assert.equal(task.textHints[0].referenceCode,code);
     const value=candidate('Different title');value.patch.semanticDescription='Recovered English synopsis';value.provenance.semanticDescription=proof;
-    const applied=await api.request('/metadata/'+f.taskId+'/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({claimToken:task.claimToken,candidates:[value]})},env);
+    const applied=await api.request('/metadata/'+f.taskId+'/result',{method:'POST',headers:{'Content-Type':'application/json','X-Flow-Metadata-Scopes':'jav321,saved-text'},body:JSON.stringify({claimToken:task.claimToken,candidates:[value]})},env);
     assert.equal(applied.status,200);assert.equal((await applied.json()).autoApproved,true);
     const job=await read(f.id);assert.equal(job.metadata.patch.title,'Existing title');assert.equal(job.metadata.patch.semanticDescription,'Recovered English synopsis');
   });
   await t.test('explicit Fetch expands queued provider scope once and never hijacks a running lookup',async()=>{
     const f=await fixture({},0,'queued');
-    await db.prepare("UPDATE metadata_tasks SET provider_scope='jav321',attempts=2 WHERE id=?").bind(f.taskId).run();
-    const fetch=()=>api.request('/jobs/'+f.id+'/metadata/enrich',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'},env);
+    await db.prepare("UPDATE metadata_tasks SET provider_scope='jav321',status='scoped_queued',attempts=2 WHERE id=?").bind(f.taskId).run();
+    const fetch=()=>api.request('/jobs/'+f.id+'/metadata/enrich',{method:'POST',headers:{'Content-Type':'application/json','X-Flow-Metadata-Scopes':'jav321,saved-text'},body:'{}'},env);
     assert.equal((await fetch()).status,200);
     assert.equal(await db.prepare('SELECT provider_scope FROM metadata_tasks WHERE id=?').bind(f.taskId).first('provider_scope'),null);
     assert.equal(await db.prepare('SELECT attempts FROM metadata_tasks WHERE id=?').bind(f.taskId).first('attempts'),0);
     assert.equal((await (await fetch()).json()).alreadyQueued,true);
-    await db.prepare("UPDATE metadata_tasks SET provider_scope='jav321',status='running',lease_until=? WHERE id=?").bind(now()+3600,f.taskId).run();
+    await db.prepare("UPDATE metadata_tasks SET provider_scope='jav321',status='scoped_running',lease_until=? WHERE id=?").bind(now()+3600,f.taskId).run();
     assert.equal((await (await fetch()).json()).alreadyQueued,true);
     assert.equal(await db.prepare('SELECT provider_scope FROM metadata_tasks WHERE id=?').bind(f.taskId).first('provider_scope'),'jav321');
   });
   await t.test('durable provider scope supplements a saved record without replacing its title',async()=>{
     const previous=candidate('Existing published title'),f=await fixture({...previous,automatic:true},2);
-    await db.prepare("UPDATE metadata_tasks SET provider_scope='jav321' WHERE id=?").bind(f.taskId).run();
+    await db.prepare("UPDATE metadata_tasks SET provider_scope='jav321',status='scoped_running' WHERE id=?").bind(f.taskId).run();
     const incoming=candidate('Different source title');incoming.patch.studio='Additional verified studio';
     incoming.provenance.studio=proof;
     assert.equal((await result(f,[incoming])).autoApproved,true);
     const saved=await read(f.id);assert.equal(saved.metadata.patch.title,'Existing published title');
     assert.equal(saved.metadata.patch.studio,'Additional verified studio');
   });
+  await t.test('manual Apply settles an automatic scoped review without repeated review state',async()=>{
+    const f=await fixture({},0,'review');
+    await db.prepare("UPDATE metadata_tasks SET provider_scope='jav321',status='scoped_review',require_review=0 WHERE id=?").bind(f.taskId).run();
+    const applied=await api.request('/jobs/'+f.id+'/metadata/approve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({expectedVersion:0,patch:{referenceCode:code,title:'Reviewed title'}})},env);
+    assert.equal(applied.status,200,await applied.text());
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE id=?').bind(f.taskId).first('status'),'scoped_approved');
+    const current=await api.request('/jobs/'+f.id+'/metadata',{},env);assert.equal((await current.json()).task.status,'approved');
+    assert.deepEqual(await reconcileAutomaticMetadata(env),{reviewed:0,approved:0});
+  });
   await t.test('expanded provider warnings do not reject a matching verified result',async()=>{
     const f=await fixture(),errors=Array.from({length:11},(_,i)=>({provider:'provider-'+i,error:'Provider request failed (HTTP 403).'}));
-    const response=await api.request('/metadata/'+f.taskId+'/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({claimToken:token,candidates:[candidate()],errors})},env);
+    const response=await api.request('/metadata/'+f.taskId+'/result',{method:'POST',headers:{'Content-Type':'application/json','X-Flow-Metadata-Scopes':'jav321,saved-text'},body:JSON.stringify({claimToken:token,candidates:[candidate()],errors})},env);
     assert.equal(response.status,200);assert.equal((await response.json()).autoApproved,true);
     const stored=await db.prepare('SELECT error FROM metadata_tasks WHERE id=?').bind(f.taskId).first<string>('error');
     assert.equal(JSON.parse(stored!).length,11);
@@ -178,7 +187,7 @@ test('automatic metadata promotion uses current exact verified candidates with i
   await t.test('concurrent manual approval and reconciliation serialize without losing the winning edit',async()=>{
     const f=await fixture({},0,'review');await save(f,candidate());
     const [automatic,manual]=await Promise.all([reconcileAutomaticMetadata(env),api.request('/jobs/'+f.id+'/metadata/approve',{
-      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({expectedVersion:0,patch:{title:'Concurrent authored title'}}),
+      method:'POST',headers:{'Content-Type':'application/json','X-Flow-Metadata-Scopes':'jav321,saved-text'},body:JSON.stringify({expectedVersion:0,patch:{title:'Concurrent authored title'}}),
     },env)]);
     const text=await manual.text();assert.ok([200,409].includes(manual.status),text);
     const job=await read(f.id);assert.equal(job.metadata_version,1);

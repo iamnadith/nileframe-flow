@@ -26,9 +26,9 @@ test('saved text starts one bounded generation per source digest and preserves s
   const id=await fixture(),paused=await fixture('paused'),running=await fixture('completed','running'),review=await fixture('completed','review');
   const counts=await Promise.all([queueSavedTextRecovery(env,50),queueSavedTextRecovery(env,50)]);
   assert.equal(counts.reduce((a,b)=>a+b,0),1);
-  assert.deepEqual(await db.prepare('SELECT status,attempts,provider_scope FROM metadata_tasks WHERE job_id=?').bind(id).first(),{status:'queued',attempts:0,provider_scope:'saved-text'});
+  assert.deepEqual(await db.prepare('SELECT status,attempts,provider_scope FROM metadata_tasks WHERE job_id=?').bind(id).first(),{status:'scoped_queued',attempts:0,provider_scope:'saved-text'});
   for(const other of [paused,running,review])assert.equal(await db.prepare('SELECT provider_scope FROM metadata_tasks WHERE job_id=?').bind(other).first('provider_scope'),null);
-  await db.prepare("UPDATE metadata_tasks SET status='lookup_failed',attempts=3 WHERE job_id=?").bind(id).run();
+  await db.prepare("UPDATE metadata_tasks SET status='scoped_lookup_failed',attempts=3 WHERE job_id=?").bind(id).run();
   assert.equal(await queueSavedTextRecovery(env,50),0,'An exhausted digest cannot renew its retry budget.');
   await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(saved('\u65b0\u3057\u3044\u8aac\u660e\u3067\u3059'),id).run();
   await db.prepare('UPDATE metadata_preferences SET auto_fetch_new=0 WHERE id=1').run();

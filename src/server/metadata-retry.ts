@@ -16,17 +16,17 @@ export function hasDeferredMetadata(saved:string){
 // Existing attempts are retained. Three attempts and hourly spacing bound work.
 export async function scheduleDeferredMetadata(env:Env){
   if(await env.DB.prepare('SELECT auto_fetch_new FROM metadata_preferences WHERE id=1').first<number>('auto_fetch_new')!==1)return;
-  const rows=await env.DB.prepare(`SELECT t.id,t.job_id,t.attempts,t.created_at,t.next_retry_at,j.metadata,j.metadata_version,j.reference_code FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
-    WHERE t.status='approved' AND (t.next_retry_at>0 OR t.attempts<?) AND j.metadata_status IN ('partial','synced','approved') AND j.panel_deleted_at=0
+  const rows=await env.DB.prepare(`SELECT t.id,t.job_id,t.attempts,t.created_at,t.next_retry_at,t.provider_scope,j.metadata,j.metadata_version,j.reference_code FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
+    WHERE t.status IN ('approved','scoped_approved') AND (t.next_retry_at>0 OR t.attempts<?) AND j.metadata_status IN ('partial','synced','approved') AND j.panel_deleted_at=0
       AND j.status NOT IN ('cancelled','cancel_requested','paused','pause_requested')
       AND (t.next_retry_at>0 OR j.metadata LIKE '%"translationPending"%' OR j.metadata LIKE '%"englishAvailable"%'
         OR j.metadata LIKE '%**%' OR j.metadata LIKE '%●●%' OR j.metadata LIKE '%■■%'
         OR lower(j.metadata) LIKE '%[censored]%' OR lower(j.metadata) LIKE '%[redacted]%')
     ORDER BY CASE WHEN t.next_retry_at>0 AND t.next_retry_at<=? THEN 0 ELSE 1 END,t.auto_checked_at,t.created_at,t.id LIMIT 50`).bind(metadataRetryLimit,now()).all<{
-      id:string;job_id:string;attempts:number;created_at:number;next_retry_at:number;metadata:string;metadata_version:number;reference_code:string;
+      id:string;job_id:string;provider_scope:string|null;attempts:number;created_at:number;next_retry_at:number;metadata:string;metadata_version:number;reference_code:string;
     }>();
   for(const row of rows.results){
-    const checked=await env.DB.prepare(`UPDATE metadata_tasks SET auto_checked_at=? WHERE id=? AND status='approved' AND created_at=? AND attempts=? AND next_retry_at=?
+    const checked=await env.DB.prepare(`UPDATE metadata_tasks SET auto_checked_at=? WHERE id=? AND status IN ('approved','scoped_approved') AND created_at=? AND attempts=? AND next_retry_at=?
       AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)`)
       .bind(now(),row.id,row.created_at,row.attempts,row.next_retry_at).run();
     if(!checked.meta.changes)continue;
@@ -40,11 +40,11 @@ export async function scheduleDeferredMetadata(env:Env){
       env.DB.prepare(`UPDATE metadata_tasks SET next_retry_at=?,status=?,require_review=CASE WHEN ?=1 THEN 0 ELSE require_review END,
         claim_hash=CASE WHEN ?=1 THEN NULL ELSE claim_hash END,account_id=CASE WHEN ?=1 THEN NULL ELSE account_id END,
         lease_until=CASE WHEN ?=1 THEN NULL ELSE lease_until END
-        WHERE id=? AND job_id=? AND status='approved' AND attempts=? AND created_at=? AND next_retry_at=?
+        WHERE id=? AND job_id=? AND status IN ('approved','scoped_approved') AND attempts=? AND created_at=? AND next_retry_at=?
         AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)
         AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=metadata_tasks.job_id AND j.metadata=? AND j.metadata_version=? AND j.reference_code=?
           AND j.metadata_status IN ('partial','synced','approved') AND j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested','paused','pause_requested'))`)
-        .bind(retryAt,due?'queued':'approved',Number(due),Number(due),Number(due),Number(due),row.id,row.job_id,row.attempts,row.created_at,row.next_retry_at,
+        .bind(retryAt,due?(row.provider_scope?'scoped_queued':'queued'):(row.provider_scope?'scoped_approved':'approved'),Number(due),Number(due),Number(due),Number(due),row.id,row.job_id,row.attempts,row.created_at,row.next_retry_at,
           row.metadata,row.metadata_version,row.reference_code),
     ]);
   }

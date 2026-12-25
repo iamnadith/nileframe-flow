@@ -39,13 +39,14 @@ test('workspace reset authenticates, refuses concurrent work and clears only its
     for(const seed of [
       "INSERT INTO dispatches(id,account_id,state,created_at,updated_at) VALUES('d','a','dispatched',0,0)",
       "UPDATE jobs SET status='manual_upload' WHERE id='j'",
+      "INSERT INTO metadata_tasks(id,job_id,status,provider_scope,lease_until,created_at) VALUES('scoped-task','j','scoped_running','jav321',extract(epoch FROM now())::bigint+100,0)",
       "INSERT INTO flow_operations VALUES('pending-callback',extract(epoch FROM now())::bigint+100)",
     ]){
       await sql.unsafe(seed);await sql`DELETE FROM flow_login_limit`;
       const response=await call('/settings/reset',request());assert.equal(response.status,409,await response.text());
       assert.equal(Number((await sql`SELECT count(*) AS n FROM jobs`)[0].n),1);
       assert.equal(Number((await sql`SELECT count(*) AS n FROM library_movies`)[0].n),1);
-      await sql`DELETE FROM dispatches`;await sql`DELETE FROM flow_operations`;await sql`UPDATE jobs SET status='queued'`;
+      await sql`DELETE FROM dispatches`;await sql`DELETE FROM flow_operations`;await sql`DELETE FROM metadata_tasks`;await sql`UPDATE jobs SET status='queued'`;
     }
   });
   await t.test('workspace clear preserves login, connections, accounts and mappings',async()=>{

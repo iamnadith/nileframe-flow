@@ -467,7 +467,7 @@ if(process.argv.includes('--test-build')){
   await scenario('Opt-out review and automatic exact-code metadata sync preserve registered media',async()=>{
     await expect(await flowCall('/metadata/preferences',{autoFetchNew:false},'PUT'),200);
     await expect(await flowCall('/jobs/'+job.id+'/metadata/enrich',{}),200);
-    const workerCall=(path,data)=>fetch(flowOrigin+'/api/worker'+path,{method:'POST',headers:{authorization:'Bearer '+workerToken,'Content-Type':'application/json'},body:JSON.stringify(data)});
+    const workerCall=(path,data)=>fetch(flowOrigin+'/api/worker'+path,{method:'POST',headers:{authorization:'Bearer '+workerToken,'Content-Type':'application/json','X-Flow-Metadata-Scopes':'jav321,saved-text'},body:JSON.stringify(data)});
     const {task}=await expect(await workerCall('/metadata/claim',{}),200);
     assert.equal(task.jobId,job.id);
     const credits=Array.from({length:128},(_,index)=>index===0?'Verified sample performer':index===127?'例示出演者':'Verified sample performer '+(index+1));
@@ -534,7 +534,7 @@ if(process.argv.includes('--test-build')){
     assert.equal(Number(cleaned.job.metadata_version),Number(automaticallySynced.job.metadata_version)+1);
     assert.deepEqual((await panel.db.query('SELECT tags FROM media WHERE id=$1',[job.media_id])).rows[0].tags,['Drama']);
     assert.equal(puts,before);
-    await flow.db.query("UPDATE metadata_tasks SET provider_scope='jav321',status='queued',attempts=0,claim_hash=NULL,lease_until=NULL,created_at=extract(epoch FROM now())::bigint WHERE job_id=$1",[job.id]);
+    await flow.db.query("UPDATE metadata_tasks SET provider_scope='jav321',status='scoped_queued',attempts=0,claim_hash=NULL,lease_until=NULL,created_at=extract(epoch FROM now())::bigint WHERE job_id=$1",[job.id]);
     const scoped=(await expect(await workerCall('/metadata/claim',{}),200)).task;
     assert.equal(scoped.jobId,job.id);assert.deepEqual(scoped.lookupProviders,['jav321']);
     const supplementalPatch={referenceCode:'SAMPLE-001',title:'Other provider title',tags:['Drama']};

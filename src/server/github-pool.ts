@@ -171,7 +171,7 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
         (status='running' AND (lease_until>=? OR attempts<max_attempts))) AND ${workerTransferDue}) AS files,
       EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
         WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
-        AND t.next_retry_at<=? AND (t.status='queued' OR t.status='running' AND t.lease_until<?)) OR
+        AND t.next_retry_at<=? AND (t.status IN ('queued','scoped_queued') OR t.status IN ('running','scoped_running') AND t.lease_until<?)) OR
       EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS auxiliary`)
       .bind(now(),now()+90,now(),now(),now(),now(),now()).first<{files:number;auxiliary:boolean}>():null;
     // Metadata for a transfer belongs to that file's existing worker demand.

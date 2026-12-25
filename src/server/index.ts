@@ -1,3 +1,4 @@
+import {metadataScopeHeader,metadataClaimableSql,metadataClaimableTimes,metadataPublicStatusSql} from './metadata-scope';
 import {workerTransferDue} from './jobs';
 import { Hono } from 'hono';
 import { currentSession, operator } from './operator';
@@ -123,7 +124,7 @@ app.get('/api/overview',async c=>{
 });
 app.get('/api/jobs',async c=>{
   const cursor=Number(c.req.query('before')??Number.MAX_SAFE_INTEGER); if(!Number.isSafeInteger(cursor)) throw new HTTPException(400,{message:'Invalid cursor.'});
-  return c.json({jobs:(await c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,t.status AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE j.panel_deleted_at=0 ${c.req.query('scope')==='metadata'?"AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed')":''} AND j.created_at<=? ORDER BY j.created_at DESC,j.id LIMIT 100`).bind(cursor).all()).results});
+  return c.json({jobs:(await c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,${metadataPublicStatusSql('t.status')} AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE j.panel_deleted_at=0 ${c.req.query('scope')==='metadata'?"AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed')":''} AND j.created_at<=? ORDER BY j.created_at DESC,j.id LIMIT 100`).bind(cursor).all()).results});
 });
 app.post('/api/jobs',async c=>{ const job=await createJob(c.env,jobInput.parse(await boundedJson(c.req.raw))); return c.json({job},201); });
 app.get('/api/jobs/:id',async c=>{
@@ -193,9 +194,9 @@ app.get('/api/worker/work-state',async c=>{
     EXISTS(SELECT 1 FROM jobs WHERE ${workerTransferDue} AND ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
     EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
       WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
-      AND t.next_retry_at<=? AND (t.status='queued' OR t.status='running' AND t.lease_until<?)) OR
+      AND t.next_retry_at<=? AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))}) OR
     EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready`)
-    .bind(now(),now()+90,now(),now(),now(),now(),now()).first<{ready:boolean}>();return c.json({hasWork:!!ready?.ready,purpose:'transfer'});
+    .bind(now(),now()+90,now(),now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now()),now(),now()).first<{ready:boolean}>();return c.json({hasWork:!!ready?.ready,purpose:'transfer'});
 });
 app.post('/api/worker/retire',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
@@ -206,10 +207,10 @@ app.post('/api/worker/retire',async c=>{
       claim_hash=NULL,lease_until=NULL,available_at=?,updated_at=? WHERE account_id=? AND worker_id=? AND status IN ('running','pause_requested','cancel_requested') RETURNING id,generation)
       INSERT INTO events(job_id,kind,data,dedupe,created_at) SELECT id,'runner_retired',json_build_object('runId',?::text,'generation',generation)::text,?||id,? FROM released ON CONFLICT(dedupe) DO NOTHING`)
       .bind(now(),now(),c.get('account'),run,run,'retire:'+run+':',now()),
-    c.env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN attempts>=${metadataRetryLimit} THEN 'lookup_failed' ELSE 'queued' END,
+    c.env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN attempts>=${metadataRetryLimit} THEN CASE WHEN provider_scope IS NULL THEN 'lookup_failed' ELSE 'scoped_lookup_failed' END WHEN provider_scope IS NOT NULL THEN 'scoped_queued' ELSE 'queued' END,
       claim_hash=NULL,lease_until=NULL,account_id=NULL,run_id=NULL,next_retry_at=0,
       error=CASE WHEN attempts>=${metadataRetryLimit} THEN '[{"provider":"flow","error":"The metadata runner stopped repeatedly. Request a fresh lookup."}]' ELSE error END
-      WHERE account_id=? AND run_id=? AND status='running'`).bind(c.get('account'),run),
+      WHERE account_id=? AND run_id=? AND status IN ('running','scoped_running')`).bind(c.get('account'),run),
     c.env.DB.prepare(`UPDATE source_pages SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,
       claim_hash=NULL,lease_until=NULL,account_id=NULL,run_id=NULL,error=CASE WHEN attempts>=3 THEN 'The browsing runner stopped before returning this page. Reload to retry.' ELSE error END
       WHERE account_id=? AND run_id=? AND status='running'`).bind(c.get('account'),run),
@@ -230,8 +231,8 @@ app.post('/api/worker/claim',async c=>{
     (SELECT min(available_at) FROM jobs WHERE ${workerTransferDue} AND status='queued' AND stage='processing' AND attempts<max_attempts AND available_at>? AND available_at<=?) AS "nextWakeAt",
     EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
       WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
-      AND t.next_retry_at<=? AND (t.status='queued' OR t.status='running' AND t.lease_until<?)) OR EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS "hasAuxiliary"`)
-    .bind(now(),now()+90,now(),now(),now(),now()).first<{nextWakeAt:number|null;hasAuxiliary:boolean}>();
+      AND t.next_retry_at<=? AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))}) OR EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS "hasAuxiliary"`)
+    .bind(now(),now()+90,now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now()),now(),now()).first<{nextWakeAt:number|null;hasAuxiliary:boolean}>();
   return c.json({job:null,...pending});
 });
 app.post('/api/worker/jobs/:id/heartbeat',async c=>{

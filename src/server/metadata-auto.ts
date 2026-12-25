@@ -11,7 +11,7 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
   const count=Math.max(0,Math.min(50,Math.trunc(limit)));
   if(!count||!Number.isFinite(count))return {reviewed:0,approved:0};
   const tasks=(await env.DB.prepare(`SELECT t.id AS task_id,t.created_at AS task_created_at,t.provider_scope,j.id AS job_id,j.reference_code,j.metadata,j.metadata_version
-    FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.status='review' AND j.panel_deleted_at=0
+    FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.status IN ('review','scoped_review') AND j.panel_deleted_at=0
     AND j.status NOT IN ('cancelled','cancel_requested')
     AND EXISTS(SELECT 1 FROM metadata_candidates c WHERE c.job_id=j.id AND c.status='review' AND c.created_at>=t.created_at)
     ORDER BY t.auto_checked_at,t.created_at DESC,t.id LIMIT ?`).bind(count).all<{
@@ -21,7 +21,7 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
   for(const task of tasks){
     // Failed verification still advances the bounded scan, so a newer set of
     // ambiguous candidates cannot indefinitely hide older verified records.
-    const checked=await env.DB.prepare(`UPDATE metadata_tasks SET auto_checked_at=? WHERE id=? AND status='review' AND created_at=?
+    const checked=await env.DB.prepare(`UPDATE metadata_tasks SET auto_checked_at=? WHERE id=? AND status IN ('review','scoped_review') AND created_at=?
       AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)`)
       .bind(now(),task.task_id,task.task_created_at).run();
     if(!checked.meta.changes)continue;
@@ -48,7 +48,7 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
         attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,updated_at=?,available_at=?
         WHERE id=? AND metadata_version=? AND metadata=? AND reference_code=? AND panel_deleted_at=0 AND status NOT IN ('cancelled','cancel_requested')
         AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)
-        AND EXISTS(SELECT 1 FROM metadata_tasks t WHERE t.id=? AND t.job_id=jobs.id AND t.status='review' AND t.created_at=?)
+        AND EXISTS(SELECT 1 FROM metadata_tasks t WHERE t.id=? AND t.job_id=jobs.id AND t.status IN ('review','scoped_review') AND t.created_at=?)
         AND EXISTS(SELECT 1 FROM metadata_candidates c WHERE c.id=? AND c.job_id=jobs.id AND c.status='review' AND c.reference_code=? AND c.data=? AND c.provenance=? AND c.created_at=?)
         AND (SELECT count(*) FROM metadata_candidates c WHERE c.job_id=jobs.id AND c.created_at=(SELECT max(latest.created_at) FROM metadata_candidates latest WHERE latest.job_id=jobs.id AND latest.created_at>=?))=1
         AND NOT EXISTS(SELECT 1 FROM metadata_candidates c WHERE c.job_id=jobs.id AND c.created_at>?)`)
@@ -56,8 +56,8 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
           row.id,row.reference_code,row.data,row.provenance,row.created_at,task.task_created_at,row.created_at),
       env.DB.prepare(`UPDATE metadata_candidates SET status='approved' WHERE id=? AND job_id=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)`)
         .bind(row.id,task.job_id,task.job_id,metadata),
-      env.DB.prepare(`UPDATE metadata_tasks SET status='approved',require_review=0,claim_hash=NULL,lease_until=NULL,next_retry_at=0
-        WHERE id=? AND status='review' AND created_at=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)`)
+      env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN provider_scope IS NULL THEN 'approved' ELSE 'scoped_approved' END,require_review=0,claim_hash=NULL,lease_until=NULL,next_retry_at=0
+        WHERE id=? AND status IN ('review','scoped_review') AND created_at=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)`)
         .bind(task.task_id,task.task_created_at,task.job_id,metadata),
       env.DB.prepare(`INSERT INTO events(job_id,kind,data,dedupe,created_at)
         SELECT id,'metadata_auto_approved',?,?,? FROM jobs WHERE id=? AND metadata=? ON CONFLICT(dedupe) DO NOTHING`)

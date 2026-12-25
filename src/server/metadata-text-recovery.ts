@@ -12,7 +12,7 @@ export async function queueSavedTextRecovery(env:Env,limit=5){
     WHERE j.panel_deleted_at=0 AND j.media_id IS NOT NULL AND j.metadata_version>0
       AND j.status NOT IN ('cancelled','cancel_requested','paused','pause_requested')
       AND j.metadata_status IN ('approved','synced','partial')
-      AND NOT EXISTS(SELECT 1 FROM metadata_tasks t WHERE t.job_id=j.id AND t.status NOT IN ('approved','no_match','lookup_failed','not_requested'))
+      AND NOT EXISTS(SELECT 1 FROM metadata_tasks t WHERE t.job_id=j.id AND t.status NOT IN ('approved','no_match','lookup_failed','not_requested','scoped_approved','scoped_no_match','scoped_lookup_failed'))
     ORDER BY j.saved_text_checked_at,j.id LIMIT ?`).bind(count).all<{
       id:string;metadata:string;reference_code:string;metadata_version:number;saved_text_lookup_hash:string|null;
     }>()).results;
@@ -31,13 +31,13 @@ export async function queueSavedTextRecovery(env:Env,limit=5){
           AND saved_text_lookup_hash IS DISTINCT FROM ? AND panel_deleted_at=0 AND media_id IS NOT NULL
           AND status NOT IN ('cancelled','cancel_requested','paused','pause_requested') AND metadata_status IN ('approved','synced','partial')
           AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)
-          AND NOT EXISTS(SELECT 1 FROM metadata_tasks t WHERE t.job_id=jobs.id AND t.status NOT IN ('approved','no_match','lookup_failed','not_requested'))
+          AND NOT EXISTS(SELECT 1 FROM metadata_tasks t WHERE t.job_id=jobs.id AND t.status NOT IN ('approved','no_match','lookup_failed','not_requested','scoped_approved','scoped_no_match','scoped_lookup_failed'))
         RETURNING id)
         INSERT INTO metadata_tasks(id,job_id,status,require_review,attempts,next_retry_at,created_at,provider_scope)
-          SELECT ?,id,'queued',0,0,0,?,'saved-text' FROM marked
-        ON CONFLICT(job_id) DO UPDATE SET status='queued',require_review=0,attempts=0,next_retry_at=0,
+          SELECT ?,id,'scoped_queued',0,0,0,?,'saved-text' FROM marked
+        ON CONFLICT(job_id) DO UPDATE SET status='scoped_queued',require_review=0,attempts=0,next_retry_at=0,
           claim_hash=NULL,account_id=NULL,lease_until=NULL,run_id=NULL,error=NULL,created_at=excluded.created_at,provider_scope='saved-text'
-          WHERE metadata_tasks.status IN ('approved','no_match','lookup_failed','not_requested') RETURNING id`)
+          WHERE metadata_tasks.status IN ('approved','no_match','lookup_failed','not_requested','scoped_approved','scoped_no_match','scoped_lookup_failed') RETURNING id`)
         .bind(hash,row.id,row.metadata,row.reference_code,row.metadata_version,hash,crypto.randomUUID(),now()),
     ]);
     queued+=results[2].meta.changes;

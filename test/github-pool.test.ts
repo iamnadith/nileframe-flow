@@ -244,6 +244,18 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       if(posts){await pool(env,'auto');assert.equal(posts,1,'An unobserved existing worker already consumes metadata demand');}
     }
   });
+  await t.test('scoped metadata demand dispatches current workers while legacy probes stay idle',async()=>{
+    for(const provider of ['jav321','saved-text']){
+      await reset();await transfer(1);await db.prepare("UPDATE jobs SET status='completed'").run();
+      await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,provider_scope,created_at) VALUES('metadata-1','job-1','scoped_queued',?,?)").bind(provider,now()).run();
+      const token='m'.repeat(43);await db.prepare("INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,'1',?) ON CONFLICT(hash) DO UPDATE SET expires_at=excluded.expires_at").bind(await digest(token),now()+3600).run();
+      const probe=await app.request(env.PUBLIC_ORIGIN+'/api/worker/work-state',{headers:{authorization:'Bearer '+token}},env);
+      assert.equal((await probe.json()).hasWork,false);
+      const capable=await app.request(env.PUBLIC_ORIGIN+'/api/worker/work-state',{headers:{authorization:'Bearer '+token,'X-Flow-Metadata-Scopes':provider}},env);
+      assert.equal((await capable.json()).hasWork,true);
+      await pool(env,'auto');assert.equal(posts,1);await pool(env,'auto');assert.equal(posts,1,'Existing reservations still consume demand');
+    }
+  });
   await t.test('disabled invalid account does not prevent a healthy account from draining metadata',async()=>{
     await reset();await transfer(1);await db.prepare("UPDATE jobs SET status='completed'").run();
     await db.prepare("INSERT INTO metadata_tasks(id,job_id,created_at) VALUES('metadata-1','job-1',?)").bind(now()).run();
