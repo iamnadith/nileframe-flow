@@ -212,3 +212,15 @@ test('automatic metadata promotion uses current exact verified candidates with i
     assert.equal((await reconcileAutomaticMetadata(racing)).approved,0);assert.equal((await read(f.id)).metadata_version,1);
   });
 });
+
+
+test('supplemental English text clears only resolved stale language flags',()=>{
+  const incoming=candidate();
+  incoming.patch.semanticDescription='An English source synopsis.';
+  incoming.provenance.semanticDescription=proof;
+  const previous={automatic:true,patch:{title:'Existing English title'},provenance:{title:proof},projectData:{presentation:{language:'en',formatVersion:7,untranslatedFields:['semanticDescription','caption']},translationPending:['semanticDescription','caption']}};
+  const merged=mergeAutomaticMetadata(incoming,JSON.stringify(previous),code,{supplemental:true})!;
+  assert.equal(merged.patch.semanticDescription,'An English source synopsis.');
+  assert.deepEqual((merged.projectData.presentation as {untranslatedFields:string[]}).untranslatedFields,['caption']);
+  assert.deepEqual(merged.projectData.translationPending,['caption']);
+});

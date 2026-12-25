@@ -247,6 +247,14 @@ function mergeSupplement(incoming:MetadataCandidate,priorPatch:z.infer<typeof ed
   projectData.castSummary={count:cast.length,englishNames:cast.filter(person=>person.englishAvailable!==false).length,needsIdentityReview:identityReview||cast.some(person=>person.englishAvailable===false)};
   const missing=strings((incoming.projectData.completeness as Record<string,unknown>|undefined)?.missingFields).filter(field=>!(field in patch)&&!projectData[field]);
   projectData.completeness={...((incoming.projectData.completeness??{}) as Record<string,unknown>),missingFields:missing};
-  projectData.presentation={...((incoming.projectData.presentation??{}) as Record<string,unknown>),...((project.presentation??{}) as Record<string,unknown>)};
+  const oldPresentation=(project.presentation??{}) as Record<string,unknown>,newPresentation=(incoming.projectData.presentation??{}) as Record<string,unknown>;
+  const resolved=new Set(['title','semanticDescription','caption'].filter(field=>{
+    const key=field as 'title'|'semanticDescription'|'caption';
+    return typeof patch[key]==='string'&&!!patch[key]&&patch[key]===incoming.patch[key]&&
+      JSON.stringify(provenance[key])===JSON.stringify(incoming.provenance[key])&&!strings(newPresentation.untranslatedFields).includes(field);
+  }));
+  const untranslated=unique([...strings(oldPresentation.untranslatedFields),...strings(newPresentation.untranslatedFields)]).filter(field=>!resolved.has(String(field)));
+  projectData.translationPending=unique([...strings(project.translationPending),...strings(incoming.projectData.translationPending)]).filter(field=>!resolved.has(String(field)));
+  projectData.presentation={...newPresentation,...oldPresentation,untranslatedFields:untranslated};
   return metadataCandidate.parse({...incoming,provider:'multi-source',patch,provenance,projectData});
 }
