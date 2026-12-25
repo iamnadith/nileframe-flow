@@ -263,8 +263,34 @@ def avchecker_metadata(code,html=None):
             if len(entities)>1024:raise ValueError('Invalid performer credits')
     if not entities:raise ValueError('The provider did not return a recognized metadata page')
     proof={'provider':'avchecker','referenceCode':requested,'sourceUrl':source,'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
-    return {'provider':'avchecker','referenceCode':requested,'patch':{'referenceCode':requested,'performers':names},
-            'provenance':{'referenceCode':proof.copy(),'performers':proof.copy()},'projectData':{'entities':entities,'original':{'performers':names},'creditSourceType':'community-catalog'}}
+    patch={'referenceCode':requested,'performers':names};project={'entities':entities,'original':{'performers':names},'creditSourceType':'community-catalog'}
+    work=identifiers[0].find_parent(class_='avc-workhead')
+    if work:
+        for row in work.select('ul.avc-spec > li'):
+            label=row.find('span',recursive=False)
+            if not label:continue
+            key=label.get_text(' ',strip=True);value=row.get_text(' ',strip=True)[len(key):].strip()
+            if key=='\u914d\u4fe1\u958b\u59cb':
+                match=re.fullmatch(r'(\d{4})\u5e74(\d{1,2})\u6708(\d{1,2})\u65e5',value)
+                if match:
+                    try:project['releaseDate']=datetime(*map(int,match.groups())).strftime('%Y-%m-%d')
+                    except ValueError:pass
+            elif key=='\u30e1\u30fc\u30ab\u30fc' and value:
+                patch['studio']=bounded_text(value,255);project['original']['studio']=value
+        products={}
+        for anchor in work.select('a[href]'):
+            try:
+                address=_avdanyu_https_url(anchor['href'],{'al.fanza.co.jp','www.dmm.co.jp','video.dmm.co.jp'})
+                targets=urllib.parse.parse_qs(address.query,keep_blank_values=True).get('lurl',[]) if address.hostname=='al.fanza.co.jp' else [anchor['href']]
+                if len(targets)!=1:continue
+                cid=_release_product_cid(targets[0])
+                if cid:products[cid]=targets[0]
+            except (ValueError,TypeError):continue
+        if len(products)==1:
+            cid,product=next(iter(products.items()));project['contentId']=cid;project['preferredProduct']={'contentId':cid,'sourceUrl':product}
+        project['fieldProvenance']={field:proof.copy() for field in ['releaseDate','contentId'] if project.get(field)}
+    return {'provider':'avchecker','referenceCode':requested,'patch':patch,
+            'provenance':{field:proof.copy() for field in patch},'projectData':project}
 
 def releaseindex_performer(native,listing=None,profile=None):
     """Resolve a credited native name only through an exact profile alias."""
@@ -337,6 +363,7 @@ def reuse_identity_hints(candidates, hints):
             candidates[0].setdefault('projectData',{}).setdefault('performerLookups',[]).append(hint.copy())
 
 def enrich_cast_profiles(candidates):
+    enrich_javguru_profiles(candidates)
     known={item.get('originalName') for candidate in candidates for item in candidate.get('projectData',{}).get('performerLookups',[]) if item.get('status')=='verified'}
     known.update(entity['originalName'] for candidate in candidates for entity in candidate.get('projectData',{}).get('entities',[])
                  if entity.get('kind')=='performer' and latin_text(entity.get('name')) and isinstance(entity.get('originalName'),str) and not latin_text(entity['originalName'])
@@ -641,10 +668,12 @@ def avdanyu_metadata(code, identity=None, *, content_identity=None, html=None, s
     if status!=200:raise ValueError('Provider unavailable HTTP '+str(status))
     requested=str(code).upper()
     if content_identity is not None:
-        if identity is not None or not isinstance(content_identity,dict) or set(content_identity)!={'provider','referenceCode','contentId','sourceUrl','fetchedAt'} or content_identity.get('provider')!='r18dev':
+        if identity is not None:
             raise ValueError('The provider did not return a matching release identifier')
-        identity={'provider':'r18dev','referenceCode':content_identity['referenceCode'],
-                  'projectData':{'contentId':content_identity['contentId']},
+        content_identity=_release_target(requested,content_identity)
+        project={'contentId':content_identity['contentId']}
+        if content_identity['provider']=='libredmm':project['preferredProduct']={'contentId':content_identity['contentId'],'sourceUrl':content_identity['productUrl']}
+        identity={'provider':content_identity['provider'],'referenceCode':content_identity['referenceCode'],'projectData':project,
                   'provenance':{'referenceCode':{key:content_identity[key] for key in ['provider','referenceCode','sourceUrl','fetchedAt']}}}
     content=_avdanyu_verified_content_id(requested,identity)
     address=source_url or 'https://avdanyuwiki.com/?s='+urllib.parse.quote(content,safe='')
@@ -754,6 +783,77 @@ def jav321_metadata(code, html=None, source_url=None):
     proof={'provider':'jav321','referenceCode':requested,'sourceUrl':source_url,'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
     project['fieldProvenance']={key:proof.copy() for key in ['director','series','label','releaseDate','durationMinutes'] if project.get(key)}
     return {'provider':'jav321','referenceCode':requested,'patch':patch,'provenance':{key:proof.copy() for key in patch},'projectData':project}
+
+
+def javguru_performer(credit, release_url, html=None):
+    """Bind a release's explicit credit to its published bilingual profile."""
+    hosts={'jav.guru','www.jav.guru'}
+    source=credit.get('sourceUrl');parts=checked_url(source);release=checked_url(release_url)
+    if parts.hostname not in hosts or parts.port is not None or parts.query or not re.fullmatch(r'/actress/[a-z0-9-]+/',parts.path):raise ValueError('Untrusted performer profile')
+    if credit.get('sourceId')!=parts.path or release.hostname not in hosts or release.port is not None or release.query or not re.fullmatch(r'/[1-9][0-9]*/[a-z0-9-]+/',release.path):raise ValueError('Unbound performer credit')
+    key=('javguru',source,release_url,credit.get('name'))
+    if html is None and key in _catalog_profile_cache:return _catalog_profile_cache[key].copy()
+    if html is None:soup=public_html(source,allowed_hosts=hosts,language='en',timeout=8)
+    else:
+        from bs4 import BeautifulSoup
+        soup=BeautifulSoup(html,'html.parser')
+    final=getattr(soup,'_flow_source_url',None)
+    if final is not None and final!=source:raise ValueError('Performer profile identity mismatch')
+    headings=soup.select('.cp-info-col > h1.profile-h1');rows=soup.select('.cp-info-col > .cp-alias-row')
+    if len(headings)!=1 or len(rows)!=1:raise ValueError('Performer profile identity mismatch')
+    name=headings[0].get_text(' ',strip=True);row=rows[0];labels=row.select('strong')
+    if len(labels)!=1 or labels[0].get_text(' ',strip=True)!='Alias:':raise ValueError('Performer profile identity mismatch')
+    labels[0].extract();aliases=list(dict.fromkeys(value.strip() for value in row.get_text(' ',strip=True).split(',') if value.strip()))
+    if not latin_text(name) or len(name)>80 or not 1<=len(aliases)<=30 or any(len(value)>80 for value in aliases):raise ValueError('Invalid performer profile names')
+    if credit.get('name') not in [name,*aliases]:raise ValueError('Performer profile credit mismatch')
+    natives=[value for value in aliases if re.search(r'[\u3040-\u30ff\u3400-\u9fff]',value) and not latin_text(value)]
+    if not natives:raise ValueError('Performer profile has no original-name identity')
+    # Only cards in this taxonomy's main filmography establish the backlink.
+    matches=[]
+    for anchor in soup.select('main#main.site-main > .row > .column > .inside-article > .imgg > a[href]'):
+        address=urllib.parse.urljoin(source,anchor['href'])
+        if address==release_url:matches.append(anchor)
+    if not matches:raise ValueError('Performer profile does not credit this release')
+    result={'provider':'javguru','sourceId':parts.path,'sourceUrl':source,'name':name,'originalName':natives[0],
+            'aliases':list(dict.fromkeys([credit['name'],name,*aliases])),'status':'verified','fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
+    if len(result['aliases'])>30:raise ValueError('Invalid performer profile names')
+    if html is None:
+        if len(_catalog_profile_cache)>=1024:_catalog_profile_cache.pop(next(iter(_catalog_profile_cache)))
+        _catalog_profile_cache[key]=result.copy()
+    return result
+
+
+def enrich_javguru_profiles(candidates):
+    pending={};results={}
+    for candidate in candidates:
+        if candidate.get('provider')!='javguru':continue
+        data=candidate.get('projectData',{});release=candidate.get('provenance',{}).get('performers',{}).get('sourceUrl')
+        for entity in data.get('entities',[]):
+            if entity.get('kind')!='performer' or entity.get('provider')!='javguru' or entity.get('identityEvidence')=='profile':continue
+            key=(entity.get('sourceUrl'),release,entity.get('name'))
+            pending.setdefault(key,[]).append((entity,data))
+    if len(pending)>1024:raise ValueError('Credit limit exceeded')
+    for key,entries in pending.items():
+        entity,data=entries[0];deadline=_metadata_deadline.get()
+        if deadline is not None and deadline-time.monotonic()<1:
+            for _,owner in entries:owner.setdefault('performerLookups',[]).append({'provider':'javguru','sourceId':entity.get('sourceId'),'status':'deferred','reason':'identity_budget_exhausted'})
+            continue
+        budget=_metadata_deadline.set(min(deadline,time.monotonic()+10) if deadline is not None else time.monotonic()+10)
+        try:results[key]=javguru_performer(entity,key[1])
+        except Exception as error:
+            for _,owner in entries:owner.setdefault('performerLookups',[]).append({'provider':'javguru','sourceId':entity.get('sourceId'),'status':'unavailable','reason':type(error).__name__})
+        finally:_metadata_deadline.reset(budget)
+    owners={}
+    for key,result in results.items():
+        for value in [result['originalName'],*result['aliases']]:
+            if re.search(r'[\u3040-\u30ff\u3400-\u9fff]',value):owners.setdefault(value,set()).add(result['sourceId'])
+    for key,result in results.items():
+        if any(len(owners.get(value,set()))>1 for value in [result['originalName'],*result['aliases']]):
+            for _,data in pending[key]:data.setdefault('performerLookups',[]).append({'provider':'javguru','sourceId':result['sourceId'],'status':'unavailable','reason':'conflicting_profile_aliases'})
+            continue
+        for entity,data in pending[key]:
+            entity.update({field:result[field] for field in ['name','originalName','aliases']})
+            entity['identityEvidence']='profile';entity['nameProvenance']={field:result[field] for field in ['provider','sourceId','sourceUrl','fetchedAt']}
 
 
 def javguru_metadata(code, html=None, source_url=None):
@@ -1454,7 +1554,7 @@ def complete_cast(candidates, entities, ambiguous_names):
     # shared external identity. A spelling/alias match alone never selects it.
     def profile_name(entity):
         proof=entity.get('nameProvenance');name=entity.get('name')
-        hosts={'javtrailers':'javtrailers.com','javdatabase':'javdatabase.com','releaseindex':'releaseindex.app','wikidata':'wikidata.org'}
+        hosts={'javtrailers':'javtrailers.com','javdatabase':'javdatabase.com','releaseindex':'releaseindex.app','wikidata':'wikidata.org','javguru':'jav.guru'}
         if entity.get('identityEvidence')!='profile' or not isinstance(proof,dict) or not isinstance(name,str) or not latin_text(name) or len(name.encode('utf-16-le'))//2>80:return None
         if proof.get('provider') not in hosts or not isinstance(proof.get('sourceId'),str) or not proof['sourceId'].strip():return None
         try:
@@ -1466,6 +1566,7 @@ def complete_cast(candidates, entities, ambiguous_names):
             if provider=='javdatabase' and (source_id!=address.path or not re.fullmatch(r'/idols/[a-z0-9-]+/',address.path)):return None
             if provider=='releaseindex' and (source_id!=address.path or not re.fullmatch(r'/performer/[a-z0-9-]+',address.path)):return None
             if provider=='wikidata' and (not re.fullmatch(r'Q[1-9][0-9]*',source_id) or address.path!='/wiki/'+source_id):return None
+            if provider=='javguru' and (source_id!=address.path or not re.fullmatch(r'/actress/[a-z0-9-]+/',address.path)):return None
             fetched=datetime.fromisoformat(proof['fetchedAt'].replace('Z','+00:00'))
             if fetched.tzinfo is None or fetched>datetime.now(timezone.utc):return None
         except (ValueError,TypeError,KeyError,AttributeError):return None
@@ -1633,8 +1734,142 @@ def non_content_tag_reason(value):
     return None
 
 
-def english_metadata(code,candidates,source_title=None,*,translate_missing=False,protected_cast=None):
+def _release_target(code, identity):
+    if not isinstance(identity,dict) or identity.get('provider') not in {'r18dev','libredmm'}:
+        raise ValueError('Invalid target release identity')
+    fields={'provider','referenceCode','contentId','sourceUrl','fetchedAt'}
+    if set(identity)!=fields|({'productUrl'} if identity['provider']=='libredmm' else set()):raise ValueError('Invalid target release identity')
+    project={'contentId':identity['contentId']}
+    if identity['provider']=='libredmm':
+        if _release_product_cid(identity['productUrl'])!=identity['contentId']:raise ValueError('Invalid target product identity')
+        project['preferredProduct']={'contentId':identity['contentId'],'sourceUrl':identity['productUrl']}
+    candidate={'provider':identity['provider'],'referenceCode':identity['referenceCode'],'projectData':project,
+               'provenance':{'referenceCode':{key:identity[key] for key in fields if key!='contentId'}}}
+    _avdanyu_verified_content_id(str(code).upper(),candidate)
+    return identity.copy()
+
+
+def _release_product_cid(value):
+    try:
+        url=_avdanyu_https_url(value,{'www.dmm.co.jp','video.dmm.co.jp'})
+        if not ((url.hostname=='video.dmm.co.jp' and url.path=='/av/content/') or
+                (url.hostname=='www.dmm.co.jp' and re.fullmatch(r'/(?:digital/(?:videoa|videoc|videovr)|mono/dvd)/-/detail/=/cid=[A-Za-z0-9_-]+/?',url.path))):return None
+        ids=[v for k,values in urllib.parse.parse_qs(url.query,keep_blank_values=True).items() if k in {'id','cid'} for v in values]
+        ids+=re.findall(r'/(?:cid|id)=([^/]+)(?:/|$)',urllib.parse.unquote(url.path))
+        return ids[0] if len(ids)==1 and re.fullmatch(r'[A-Za-z0-9_-]{1,120}',ids[0]) else None
+    except (ValueError,TypeError):return None
+
+
+def _release_facts(code,candidate):
+    data=candidate.get('projectData') or {};provider=candidate.get('provider');proof=candidate.get('provenance',{}).get('referenceCode',{})
+    facts={'sourceUrl':proof.get('sourceUrl'),'makers':[]};authority=None
+    try:
+        cid=_avdanyu_verified_content_id(str(code).upper(),candidate)
+        facts['contentId']=cid;facts['contentIdVerified']=True;authority={**proof,'contentId':cid}
+    except (ValueError,TypeError,KeyError):
+        cid=data.get('contentId');source=proof.get('sourceUrl','')
+        if isinstance(cid,str) and re.fullmatch(r'[A-Za-z0-9_-]{1,120}',cid) and proof.get('provider')==provider and str(proof.get('referenceCode','')).upper()==str(code).upper():
+            try:
+                fetched=datetime.fromisoformat(proof['fetchedAt'].replace('Z','+00:00'))
+                if fetched.tzinfo is None or fetched>datetime.now(timezone.utc):raise ValueError('Invalid product provenance date')
+                address=urllib.parse.urlsplit(source)
+                trusted=address.scheme=='https' and not address.username and not address.password and not address.port and not address.fragment
+                if trusted and ((provider=='javtrailers' and address.hostname in {'javtrailers.com','www.javtrailers.com'} and address.path=='/video/'+cid and not address.query)
+                    or (provider=='javdatabase' and address.hostname in {'javdatabase.com','www.javdatabase.com'} and address.path=='/movies/'+str(code).lower()+'/' and not address.query)
+                    or (provider=='avchecker' and address.hostname in {'av-checker.com','www.av-checker.com'} and _release_product_cid(data.get('preferredProduct',{}).get('sourceUrl'))==cid)):
+                    facts['contentId']=cid;facts['contentIdVerified']=provider!='javdatabase'
+                if provider=='avdanyu' and data.get('identityProof',{}).get('provider')=='r18dev':
+                    origin=data['identityProof']['sourceUrl']
+                    if _avdanyu_https_url(origin,{'r18.dev','www.r18.dev'}).path=='/videos/vod/movies/detail/-/combined='+cid+'/json' and not urllib.parse.urlsplit(origin).query:
+                        facts['contentId']=cid;facts['contentIdVerified']=True
+            except (ValueError,TypeError,KeyError,AttributeError):pass
+    date=data.get('releaseDate')
+    if isinstance(date,str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}(?:T.*)?',date):
+        try:datetime.strptime(date[:10],'%Y-%m-%d');facts['releaseDate']=date[:10]
+        except ValueError:pass
+    values=[candidate.get('patch',{}).get('studio'),data.get('original',{}).get('studio')]
+    for entity in data.get('entities',[]):
+        if entity.get('kind')=='studio':values.extend([entity.get('name'),entity.get('originalName'),*entity.get('aliases',[])])
+    facts['makers']=list(dict.fromkeys(value.strip() for value in values if isinstance(value,str) and value.strip()))
+    return facts,authority
+
+
+def _release_disagreements(left,right):
+    reasons=[]
+    if left.get('contentId') and right.get('contentId'):
+        if left['contentId']==right['contentId']:
+            if left.get('contentIdVerified') and right.get('contentIdVerified'):return []
+        else:reasons.append('contentId')
+    if left.get('releaseDate') and right.get('releaseDate'):
+        gap=abs((datetime.strptime(left['releaseDate'],'%Y-%m-%d')-datetime.strptime(right['releaseDate'],'%Y-%m-%d')).days)
+        if gap>=730:reasons.append('releaseDate')
+    def makers(values):
+        result={}
+        for value in values:
+            script='native' if re.search(r'[\u3040-\u30ff\u3400-\u9fff]',value) else 'latin' if re.search(r'[A-Za-z]',value) else None
+            key=''.join(c for c in unicodedata.normalize('NFKC',value).casefold() if c.isalnum())
+            if script and key:result.setdefault(script,set()).add(key)
+        return result
+    lm,rm=makers(left.get('makers',[])),makers(right.get('makers',[]))
+    if not any(lm[script]&rm[script] for script in lm.keys()&rm.keys()) and any(lm[script].isdisjoint(rm[script]) for script in lm.keys()&rm.keys()):reasons.append('maker')
+    return reasons
+
+
+def release_cohort(code,candidates,content_identity=None,*,require_fresh_anchor=False):
+    """DVD codes are not product IDs; keep incompatible release evidence apart."""
+    target=_release_target(code,content_identity) if content_identity is not None else None
+    records=[(candidate,*_release_facts(code,candidate)) for candidate in candidates]
+    authoritative=[(candidate,facts,proof) for candidate,facts,proof in records if proof]
+    anchor=next((proof for candidate,facts,proof in authoritative if (not target or facts['contentId']==target['contentId']) and candidate['provider']=='r18dev'),None)
+    anchor=anchor or next((proof for _,facts,proof in authoritative if not target or facts['contentId']==target['contentId']),None)
+    trusted=target or anchor
+    strong_identities={facts['contentId'] for _,facts,_ in records if facts.get('contentIdVerified')}
+    ambiguous=not target and len(strong_identities)>1
+    reasons_by_index={}
+    if trusted:
+        matching=[facts for _,facts,_ in records if facts.get('contentIdVerified') and facts.get('contentId')==trusted['contentId']]
+        anchor_facts={'contentId':trusted['contentId'],'contentIdVerified':True,'makers':list(dict.fromkeys(maker for facts in matching for maker in facts['makers']))}
+        dates={facts['releaseDate'] for facts in matching if facts.get('releaseDate')}
+        # Reissue dates belonging to the exact same product are not conflicts.
+        for index,(candidate,facts,proof) in enumerate(records):
+            if facts.get('contentIdVerified') and facts.get('contentId')==trusted['contentId']:continue
+            comparisons=[_release_disagreements({**anchor_facts,**({'releaseDate':date} if date else {})},facts) for date in dates or {None}]
+            reasons=min(comparisons,key=len)
+            if target and proof and facts.get('contentId')!=target['contentId']:reasons=list(dict.fromkeys(['authoritative_identity_conflict',*reasons]))
+            if target and facts.get('contentIdVerified') and facts.get('contentId')!=target['contentId']:reasons=list(dict.fromkeys(['verified_product_conflict',*reasons]))
+            if len(reasons)>=2 or 'authoritative_identity_conflict' in reasons or 'verified_product_conflict' in reasons:reasons_by_index[index]=reasons
+        if reasons_by_index and not target:ambiguous=True
+    else:
+        for index,(_,facts,_) in enumerate(records):
+            for other_index,(_,other,_) in enumerate(records[index+1:],index+1):
+                reasons=_release_disagreements(facts,other)
+                if len(reasons)>=2:
+                    ambiguous=True
+                    for key in [index,other_index]:reasons_by_index[key]=list(dict.fromkeys([*reasons_by_index.get(key,[]),*reasons]))
+    if ambiguous:
+        reasons_by_index={index:list(dict.fromkeys([*reasons_by_index.get(index,[]),*(['verified_product_conflict'] if len(strong_identities)>1 else []),'ambiguous_release_identity'])) for index in range(len(records))}
+    fresh=any(proof and target and facts.get('contentId')==target['contentId'] for _,facts,proof in authoritative)
+    if require_fresh_anchor and not fresh and reasons_by_index:
+        reasons_by_index={index:reasons_by_index.get(index,['target_anchor_unverified']) for index in range(len(records))}
+    conflicts=[{'provider':candidate.get('provider'),'reasons':reasons_by_index[index],'facts':facts,'candidate':candidate} for index,(candidate,facts,_) in enumerate(records) if index in reasons_by_index]
+    accepted=[candidate for index,(candidate,_,_) in enumerate(records) if index not in reasons_by_index]
+    unavailable=require_fresh_anchor and not fresh and not conflicts
+    if require_fresh_anchor and not fresh:accepted=[]
+    status='ambiguous' if ambiguous or require_fresh_anchor and not fresh and conflicts else 'unavailable' if unavailable else 'verified' if trusted else 'unanchored'
+    return {'candidates':accepted,'evidence':{'status':status,**({'anchor':anchor} if anchor and (not ambiguous or target) else {}),**({'target':target} if target else {}),'conflicts':conflicts}}
+
+
+def english_metadata(code,candidates,source_title=None,*,translate_missing=False,protected_cast=None,content_identity=None,cohort=None):
+    cohort=cohort or release_cohort(code,candidates,content_identity)
+    candidates=cohort['candidates'];cohort_evidence=cohort['evidence']
     patch={};provenance={};entities={};original={};originals={};provider_data={};extras={};extra_proof={};untranslated=set();translated=set();notes=[];partial_lists=set()
+    extras['releaseCohortPolicyVersion']=1;extras['releaseCohort']=cohort_evidence
+    if cohort_evidence['status']=='ambiguous':
+        extras['release_identity_conflict']=True
+        notes.append('Incompatible releases share this reference code. Source evidence requires review before synchronization.')
+    if not candidates:
+        proof=next((row['candidate'].get('provenance',{}).get('referenceCode') for row in cohort_evidence['conflicts'] if row['candidate'].get('provenance',{}).get('referenceCode')),None)
+        if proof:patch['referenceCode']=str(code).upper();provenance['referenceCode']=proof
     title_candidates=[]
     profile_names={};profile_candidates={};profile_lookups=[];max_cast_count=0;credited_identities={}
     for candidate in candidates:
@@ -2107,7 +2342,7 @@ class Worker:
             if timeout <= 0:
                 raise TimeoutError('Control API recovery deadline expired')
         try:
-            return json_request(self.origin + '/api/worker' + path, self.token, data, headers={'X-Flow-Metadata-Scopes':'jav321,saved-text,avdanyu'},expected_origin=self.origin, timeout=timeout)
+            return json_request(self.origin + '/api/worker' + path, self.token, data, headers={'X-Flow-Metadata-Scopes':'jav321,saved-text,avdanyu,release-cohort'},expected_origin=self.origin, timeout=timeout)
         except RemoteError as error:
             error.operation=error.operation or operation
             raise
@@ -2452,7 +2687,9 @@ class Worker:
     def _lookup_metadata(self, task):
         task = dict(task)
         scope=task.get('lookupProviders')
-        if scope is not None and scope not in (['jav321'],['saved-text'],['avdanyu']):raise ValueError('Unsupported metadata lookup scope')
+        if scope is not None and scope not in (['jav321'],['saved-text'],['avdanyu'],['release-cohort']):raise ValueError('Unsupported metadata lookup scope')
+        repair=scope==['release-cohort']
+        target=_release_target(task['referenceCode'],task.get('contentIdentity')) if repair else task.get('contentIdentity')
         if task.get('sourceUrl') and scope is None:
             try:
                 address = task['sourceUrl']
@@ -2478,17 +2715,17 @@ class Worker:
                     return
                 self.api('/metadata/' + task['id'] + '/result', {'claimToken': task['claimToken'], 'candidates': [], 'errors': [{'provider': 'source-identifier', 'error': 'The source identifier could not be verified. Review its source record before matching metadata.'}]})
                 return
-        candidates, errors = ([] if scope==['avdanyu'] else metadata_text_candidates(task['referenceCode'],task.get('textHints',[]))), []
+        candidates, errors = ([] if scope==['avdanyu'] or repair else metadata_text_candidates(task['referenceCode'],task.get('textHints',[]))), []
         overall_deadline = _metadata_deadline.get()
         # Slow optional catalogs must not consume the time needed to resolve
         # credited identities and translate an already fetched synopsis.
         provider_deadline = min(time.monotonic() + 135, overall_deadline - 65) if overall_deadline is not None else time.monotonic() + 135
-        for provider, lookup in [('libredmm', libredmm_metadata),('r18dev',lambda code:r18dev_metadata(code,identity=next((item for item in candidates if item['provider']=='libredmm'),None))),
+        for provider, lookup in [('libredmm', libredmm_metadata),('r18dev',lambda code:r18dev_metadata(code,lookup={'content_id':target['contentId']}) if repair else r18dev_metadata(code,identity=next((item for item in candidates if item['provider']=='libredmm'),None))),
                                  ('avdanyu',lambda code:avdanyu_metadata(code,content_identity=task.get('contentIdentity')) if scope==['avdanyu'] else avdanyu_metadata(code,identity=avdanyu_identity_candidate(code,candidates))),
                                  ('jav321',jav321_metadata),('javdatabase',lambda code:english_catalog_metadata(code,'javdatabase')),('javmost',lambda code:english_catalog_metadata(code,'javmost')),('avchecker',avchecker_metadata),
                                  ('javtrailers',lambda code:javtrailers_metadata(code,next((item for item in candidates if item['provider']=='libredmm'),None))),
-                                 ('javlibrary', javlibrary_metadata), ('javdb', lambda code:javdb_with_hints(code,task.get('providerHints',{}).get('javdb',[]))), ('javbus', javbus_metadata),('javguru',javguru_metadata)]:
-            if scope is not None and provider not in scope:continue
+                                 ('javlibrary', javlibrary_metadata), ('javdb', lambda code:javdb_with_hints(code,[] if repair else task.get('providerHints',{}).get('javdb',[]))), ('javbus', javbus_metadata),('javguru',javguru_metadata)]:
+            if scope is not None and not repair and provider not in scope:continue
             if provider=='avdanyu' and scope is None and avdanyu_identity_candidate(task['referenceCode'],candidates) is None:continue
             phase_budget = _metadata_deadline.set(provider_deadline)
             try:
@@ -2514,22 +2751,29 @@ class Worker:
                 _metadata_deadline.reset(phase_budget)
         if candidates:
             try:
-                profile_budget = _metadata_deadline.set(overall_deadline - 35 if overall_deadline is not None else time.monotonic() + 30)
-                try:
-                    reuse_identity_hints(candidates,task.get('identityHints',[]))
-                    enrich_cast_profiles(candidates)
-                finally:
-                    _metadata_deadline.reset(profile_budget)
-                candidates=[english_metadata(task['referenceCode'],candidates,task.get('sourceTitle'),translate_missing=True,protected_cast=text_identity_protection(task.get('identityHints',[])))]
-                if scope==['avdanyu']:candidates[0]['provider']='avdanyu'
-                if scope==['saved-text'] and not any(field!='referenceCode' for field in candidates[0].get('patch',{})):
+                cohort=release_cohort(task['referenceCode'],candidates,target,require_fresh_anchor=repair)
+                if cohort['evidence']['status']=='unavailable':
+                    candidates=[];errors.append({'provider':'release-cohort','error':'Fresh target release identity could not be verified.'})
+                else:
+                    candidates=cohort['candidates']
+                    profile_budget = _metadata_deadline.set(overall_deadline - 35 if overall_deadline is not None else time.monotonic() + 30)
+                    try:
+                        if candidates:
+                            reuse_identity_hints(candidates,[] if repair else task.get('identityHints',[]))
+                            enrich_cast_profiles(candidates)
+                    finally:
+                        _metadata_deadline.reset(profile_budget)
+                    candidates=[english_metadata(task['referenceCode'],candidates,None if repair else task.get('sourceTitle'),translate_missing=True,protected_cast=text_identity_protection([] if repair else task.get('identityHints',[])),cohort=cohort)]
+                if candidates and scope==['avdanyu']:candidates[0]['provider']='avdanyu'
+                if candidates and scope==['saved-text'] and not any(field!='referenceCode' for field in candidates[0].get('patch',{})):
                     errors.extend({'provider':'translation','error':row['error']} for row in candidates[0].get('projectData',{}).get('translationErrors',[])[:3])
                     candidates=[]
-                if task.get('sourceUrl') and scope is None:
+                if candidates and task.get('sourceUrl') and scope is None:
                     candidates[0].setdefault('projectData', {})['sourceReference'] = resolution
             except Exception as error:
                 report_failure(error,phase='validating English metadata')
                 candidates=[];errors.append({'provider':'multi-source','error':'Provider fields failed identity or language validation.'})
+        elif repair:errors.append({'provider':'release-cohort','error':'Fresh target release identity could not be verified.'})
         result = {'claimToken': task['claimToken'], 'candidates': candidates, 'errors': errors}
         try:
             receipt=self.api('/metadata/' + task['id'] + '/result', result)

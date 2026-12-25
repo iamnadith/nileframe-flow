@@ -60,7 +60,12 @@ export async function updateReferenceCode(env:Env,id:string,code:string,version:
   await appendEvent(env,id,'reference_code_updated',{referenceCode:code},crypto.randomUUID());
   return changed.results[0] as unknown as Job;
 }
-export function publicJob(job: Job) { const {claim_hash:_claim,...safe}=job; return safe; }
+export function publicJob<T extends object>(job:T) {
+  const {claim_hash:_claim,cohort_repair_audit:_audit,cohort_lookup_hash:_cohort,cohort_checked_at:_checked,...safe}=job as T&{
+    claim_hash?:unknown;cohort_repair_audit?:unknown;cohort_lookup_hash?:unknown;cohort_checked_at?:unknown;
+  };
+  return safe;
+}
 export async function appendEvent(env: Env, jobId: string, kind: string, data: unknown, dedupe: string) {
   await env.DB.prepare('INSERT INTO events(job_id,kind,data,dedupe,created_at) VALUES(?,?,?,?,?) ON CONFLICT(dedupe) DO NOTHING')
     .bind(jobId,kind,JSON.stringify(data),dedupe,now()).run();

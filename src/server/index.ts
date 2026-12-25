@@ -8,7 +8,7 @@ import type { ContextEnv } from './types';
 import { boundedJson, digest, externalJson, now, random, seal } from './security';
 import { DashboardAuthorizationError,destination, getSettings, saveSettings, settingsInput, syncPanels } from './connections';
 import {resumeConnectionJobs} from './connection-recovery';
-import { appendEvent, checkpoint, checkpointInput, claimJob, controlJob, createJob, jobInput, requireClaim } from './jobs';
+import { appendEvent, checkpoint, checkpointInput, claimJob, controlJob, createJob, jobInput, requireClaim,publicJob } from './jobs';
 import { githubRoutes, exchangeRunner } from './github';
 import { uploadRoutes } from './uploads';
 import {browseRoutes,browseWorkerRoutes} from './browse';
@@ -133,12 +133,11 @@ app.get('/api/jobs/:id',async c=>{
     const archived=await c.env.DB.prepare('SELECT retired_at,audit FROM retired_media_audits WHERE job_id=?').bind(c.req.param('id')).first<{retired_at:number;audit:{job:Record<string,unknown>;events:Record<string,unknown>[]}}>();
     if(!archived)throw new HTTPException(404,{message:'Job not found.'});
     const after=Number(c.req.query('after')??0);if(!Number.isSafeInteger(after)||after<0)throw new HTTPException(400,{message:'Invalid event cursor.'});
-    return c.json({archived:true,deletedAt:archived.retired_at,job:{...archived.audit.job,status:'deleted',error:null},events:archived.audit.events.filter(event=>Number(event.id)>after).slice(0,200)});
+    return c.json({archived:true,deletedAt:archived.retired_at,job:{...publicJob(archived.audit.job),status:'deleted',error:null},events:archived.audit.events.filter(event=>Number(event.id)>after).slice(0,200)});
   }
-  delete job.claim_hash;
   const after=Number(c.req.query('after')??0); if(!Number.isSafeInteger(after)||after<0) throw new HTTPException(400,{message:'Invalid event cursor.'});
   const events=await c.env.DB.prepare('SELECT id,kind,data,created_at FROM events WHERE job_id=? AND id>? ORDER BY id LIMIT 200').bind(c.req.param('id'),after).all();
-  return c.json({job,events:events.results});
+  return c.json({job:publicJob(job),events:events.results});
 });
 app.post('/api/jobs/:id/control',async c=>{ const {operation}=z.object({operation:z.enum(['pause','retry','cancel'])}).parse(await boundedJson(c.req.raw)); await controlJob(c.env,c.req.param('id'),operation); return c.json({ok:true}); });
 const watcherInput=z.object({name:z.string().trim().min(1).max(100),provider:z.enum(['JableTV','MissAV','SupJav','Hanime1','Huangguo']),category:z.string().min(1).max(100),panelId:z.string().min(1).max(200),intervalMinutes:z.number().int().min(15).max(10080).default(1440)});

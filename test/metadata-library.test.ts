@@ -91,6 +91,18 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     const actor=detail.entities.find((entity:Record<string,unknown>)=>entity.sourceId==='/actor/male-credit/');
     assert.equal(actor.provider,'avchecker');assert.equal(actor.nameProvenance.provider,'releaseindex');
   });
+  await t.test('release-linked Javguru profile proof survives indexing without admitting a lookalike host',async()=>{
+    const proof={provider:'javguru',sourceId:'/actress/example-credit/',sourceUrl:'https://jav.guru/actress/example-credit/',fetchedAt:new Date().toISOString()};
+    const entity={...performer,provider:'javguru',sourceId:'/actress/example-credit/',name:'Example Credit',originalName:'Source alias',sourceUrl:proof.sourceUrl,nameProvenance:proof};
+    const entry=await job('GURUPROOF-001',{patch:{title:'Source title',performers:['Example Credit']},projectData:{entities:[entity],
+      performerLookups:[{...proof,name:'Example Credit',originalName:'Source alias',status:'verified'},{...proof,sourceUrl:'https://jav.guru.evil.test/actress/example-credit/',name:'Wrong host',status:'verified'}]}});
+    await indexMetadata(env,entry.id);const detail=await get('/library/movies/GURUPROOF-001');
+    const actor=detail.entities.find((item:Record<string,unknown>)=>item.sourceId===proof.sourceId);
+    assert.equal(actor.nameProvenance.sourceUrl,proof.sourceUrl);
+    assert.equal(detail.movie.projectData.performerLookups[0].sourceUrl,proof.sourceUrl);
+    assert.equal(detail.movie.projectData.performerLookups[1].status,'unavailable');
+    assert.equal(detail.movie.projectData.performerLookups[1].sourceUrl,undefined);
+  });
   await t.test('Wikidata name proof and deferred native identities survive indexing',async()=>{
     const proof={provider:'wikidata',sourceId:'Q11430122',sourceUrl:'https://www.wikidata.org/wiki/Q11430122',fetchedAt:new Date().toISOString()};
     const entity={...performer,sourceId:'wikidata-proof-fixture',name:'Verified Name',nameProvenance:proof};

@@ -63,6 +63,8 @@ test('finite scoped AVDanyu generations use disposable PostgreSQL',async t=>{
   await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,provider_scope,attempts,created_at) VALUES('legacy',?,'scoped_lookup_failed','jav321',2,0)").bind(legacy).run();
   await assert.rejects(db.prepare("UPDATE metadata_tasks SET provider_scope='avdanyu' WHERE id='legacy'").run(),/provider_scope_check/);
   await sql.unsafe(await readFile(new URL('../migrations/0036_avdanyu_metadata.sql',import.meta.url),'utf8')).simple();
+  for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')&&name>'0036_avdanyu_metadata.sql').sort())
+    await sql.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
   assert.deepEqual(await db.prepare("SELECT status,provider_scope,attempts FROM metadata_tasks WHERE id='legacy'").first(),{status:'scoped_lookup_failed',provider_scope:'jav321',attempts:2});
   await assert.rejects(db.prepare("UPDATE metadata_tasks SET provider_scope='unknown' WHERE id='legacy'").run(),/provider_scope_check/);
   await assert.rejects(db.prepare("UPDATE metadata_tasks SET provider_scope='avdanyu',status='queued' WHERE id='legacy'").run(),/scope_state_check/);

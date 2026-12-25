@@ -7,12 +7,22 @@ import {provision,desiredWorkerVersion} from './github-provisioning';
 import {reconcileRemoved} from './github-removal';
 import {GitHubAuthenticationError} from './github-token';
 import {metadataRetryLimit} from './metadata-policy';
+import {metadataScopes} from './metadata-scope';
 import {capacityProtocol,knownWorkerRepositories,reconcileWorkerRuns,runnerOwners,slotOccupancy} from './github-capacity';
 
 const workflow='/actions/workflows/flow-worker.yml';
 type Run={id:string;status:string;url:string};
 type Purpose='transfer'|'browse';
 type PoolAccount=Account&{sync_until:number|null};
+const scopedMetadataProviders=metadataScopes('jav321,saved-text,avdanyu,release-cohort').map(scope=>"'"+scope+"'").join(',');
+const metadataDemand=`j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested')
+  AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
+  AND (t.provider_scope IS NULL OR t.provider_scope IN (${scopedMetadataProviders}))
+  AND (t.provider_scope IS DISTINCT FROM 'avdanyu' AND t.provider_scope IS DISTINCT FROM 'release-cohort' OR
+    t.require_review=0 AND j.status='completed' AND j.metadata_status IN ('synced','partial') AND j.metadata_version=j.metadata_synced_version
+    AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed') AND j.metadata::jsonb->>'automatic'='true'
+    AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1))
+  AND t.next_retry_at<=? AND (t.status IN ('queued','scoped_queued') OR t.status IN ('running','scoped_running') AND t.lease_until<?)`;
 async function recordFailure(env:Env,a:Account,error:unknown){
   const message=error instanceof HTTPException?error.message:'Cannot check GitHub Actions.';
   await env.DB.prepare("UPDATE accounts SET last_error=?,state=CASE WHEN ? THEN 'reconnect' ELSE state END WHERE id=? AND token=? AND state<>'removed'")
@@ -102,8 +112,15 @@ async function inspect(env:Env,a:Account,key:string){
     }
   }
   occupancy=slotOccupancy(owners,a.repository_id!,a.max_workers,a.runner_slots??5);
+  // Only the source already verified during provisioning establishes the
+  // current closed metadata capabilities. A remote repository head does not.
+  const currentScopedCapable=a.capacity_protocol===capacityProtocol&&a.worker_version===desiredWorkerVersion(env)&&!!await env.DB.prepare(`SELECT 1 FROM worker_workflows
+    WHERE account_id=? AND repository_id=? AND branch=? AND sha=? AND capacity_protocol=1 AND runner_slots=?
+    AND (expires_at IS NULL OR expires_at>?)`).bind(a.id,a.repository_id!,a.branch,a.workflow_sha,a.runner_slots??5,now()).first();
   await env.DB.prepare("UPDATE accounts SET runs=?,checked_at=?,last_error=CASE WHEN state='ready' AND capacity_protocol=1 THEN NULL ELSE last_error END WHERE id=?").bind(JSON.stringify(runs),now(),a.id).run();
-  return {account:a,runs,...occupancy,availableSlots:a.capacity_protocol===capacityProtocol?occupancy.availableSlots:[],
+  return {account:a,runs,...occupancy,currentScopedCapable,availableSlots:a.capacity_protocol===capacityProtocol?occupancy.availableSlots:[],
+    currentScopedTransfers:currentScopedCapable?owners.filter(owner=>owner.kind==='dispatch'&&owner.purpose==='transfer'&&['dispatched','observed'].includes(owner.state)
+      &&owner.repository_id===a.repository_id&&owner.admission_sha===a.workflow_sha).length:0,
     drainingTransfers:owners.filter(owner=>owner.kind==='dispatch'&&owner.purpose==='transfer'&&owner.state!=='uncertain').length,
     transfers:owners.filter(owner=>owner.kind==='dispatch'&&owner.purpose==='transfer').length};
 }
@@ -175,11 +192,11 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
       EXISTS(SELECT 1 FROM jobs WHERE media_id IS NOT NULL AND stage IN ('registered','processing','completed')
         AND ${workerTransferDue} AND attempts<max_attempts
         AND (status='queued' AND available_at<=? OR status='running' AND lease_until<?)) OR
+      EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE ${metadataDemand}) OR
+      EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS auxiliary,
       EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
-        WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
-        AND t.next_retry_at<=? AND (t.status IN ('queued','scoped_queued') OR t.status IN ('running','scoped_running') AND t.lease_until<?)) OR
-      EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS auxiliary`)
-      .bind(now(),now()+90,now(),now(),now(),now(),now(),now(),now()).first<{files:number;auxiliary:boolean}>():null;
+        WHERE t.provider_scope IN (${scopedMetadataProviders}) AND ${metadataDemand}) AS scoped_metadata`)
+      .bind(now(),now()+90,now(),now(),now(),now(),now(),now(),now(),now(),now()).first<{files:number;auxiliary:boolean;scoped_metadata:boolean}>():null;
     // Metadata for a transfer belongs to that file's existing worker demand.
     // A running worker still drains the queue, so it consumes demand as well as
     // capacity. Auxiliary metadata/scans only need one worker without files.
@@ -189,7 +206,10 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     // auxiliary runner in a spare slot instead of stranding the whole queue.
     const auxiliaryRecovery=demand?.auxiliary&&!demand.files&&!members.some(m=>
       m.account.enabled&&m.account.state==='ready'&&m.drainingTransfers>0)?1:0;
-    const desired=mode==='manual'?1:Math.max(auxiliaryRecovery,0,due-unavailableTransfers-members.reduce((sum,m)=>sum+m.transfers,0));
+    // Old uploads retain their capacity, but cannot satisfy newer scoped work.
+    // One acknowledged current dispatch covers all due scopes, even with files.
+    const scopedRecovery=demand?.scoped_metadata&&!members.some(m=>m.account.enabled&&m.account.state==='ready'&&m.currentScopedTransfers>0)?1:0;
+    const desired=mode==='manual'?1:Math.max(scopedRecovery,auxiliaryRecovery,0,due-unavailableTransfers-members.reduce((sum,m)=>sum+m.transfers,0));
     // A single warm runner drains the interactive listing queue. Count its
     // durable intent even before GitHub's run list catches up, and keep counting
     // it after it starts or goes idle between page requests.
@@ -207,16 +227,19 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     const filePriority=mode==='auto'&&usableCapacity===1&&Number(demand?.files??0)>0;
     const requested:Purpose[]=[...(browse&&!filePriority?['browse' as const]:[]),...Array.from({length:Math.min(usableCapacity,desired)},()=>'transfer' as const)];
     const submitted=[];
+    let scopedRecoveryPending=scopedRecovery>0;
     const rejected=new Set<string>();
     requests:for(const purpose of requested){
       let rejectedError:unknown;
       for(;;){
-        const next=members.filter(m=>!rejected.has(m.account.id)&&m.account.state==='ready'&&m.account.enabled&&(!target||m.account.id===target)&&m.availableSlots.length>0)
+        const next=members.filter(m=>!rejected.has(m.account.id)&&m.account.state==='ready'&&m.account.enabled&&(!target||m.account.id===target)&&m.availableSlots.length>0
+          &&(!scopedRecoveryPending||purpose!=='transfer'||m.currentScopedCapable))
           .sort((a,b)=>a.used-b.used)[0];
         if(!next){if(rejectedError)throw rejectedError;break requests;}
         try{
           const slot=next.availableSlots[0];
           submitted.push(await submit(env,next.account,key,purpose,slot));
+          if(purpose==='transfer')scopedRecoveryPending=false;
           next.availableSlots.shift();
           if(!next.slots.has(slot)){next.slots.add(slot);next.used++;total++;}break;
         }catch(error){

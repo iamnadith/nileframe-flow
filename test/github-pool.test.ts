@@ -634,6 +634,87 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.equal(posts,0);assert.ok(disabled.has(1));assert.equal(cancellations,0);
     assert.equal(await db.prepare("SELECT count(*)::int n FROM dispatches WHERE kind='probe' AND state<>'completed'").first('n'),1);
   });
+  async function scopedMetadataFixture(){
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await db.prepare("UPDATE accounts SET max_workers=5,runner_slots=4 WHERE id='1'").run();
+    await db.prepare("UPDATE worker_workflows SET runner_slots=4 WHERE account_id='1'").run();
+    await transfer(1);await db.prepare(`UPDATE jobs SET status='completed',stage='completed',media_id='bound-media',
+      metadata='{"automatic":true}',metadata_status='synced',metadata_version=1,metadata_synced_version=1 WHERE id='job-1'`).run();
+    await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,provider_scope,created_at) VALUES('scoped-demand','job-1','scoped_queued','avdanyu',?)").bind(now()).run();
+    await transfer(2);await db.prepare("UPDATE jobs SET status='running',lease_until=? WHERE id='job-2'").bind(now()+600).run();
+    await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol,runner_slots) VALUES('1','1','main','old-worker',?,1,4)").bind(now()).run();
+    async function oldRun(slot:number){
+      const id=crypto.randomUUID(),runId=51805889000+slot;
+      await db.prepare(`INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at,repository_id,slot,capacity_protocol,admission_sha,runner_slots)
+        VALUES(?,'1','observed',?,'transfer',?,?,'1',?,1,'old-worker',4)`).bind(id,String(runId),now(),now(),slot).run();
+      addRun({id:runId,display_title:'Flow '+id+' slot '+slot,slot,head_sha:'old-worker'});
+      return id;
+    }
+    await oldRun(4);return {oldRun};
+  }
+  await t.test('scoped metadata wakes one verified current worker beside an old active upload and uncertain reservation',async()=>{
+    await scopedMetadataFixture();const uncertain=await legacyReservation();
+    const held=await db.prepare('SELECT state,created_at,admission_sha FROM dispatches WHERE id=?').bind(uncertain).first();
+    await Promise.all(Array.from({length:8},()=>pool(env,'auto')));
+    assert.equal(posts,1,'One compatible dispatch covers all scoped demand despite active file demand');
+    assert.equal(runs.at(-1)!.head_sha,'head');assert.equal(runs.at(-1)!.slot,1);
+    await pool(env,'auto');assert.equal(posts,1,'Acknowledged current-pin dispatch counts while GitHub listing is delayed');
+    assert.deepEqual(await db.prepare('SELECT state,created_at,admission_sha FROM dispatches WHERE id=?').bind(uncertain).first(),held);
+    assert.equal(await db.prepare("SELECT count(*)::int n FROM dispatches WHERE state<>'completed'").first('n'),3);
+    assert.equal(cancellations,0);
+  });
+  await t.test('a current-pin uncertain POST reserves capacity but does not drain scoped work',async()=>{
+    await scopedMetadataFixture();const uncertain=await legacyReservation('1',{sha:'head',budget:4,slot:2});
+    await pool(env,'auto');assert.equal(posts,1);assert.equal(runs.at(-1)!.slot,1);
+    await pool(env,'auto');assert.equal(posts,1);
+    assert.equal(await db.prepare('SELECT state FROM dispatches WHERE id=?').bind(uncertain).first('state'),'uncertain');
+  });
+  await t.test('scoped recovery respects five total owners including unknown capacity and four admitted slots',async()=>{
+    const {oldRun}=await scopedMetadataFixture();const uncertain=await legacyReservation();
+    for(const slot of [1,2,3])await oldRun(slot);
+    const result=await pool(env,'auto');assert.equal(posts,0);assert.equal(result.total,5);
+    assert.equal(await db.prepare("SELECT count(*)::int n FROM dispatches WHERE state<>'completed'").first('n'),5);
+    assert.equal(await db.prepare('SELECT state FROM dispatches WHERE id=?').bind(uncertain).first('state'),'uncertain');
+    assert.equal(cancellations,0);
+  });
+  await t.test('scoped recovery requires verified current source and an enabled ready account',async()=>{
+    for(const variant of ['unverified','disabled','reconnect']){
+      await scopedMetadataFixture();await legacyReservation();
+      if(variant==='unverified')await db.prepare("DELETE FROM worker_workflows WHERE account_id='1' AND sha='head'").run();
+      if(variant==='disabled')await db.prepare("UPDATE accounts SET enabled=0 WHERE id='1'").run();
+      if(variant==='reconnect')await db.prepare("UPDATE accounts SET state='reconnect' WHERE id='1'").run();
+      await pool(env,'auto');assert.equal(posts,0,variant);assert.equal(cancellations,0);
+    }
+  });
+  await t.test('scoped metadata fetching is independent of Panel enabling and dashboard authorization',async()=>{
+    for(const variant of ['panel-disabled','reauthorize','disconnected']){
+      await scopedMetadataFixture();await legacyReservation();
+      if(variant==='panel-disabled')await db.prepare("UPDATE panels SET enabled=0 WHERE id='panel'").run();
+      else await db.prepare("UPDATE connections SET status=? WHERE id='connection'").bind(variant).run();
+      await pool(env,'auto');assert.equal(posts,1,variant);
+      await pool(env,'auto');assert.equal(posts,1,'The acknowledged compatible runner still covers metadata demand');
+      await db.prepare("UPDATE panels SET enabled=1 WHERE id='panel'").run();
+      await db.prepare("UPDATE connections SET status='connected' WHERE id='connection'").run();
+    }
+  });
+  await t.test('scoped recovery excludes future terminal paused review deleted and ineligible metadata',async()=>{
+    for(const variant of ['future','exhausted','terminal','paused','review','deleted','blocked','automatic-disabled','manual']){
+      await scopedMetadataFixture();
+      if(variant==='future')await db.prepare("UPDATE metadata_tasks SET next_retry_at=? WHERE id='scoped-demand'").bind(now()+600).run();
+      if(variant==='exhausted')await db.prepare("UPDATE metadata_tasks SET attempts=3 WHERE id='scoped-demand'").run();
+      if(variant==='terminal')await db.prepare("UPDATE metadata_tasks SET status='scoped_no_match' WHERE id='scoped-demand'").run();
+      if(variant==='paused')await db.prepare("UPDATE jobs SET status='paused' WHERE id='job-1'").run();
+      if(variant==='review')await db.prepare("UPDATE metadata_tasks SET require_review=1 WHERE id='scoped-demand'").run();
+      if(variant==='deleted')await db.prepare("UPDATE jobs SET panel_deleted_at=? WHERE id='job-1'").bind(now()).run();
+      if(variant==='blocked')await db.prepare("UPDATE jobs SET status='blocked',error='panel_approval_required' WHERE id='job-1'").run();
+      if(variant==='automatic-disabled')await db.prepare('UPDATE metadata_preferences SET auto_fetch_new=0 WHERE id=1').run();
+      if(variant==='manual')await db.prepare("UPDATE jobs SET metadata='{}' WHERE id='job-1'").run();
+      await pool(env,'auto');assert.equal(posts,0,variant);
+      await db.prepare("UPDATE panels SET enabled=1 WHERE id='panel'").run();
+      await db.prepare("UPDATE connections SET status='connected' WHERE id='connection'").run();
+      await db.prepare('UPDATE metadata_preferences SET auto_fetch_new=1 WHERE id=1').run();
+    }
+  });
   await t.test('removal cancels all owned pending/running workers including the sixth scheduled run after a rename',async()=>{
     await reset();repositoryNames[1]='renamed';
     for(let slot=1;slot<=5;slot++)addRun({display_title:'Flow '+crypto.randomUUID()+' slot '+slot,slot});

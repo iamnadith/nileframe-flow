@@ -22,7 +22,9 @@ export async function queueAvdanyuMetadata(env:Env,limit=5){
     let saved;try{saved=JSON.parse(row.metadata);}catch{continue;}
     if(saved?.automatic!==true)continue;
     const identity=metadataContentIdentity(row.metadata,row.reference_code);
-    if(!identity)continue;
+    // Existing avdanyu-only runners advertised their scope before LibreDMM
+    // targets existed. The new repair scope handles those targets safely.
+    if(!identity||identity.provider!=='r18dev')continue;
     const hash=(await metadataContentIdentityHash(identity))!;
     if(hash===row.avdanyu_lookup_hash)continue;
     const results=await env.DB.batch([

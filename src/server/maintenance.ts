@@ -1,4 +1,5 @@
 import {queueAvdanyuMetadata} from './metadata-avdanyu';
+import {queueCohortRepair} from './metadata-cohort-repair';
 import {recoverMetadataCastCredits} from './metadata-cast-recovery';
 import {recoverMetadataLanguageFlags} from './metadata-language-recovery';
 import {recoverSavedTextValidationRetries} from './metadata-validation-retry';
@@ -22,6 +23,7 @@ export async function maintain(env: Env) {
   await recoverMetadataCastCredits(env,5);
   await reconcileTechnicalTags(env,5);
   await queueSavedTextRecovery(env,5);
+  await queueCohortRepair(env,25);
   await queueAvdanyuMetadata(env,25);
   await scheduleDeferredMetadata(env);
   await recoverSavedTextValidationRetries(env);

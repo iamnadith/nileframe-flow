@@ -23,3 +23,25 @@ test('the shared queued identity hash binds reference, CID and URL while timesta
     assert.notEqual(hash,await metadataContentIdentityHash({...identity,...change}));
   assert.equal(await metadataContentIdentityHash(null),null);
 });
+test('LibreDMM identity requires exact saved API field evidence and a matching official DMM product URL',()=>{
+  const api='https://www.libredmm.com/api/v1/movies/'+reference,contentId='h_123id00001';
+  const source={...proof,provider:'libredmm',sourceUrl:api};
+  const productUrl='https://video.dmm.co.jp/av/content/?id='+contentId;
+  const data={patch:{referenceCode:reference},provenance:{referenceCode:source},projectData:{contentId,providerData:{libredmm:{referenceCode:reference,contentId,
+    preferredProduct:{contentId,sourceUrl:productUrl},fieldProvenance:{contentId:source}}}}};
+  assert.deepEqual(metadataContentIdentity(JSON.stringify(data),reference,time),{provider:'libredmm',referenceCode:reference,contentId,sourceUrl:api,fetchedAt:source.fetchedAt,productUrl});
+  for(const change of ['productHost','productCid','productPath','api','proof','future','topCid','missingProduct']){
+    const value=JSON.parse(JSON.stringify(data)),record=value.projectData.providerData.libredmm;
+    if(change==='productHost')record.preferredProduct.sourceUrl=productUrl.replace('video.dmm.co.jp','video.dmm.co.jp.evil.test');
+    if(change==='productCid')record.preferredProduct.sourceUrl=productUrl.replace(contentId,'wrong001');
+    if(change==='productPath')record.preferredProduct.sourceUrl='https://video.dmm.co.jp/other/?id='+contentId;
+    if(change==='api')value.provenance.referenceCode.sourceUrl=api.replace(reference,'OTHER-001');
+    if(change==='proof')record.fieldProvenance.contentId.provider='manual';
+    if(change==='future')record.fieldProvenance.contentId.fetchedAt='2026-01-03T00:00:00Z';
+    if(change==='topCid')value.projectData.contentId='wrong001';
+    if(change==='missingProduct')delete record.preferredProduct;
+    assert.equal(metadataContentIdentity(JSON.stringify(value),reference,time),null,change);
+  }
+  const dual={...data,patch:{referenceCode:reference,title:'Title'},provenance:{referenceCode:proof,title:source}};
+  assert.equal(metadataContentIdentity(JSON.stringify(dual),reference,time)?.provider,'r18dev');
+});
