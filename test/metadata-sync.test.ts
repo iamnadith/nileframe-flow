@@ -411,12 +411,17 @@ test('registered metadata recovers uncertain acknowledgements without crossing a
     await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,created_at) VALUES(?,?,'queued',?)").bind(taskId,f.id,now()).run();
     const {task}=await expect(await call('/metadata/claim',{}),200);
     const nextCast=replacement==='missing'?cast.slice(0,1):[cast[0],{name:'Different Actor',englishAvailable:true,sources:[{provider:'avchecker',sourceId:'/actor/different/'}]}];
-    const patch={referenceCode:'SYNC-001',title:'A fresh source title',performers:nextCast.map(person=>person.name)};
+    const patch={referenceCode:'SYNC-001',title:'A fresh source title',semanticDescription:'Independent release synopsis',performers:nextCast.map(person=>person.name)};
     const next={provider:'multi-source',referenceCode:'SYNC-001',patch,provenance:Object.fromEntries(Object.keys(patch).map(field=>[field,f.metadata.provenance.title])),projectData:{presentation:{language:'en',formatVersion:7},cast:nextCast}};
     await expect(await call('/metadata/'+taskId+'/result',{claimToken:task.claimToken,candidates:[next]}),200);
     const metadata=JSON.parse((await read(f.id)).metadata);
     assert.deepEqual(metadata.patch.performers,['English Lead','English Actor']);assert.equal(metadata.projectData.castSummary.needsIdentityReview,true);
     assert.ok(metadata.projectData.presentation.notes.includes('Previous verified cast retained because this lookup omitted existing credits.'));
+    assert.equal(metadata.patch.title,patch.title);
+    assert.equal(metadata.patch.semanticDescription,patch.semanticDescription);
+    assert.deepEqual(metadata.provenance.semanticDescription,next.provenance.semanticDescription);
+    assert.deepEqual(metadata.projectData.cast,cast);
+    assert.deepEqual(metadata.projectData.entities.filter((entry:{kind:string})=>entry.kind==='performer'),f.projectData.entities);
   });
   for(const [version,older] of [[4,3],[5,4],[6,5],[7,6]])await t.test(`an older automatic worker result cannot downgrade a verified v${version} cast record`,async()=>{
     const f=await fixture(),taskId=crypto.randomUUID();

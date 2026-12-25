@@ -68,16 +68,29 @@ export function preserveVerifiedEnglish(incoming:z.infer<typeof metadataCandidat
   const priorCast=Array.isArray(prior.projectData.cast)?prior.projectData.cast:[];
   const nextCast=Array.isArray(incoming.projectData.cast)?incoming.projectData.cast:[];
   const nextCredits=new Set(nextCast.flatMap(creditKeys));
-  if(Number(display.formatVersion)>=7&&(priorCast.some(person=>{const keys=creditKeys(person);return keys.length>0&&!keys.some(key=>nextCredits.has(key));})||
-    (prior.patch.performers?.length??0)>(incoming.patch.performers?.length??0))){
+  const keepCast=Number(display.formatVersion)>=7&&(priorCast.some(person=>{const keys=creditKeys(person);return keys.length>0&&!keys.some(key=>nextCredits.has(key));})||
+    (prior.patch.performers?.length??0)>(incoming.patch.performers?.length??0));
+  if(keepCast){
     const summary=prior.projectData.castSummary&&typeof prior.projectData.castSummary==='object'?prior.projectData.castSummary:{};
-    return {...prior,projectData:{...prior.projectData,castSummary:{...summary,needsIdentityReview:true},presentation:{...display,
-      notes:[...(Array.isArray(display.notes)?display.notes:[]).filter(note=>note!=='Previous verified cast retained because this lookup omitted existing credits.'),'Previous verified cast retained because this lookup omitted existing credits.'].slice(-50)}}};
+    const note='Previous verified cast retained because this lookup omitted existing credits.';
+    const castSummary={...summary,needsIdentityReview:true};
+    if(!prior.patch.performers?.length||prior.projectData.contentId!==incoming.projectData.contentId)
+      return {...prior,projectData:{...prior.projectData,castSummary,presentation:{...display,
+        notes:[...new Set([...(Array.isArray(display.notes)?display.notes:[]),note])].slice(-50)}}};
+    // A weaker cast result must not discard independently verified text or tags.
+    // Keep the complete credit graph together with its original field proof.
+    incoming={...incoming,projectData:{...incoming.projectData,cast:priorCast,castSummary,
+      performerLookups:prior.projectData.performerLookups}};
   }
   const currentFullCast=Number(nextDisplay.formatVersion)>=4&&Array.isArray(incoming.projectData.cast)&&incoming.projectData.cast.length>0;
   const missing=new Set(Array.isArray(nextDisplay.untranslatedFields)?nextDisplay.untranslatedFields:[]);
   const priorMissing=new Set(Array.isArray(display.untranslatedFields)?display.untranslatedFields:[]);
   const patch:Record<string,unknown>={...incoming.patch},proof={...incoming.provenance},kept=new Set<string>();
+  if(keepCast){
+    patch.performers=prior.patch.performers;proof.performers=prior.provenance.performers;
+    kept.add('performers');
+    if(priorMissing.has('performers'))missing.add('performers');else missing.delete('performers');
+  }
   const oldDisplay=prior.projectData.titleDisplay as {method?:string;fullTitle?:string}|undefined;
   const oldCleanup=prior.projectData.titleCleanup as {originalTitle?:string}|undefined;
   const repairingExcerpt=Number(nextDisplay.formatVersion)>=6&&oldDisplay?.method==='source-excerpt';
@@ -105,7 +118,7 @@ export function preserveVerifiedEnglish(incoming:z.infer<typeof metadataCandidat
   const entities=new Map<string,unknown>();
   for(const [records,old] of [[incoming.projectData.entities,false],[prior.projectData.entities,true]] as const){
     for(const entry of Array.isArray(records)?records:[]){
-      if(!entry||typeof entry!=='object'||old&&!kept.has(kinds[entry.kind]))continue;
+      if(!entry||typeof entry!=='object'||old&&!kept.has(kinds[entry.kind])||keepCast&&!old&&entry.kind==='performer')continue;
       const key=JSON.stringify([entry.kind,entry.provider,entry.sourceId]);
       if(old||!entities.has(key))entities.set(key,entry);
     }
@@ -123,12 +136,19 @@ export function preserveVerifiedEnglish(incoming:z.infer<typeof metadataCandidat
     }
   }
   const mergedProject={...prior.projectData,...incoming.projectData};
+  const presentation={...nextDisplay};
+  if(keepCast){
+    const originals=(current:unknown,previous:unknown)=>({...current as object,performers:(previous as {performers?:unknown})?.performers});
+    mergedProject.original=originals(incoming.projectData.original,prior.projectData.original);
+    presentation.original=originals(nextDisplay.original,display.original);
+    presentation.notes=[...new Set([...(Array.isArray(nextDisplay.notes)?nextDisplay.notes:[]),'Previous verified cast retained because this lookup omitted existing credits.'])].slice(-50);
+  }
   mergedProject.translationPending=(Array.isArray(incoming.projectData.translationPending)?incoming.projectData.translationPending:[])
     .filter(field=>typeof field==='string'&&(!kept.has(field)||missing.has(field)));
   if(repairingExcerpt)delete mergedProject.titleDisplay;
   return metadataCandidate.parse({...incoming,provider:'multi-source',patch,provenance:proof,projectData:{...mergedProject,
-    ...(summary?{completeness:summary}:{}),entities:[...entities.values()].slice(0,1024),presentation:{...nextDisplay,untranslatedFields:[...missing],
-      notes:(Array.isArray(nextDisplay.notes)?nextDisplay.notes:[]).filter(note=>typeof note==='string'&&(!kept.has('title')||!/(?:English.*title.*unavailable|retains the original source video title)/i.test(note))&&(!kept.has('semanticDescription')||!/^English semanticDescription is pending/i.test(note)))}}});
+    ...(summary?{completeness:summary}:{}),entities:[...entities.values()].slice(0,1024),presentation:{...presentation,untranslatedFields:[...missing],
+      notes:(Array.isArray(presentation.notes)?presentation.notes:[]).filter(note=>typeof note==='string'&&(!kept.has('title')||!/(?:English.*title.*unavailable|retains the original source video title)/i.test(note))&&(!kept.has('semanticDescription')||!/^English semanticDescription is pending/i.test(note)))}}});
 }
 
 // Automation can update source-backed fields, but cannot infer consent to
@@ -175,6 +195,15 @@ export function mergeAutomaticMetadata(incoming:MetadataCandidate,saved:string,r
     return output;
   };
   const projectData=mergeProject(project,retained.projectData);
+  // Complete lookups can omit the empty pending list. Do not reintroduce
+  // resolved language flags from the previous version and trigger a second sync.
+  if(Array.isArray(projectData.translationPending)){
+    const pending=Array.isArray(retained.projectData.translationPending)?retained.projectData.translationPending:[];
+    const untranslated=(retained.projectData.presentation as {untranslatedFields?:unknown[]})?.untranslatedFields;
+    projectData.translationPending=projectData.translationPending.filter(field=>
+      !['title','semanticDescription','caption'].includes(field)||pending.includes(field)||
+      Array.isArray(untranslated)&&untranslated.includes(field)||!retained.patch[field as keyof MetadataCandidate['patch']]);
+  }
   // A later complete translation must not inherit the previous preview marker.
   const translations=retained.projectData.translations as Record<string,unknown>|undefined;
   if(translations?.semanticDescription)projectData.translations={...(projectData.translations as Record<string,unknown>),semanticDescription:translations.semanticDescription};

@@ -12,8 +12,7 @@ import {Field,FieldGroup,FieldLabel} from './ui/field';
 import {Select,SelectContent,SelectGroup,SelectItem,SelectTrigger,SelectValue} from './ui/select';
 import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from './ui/table';
 
-const metadataState=(job:Job)=>['queued','running','review'].includes(job.lookup_status??'')?job.lookup_status!:job.metadata_status??'pending';
-const labels:Record<string,string>={queued:'Fetch queued',running:'Fetching sources',review:'Needs review',pending:'Not fetched',approved:'Sync queued',synced:'Synced',partial:'Synced; metadata gaps remain',conflict:'Panel edits preserved',lookup_failed:'Lookup needs attention',no_match:'No match'};
+import {metadataState,metadataLabel as state,metadataLabels as labels} from '@/lib/metadata-state';
 
 export function MetadataWorkspace({jobs:initialJobs,onTrace,onChange:notify}:{jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void}){
  const media=useResource<{jobs:Job[]}>('/jobs?scope=metadata');
@@ -32,7 +31,6 @@ export function MetadataWorkspace({jobs:initialJobs,onTrace,onChange:notify}:{jo
   setBusy(false);setSelected([]);onChange();
   if(failed)toast.error(`${failed} lookup requests could not be queued. Other requests were saved.`);else toast.success(`Metadata requested for ${selectedJobs.length} media.`);
  }
- const state=(job:Job)=>{const label=labels[metadataState(job)]??metadataState(job);return ['synced','partial'].includes(job.metadata_status??'')&&['queued','running'].includes(job.lookup_status??'')?'Synced - '+(job.lookup_status==='queued'?'update queued':'updating'):label;};
  const toggle=(id:string,value:boolean)=>setSelected(previous=>value?[...new Set([...previous,id])]:previous.filter(item=>item!==id));
  return <section className="flex min-w-0 flex-col gap-4" aria-label="Media metadata workspace">
   <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-base font-semibold">Media metadata</h2><p className="text-xs text-muted-foreground">Verified source results sync automatically to the exact media. Review records whenever you want to correct fields.</p></div><Button variant="outline" disabled={busy||!selectedJobs.length} onClick={()=>void fetchSelected()}><RefreshCw data-icon="inline-start" className={busy?'animate-spin':undefined}/>Fetch selected{selectedJobs.length?` (${selectedJobs.length})`:''}</Button></div>

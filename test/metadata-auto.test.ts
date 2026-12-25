@@ -18,6 +18,15 @@ function candidate(title='Published English title',formatVersion=7){
     projectData:{presentation:{language:'en',formatVersion},tagPolicyVersion:1}});
 }
 
+test('fresh verified fields clear stale pending flags before the first sync',()=>{
+  const saved=candidate();
+  saved.projectData.translationPending=['title','semanticDescription','caption'];
+  const next=candidate();
+  next.patch.semanticDescription='Completed translation';next.provenance.semanticDescription=proof;
+  const merged=mergeAutomaticMetadata(next,JSON.stringify({...saved,automatic:true}),code);
+  assert.deepEqual(merged?.projectData.translationPending,['caption']);
+});
+
 test('a translation preview fills only an empty description and never sticks to a later complete translation',()=>{
   const incoming=candidate(),preview='First sentence. …';
   incoming.patch.semanticDescription=preview;incoming.provenance.semanticDescription=proof;
