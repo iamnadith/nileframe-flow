@@ -60,6 +60,14 @@ test('registered metadata recovers uncertain acknowledgements without crossing a
     const uploadReceipt=(revision:number)=>({status:'registered',assetId:asset,uploadId:upload,workId:id,mediaId:claim.media_id,installationId:installation,generation:claim.generation,declaredSha256:claim.sha256,objectKey:claim.object_key,metadataRevision:revision});
     return {id,claim,metadata,projectData,receipt,sync,uploadReceipt};
   }
+  await t.test('a supplied English description clears stale pending-translation diagnostics',async()=>{
+    const f=await fixture(),original=globalThis.fetch;
+    const metadata={...f.metadata,patch:{...f.metadata.patch,semanticDescription:'Verified English synopsis'},projectData:{...f.projectData,presentation:{language:'en',formatVersion:7},translationPending:['semanticDescription']}};
+    await db.prepare('UPDATE jobs SET metadata=? WHERE id=?').bind(JSON.stringify(metadata),f.id).run();
+    globalThis.fetch=async()=>Response.json({...f.receipt,applied:[...f.receipt.applied,'semanticDescription']});
+    try{await expect(await f.sync(),200);assert.equal((await read(f.id)).metadata_status,'synced');}
+    finally{globalThis.fetch=original;}
+  });
   await t.test('an existing explicit review fence blocks panel synchronization until manual approval',async()=>{
     const f=await fixture(),original=globalThis.fetch;let requests=0;
     await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,require_review,created_at) VALUES(?,?,'review',1,?)").bind(crypto.randomUUID(),f.id,now()).run();

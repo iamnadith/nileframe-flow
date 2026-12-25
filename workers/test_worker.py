@@ -83,6 +83,8 @@ class JavGuruContract(unittest.TestCase):
 
 class MetadataContract(unittest.TestCase):
     def setUp(self):
+        jav321=patch.object(runner,'jav321_metadata',side_effect=ValueError('The provider did not return a recognized metadata page'))
+        jav321.start();self.addCleanup(jav321.stop)
         translator=patch.object(runner,'translate_source_text',side_effect=ValueError('Offline translation fixture'))
         translator.start();self.addCleanup(translator.stop)
         catalogs=patch.object(runner,'english_catalog_metadata',side_effect=ValueError('The provider did not return a recognized metadata page'))
@@ -177,6 +179,8 @@ class MetadataContract(unittest.TestCase):
 
 class JavDBContract(unittest.TestCase):
     def setUp(self):
+        jav321=patch.object(runner,'jav321_metadata',side_effect=ValueError('The provider did not return a recognized metadata page'))
+        jav321.start();self.addCleanup(jav321.stop)
         translator=patch.object(runner,'translate_source_text',side_effect=ValueError('Offline translation fixture'))
         translator.start();self.addCleanup(translator.stop)
         catalogs=patch.object(runner,'english_catalog_metadata',side_effect=ValueError('The provider did not return a recognized metadata page'))
@@ -261,6 +265,8 @@ class JavDBContract(unittest.TestCase):
 
 class JavLibraryContract(unittest.TestCase):
     def setUp(self):
+        jav321=patch.object(runner,'jav321_metadata',side_effect=ValueError('The provider did not return a recognized metadata page'))
+        jav321.start();self.addCleanup(jav321.stop)
         translator=patch.object(runner,'translate_source_text',side_effect=ValueError('Offline translation fixture'))
         translator.start();self.addCleanup(translator.stop)
         catalogs=patch.object(runner,'english_catalog_metadata',side_effect=ValueError('The provider did not return a recognized metadata page'))

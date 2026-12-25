@@ -96,10 +96,12 @@ test('metadata collection defaults to automatic verified sync and preserves exac
   const job=await createJob(env,input('code-change'));
   await db.prepare("UPDATE jobs SET media_id='exact-media',stage='completed',status='completed',bytes=1000,uploaded_bytes=1000 WHERE id=?").bind(job.id).run();
   await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,claim_hash,lease_until,created_at) VALUES(?,?,'running','old-claim',9999999999,0)").bind(crypto.randomUUID(),job.id).run();
+  await db.prepare("UPDATE metadata_tasks SET provider_scope='jav321' WHERE job_id=?").bind(job.id).run();
   const updated=await updateReferenceCode(env,job.id,'NEW-002',job.metadata_version,job.reference_code);
   assert.equal(updated.asset_id,job.asset_id);assert.equal(updated.upload_id,job.upload_id);assert.equal(updated.media_id,'exact-media');assert.equal(updated.generation,job.generation);
   assert.equal(updated.bytes,1000);assert.equal(updated.uploaded_bytes,1000);assert.equal(updated.reference_code,'NEW-002');
   const task=await tasks(job.id);assert.equal(task?.status,'not_requested');assert.equal(task?.claim_hash,null);assert.equal(task?.lease_until,null);
+  assert.equal(await db.prepare('SELECT provider_scope FROM metadata_tasks WHERE job_id=?').bind(job.id).first('provider_scope'),null);
   await assert.rejects(updateReferenceCode(env,job.id,'OTHER-003',job.metadata_version,job.reference_code));
   assert.equal((await tasks(job.id))?.status,'not_requested');
  });

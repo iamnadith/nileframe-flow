@@ -51,7 +51,7 @@ export async function updateReferenceCode(env:Env,id:string,code:string,version:
       WHERE id=? AND metadata_version=? AND (?::text IS NULL OR reference_code=?) RETURNING *`)
       .bind(code,metadata,now(),now(),id,version,previousCode??null,previousCode??null),
     env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at,status) SELECT ?,id,?,'not_requested' FROM jobs WHERE id=? AND metadata=?
-      ON CONFLICT(job_id) DO UPDATE SET status='not_requested',error=NULL,claim_hash=NULL,account_id=NULL,lease_until=NULL,attempts=0,next_retry_at=0,created_at=excluded.created_at`)
+      ON CONFLICT(job_id) DO UPDATE SET status='not_requested',provider_scope=NULL,error=NULL,claim_hash=NULL,account_id=NULL,lease_until=NULL,attempts=0,next_retry_at=0,created_at=excluded.created_at`)
       .bind(crypto.randomUUID(),now(),id,metadata),
     env.DB.prepare("UPDATE metadata_candidates SET status='rejected' WHERE job_id=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)")
       .bind(id,id,metadata),

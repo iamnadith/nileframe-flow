@@ -487,6 +487,17 @@ if(process.argv.includes('--test-build')){
     assert.equal(Number(cleaned.job.metadata_version),Number(automaticallySynced.job.metadata_version)+1);
     assert.deepEqual((await panel.db.query('SELECT tags FROM media WHERE id=$1',[job.media_id])).rows[0].tags,['Drama']);
     assert.equal(puts,before);
+    await flow.db.query("UPDATE metadata_tasks SET provider_scope='jav321',status='queued',attempts=0,claim_hash=NULL,lease_until=NULL,created_at=extract(epoch FROM now())::bigint WHERE job_id=$1",[job.id]);
+    const scoped=(await expect(await workerCall('/metadata/claim',{}),200)).task;
+    assert.equal(scoped.jobId,job.id);assert.deepEqual(scoped.lookupProviders,['jav321']);
+    const supplementalPatch={referenceCode:'SAMPLE-001',title:'Other provider title',tags:['Drama']};
+    const supplementalProof={provider:'jav321',referenceCode:'SAMPLE-001',sourceUrl:'https://www.jav321.com/video/fixture00001',fetchedAt:new Date().toISOString()};
+    const supplemented=await expect(await workerCall('/metadata/'+scoped.id+'/result',{claimToken:scoped.claimToken,candidates:[{provider:'jav321',referenceCode:'SAMPLE-001',patch:supplementalPatch,provenance:Object.fromEntries(Object.keys(supplementalPatch).map(field=>[field,supplementalProof])),projectData:{presentation:{language:'en',formatVersion:7},series:'Provider-scoped sample series',fieldProvenance:{series:supplementalProof}}}]}),200);
+    assert.equal(supplemented.autoApproved,true);
+    await runWorker();
+    const supplementalMedia=(await panel.db.query('SELECT m.title,m.performers,p.project_data FROM media m JOIN nileframe_project_assets p ON p.media_id=m.id WHERE p.asset_id=$1',[job.asset_id])).rows[0];
+    assert.equal(supplementalMedia.title,'Automatically synchronized sample title');assert.deepEqual(supplementalMedia.performers,credits);
+    assert.equal(supplementalMedia.project_data.series,'Provider-scoped sample series');assert.equal(puts,before);
 
   });
   const directorGroup='custom-fixture-director',manualGroup='custom-fixture-manual';

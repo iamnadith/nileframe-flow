@@ -84,6 +84,34 @@ test('automatic metadata promotion uses current exact verified candidates with i
     const id=crypto.randomUUID();await db.prepare('INSERT INTO metadata_candidates(id,job_id,provider,reference_code,data,provenance,created_at) VALUES(?,?,?,?,?,?,?)')
       .bind(id,f.id,value.provider,value.referenceCode,JSON.stringify({patch:value.patch,projectData:value.projectData}),JSON.stringify(value.provenance),f.created+offset).run();return id;
   }
+  await t.test('explicit Fetch expands queued provider scope once and never hijacks a running lookup',async()=>{
+    const f=await fixture({},0,'queued');
+    await db.prepare("UPDATE metadata_tasks SET provider_scope='jav321',attempts=2 WHERE id=?").bind(f.taskId).run();
+    const fetch=()=>api.request('/jobs/'+f.id+'/metadata/enrich',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'},env);
+    assert.equal((await fetch()).status,200);
+    assert.equal(await db.prepare('SELECT provider_scope FROM metadata_tasks WHERE id=?').bind(f.taskId).first('provider_scope'),null);
+    assert.equal(await db.prepare('SELECT attempts FROM metadata_tasks WHERE id=?').bind(f.taskId).first('attempts'),0);
+    assert.equal((await (await fetch()).json()).alreadyQueued,true);
+    await db.prepare("UPDATE metadata_tasks SET provider_scope='jav321',status='running',lease_until=? WHERE id=?").bind(now()+3600,f.taskId).run();
+    assert.equal((await (await fetch()).json()).alreadyQueued,true);
+    assert.equal(await db.prepare('SELECT provider_scope FROM metadata_tasks WHERE id=?').bind(f.taskId).first('provider_scope'),'jav321');
+  });
+  await t.test('durable provider scope supplements a saved record without replacing its title',async()=>{
+    const previous=candidate('Existing published title'),f=await fixture({...previous,automatic:true},2);
+    await db.prepare("UPDATE metadata_tasks SET provider_scope='jav321' WHERE id=?").bind(f.taskId).run();
+    const incoming=candidate('Different source title');incoming.patch.studio='Additional verified studio';
+    incoming.provenance.studio=proof;
+    assert.equal((await result(f,[incoming])).autoApproved,true);
+    const saved=await read(f.id);assert.equal(saved.metadata.patch.title,'Existing published title');
+    assert.equal(saved.metadata.patch.studio,'Additional verified studio');
+  });
+  await t.test('expanded provider warnings do not reject a matching verified result',async()=>{
+    const f=await fixture(),errors=Array.from({length:11},(_,i)=>({provider:'provider-'+i,error:'Provider request failed (HTTP 403).'}));
+    const response=await api.request('/metadata/'+f.taskId+'/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({claimToken:token,candidates:[candidate()],errors})},env);
+    assert.equal(response.status,200);assert.equal((await response.json()).autoApproved,true);
+    const stored=await db.prepare('SELECT error FROM metadata_tasks WHERE id=?').bind(f.taskId).first<string>('error');
+    assert.equal(JSON.parse(stored!).length,11);
+  });
   await t.test('verified manual-request result autoapproves and preserves asset identity and saved descriptions',async()=>{
     const f=await fixture({patch:{title:'My editorial title',semanticDescription:'Published JPD description'},provenance:{semanticDescription:proof},projectData:{original:{semanticDescription:'Original JPD source'}}},3);
     assert.equal((await result(f,[candidate()])).autoApproved,true);

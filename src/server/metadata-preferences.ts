@@ -21,7 +21,7 @@ export async function queueInitialMetadata(env:Env,jobId:string){
   return env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at)
     SELECT ?,j.id,? FROM jobs j WHERE j.id=? AND (j.reference_code<>'' OR j.kind='download') AND j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested')
     AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)
-    ON CONFLICT(job_id) DO UPDATE SET status='queued',require_review=0,error=NULL,next_retry_at=0,created_at=excluded.created_at
+    ON CONFLICT(job_id) DO UPDATE SET status='queued',require_review=0,provider_scope=NULL,error=NULL,next_retry_at=0,created_at=excluded.created_at
     WHERE metadata_tasks.status='not_requested' AND metadata_tasks.claim_hash IS NULL`).bind(crypto.randomUUID(),now(),jobId).run();
 }
 
@@ -36,6 +36,6 @@ export async function queueMissingInitialMetadata(env:Env,limit=50){
     AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)
     AND (t.job_id IS NULL OR t.status='not_requested' AND t.claim_hash IS NULL)
     ORDER BY j.created_at,j.id LIMIT ?
-    ON CONFLICT(job_id) DO UPDATE SET status='queued',require_review=0,error=NULL,next_retry_at=0,created_at=excluded.created_at
+    ON CONFLICT(job_id) DO UPDATE SET status='queued',require_review=0,provider_scope=NULL,error=NULL,next_retry_at=0,created_at=excluded.created_at
     WHERE metadata_tasks.status='not_requested' AND metadata_tasks.claim_hash IS NULL`).bind(now(),size).run();
 }

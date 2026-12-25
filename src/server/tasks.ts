@@ -29,8 +29,8 @@ metadataRoutes.post('/jobs/:id/metadata/enrich',async c=>{
   const job=await c.env.DB.prepare('SELECT id,reference_code FROM jobs WHERE id=? AND panel_deleted_at=0').bind(c.req.param('id')).first<{id:string;reference_code:string}>();
   if(!job)throw new HTTPException(404,{message:'Media not found.'});
   const queued=await c.env.DB.batch([
-    c.env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at,require_review) VALUES(?,?,?,1) ON CONFLICT(job_id) DO UPDATE SET require_review=1,status='queued',error=NULL,claim_hash=NULL,account_id=NULL,lease_until=NULL,attempts=0,next_retry_at=0,created_at=excluded.created_at
-      WHERE metadata_tasks.status<>'queued' AND (metadata_tasks.status<>'running' OR coalesce(metadata_tasks.lease_until,0)<?)`).bind(crypto.randomUUID(),job.id,now(),now()),
+    c.env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at,require_review) VALUES(?,?,?,1) ON CONFLICT(job_id) DO UPDATE SET require_review=1,status='queued',provider_scope=NULL,error=NULL,claim_hash=NULL,account_id=NULL,lease_until=NULL,attempts=0,next_retry_at=0,created_at=excluded.created_at
+      WHERE (metadata_tasks.status<>'queued' OR metadata_tasks.provider_scope IS NOT NULL) AND (metadata_tasks.status<>'running' OR coalesce(metadata_tasks.lease_until,0)<?)`).bind(crypto.randomUUID(),job.id,now(),now()),
     c.env.DB.prepare("UPDATE jobs SET metadata_status=CASE WHEN metadata_status IN ('approved','synced','conflict','partial') THEN metadata_status ELSE 'pending' END WHERE id=? AND reference_code=?").bind(job.id,job.reference_code),
   ]);
   if(!queued[0].meta.changes)return c.json({queued:true,alreadyQueued:true});
@@ -68,10 +68,10 @@ workerTasks.post('/metadata/claim',async c=>{
   const token=random();
   const task=await c.env.DB.prepare(`UPDATE metadata_tasks SET status='running',claim_hash=?,account_id=?,lease_until=?,attempts=attempts+1,run_id=?
     WHERE id=(SELECT t.id FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE j.panel_deleted_at=0 AND t.attempts<${metadataRetryLimit} AND t.next_retry_at<=? AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND (t.status='queued' OR (t.status='running' AND t.lease_until<?)) ORDER BY t.created_at LIMIT 1 FOR UPDATE OF t SKIP LOCKED) RETURNING *`)
-    .bind(await digest(token),c.get('account'),now()+240,c.get('workerRun'),now(),now()).first<{id:string;job_id:string}>();
+    .bind(await digest(token),c.get('account'),now()+240,c.get('workerRun'),now(),now()).first<{id:string;job_id:string;provider_scope:string|null}>();
   if(!task)return c.json({task:null});
   const job=await c.env.DB.prepare('SELECT reference_code,title,source_url,metadata_version,metadata FROM jobs WHERE id=?').bind(task.job_id).first<{reference_code:string;title:string;source_url:string;metadata_version:number;metadata:string}>();
-  return c.json({task:{id:task.id,jobId:task.job_id,referenceCode:job!.reference_code,sourceTitle:job!.title,sourceUrl:/^https?:\/\//.test(job!.source_url)?job!.source_url:undefined,metadataVersion:job!.metadata_version,providerHints:metadataSourceHints(job!.metadata,job!.reference_code),identityHints:metadataIdentityHints(job!.metadata,job!.reference_code),claimToken:token}});
+  return c.json({task:{id:task.id,jobId:task.job_id,referenceCode:job!.reference_code,sourceTitle:job!.title,sourceUrl:/^https?:\/\//.test(job!.source_url)?job!.source_url:undefined,metadataVersion:job!.metadata_version,...(task.provider_scope==='jav321'?{lookupProviders:['jav321']}:{}),providerHints:metadataSourceHints(job!.metadata,job!.reference_code),identityHints:metadataIdentityHints(job!.metadata,job!.reference_code),claimToken:token}});
 });
 workerTasks.post('/metadata/:id/reference',async c=>{
   const input=z.object({claimToken:z.string().length(43),sourceUrl:z.string().url().max(2048),referenceCode:z.string().regex(/^(?:FC2-PPV-\d{5,10}|[A-Z]{2,12}-\d{2,8})$/),expectedReferenceCode:z.string().max(255),expectedVersion:z.number().int().nonnegative(),evidence:z.array(z.string().min(1).max(120)).min(1).max(20)}).strict().parse(await boundedJson(c.req.raw));
@@ -88,9 +88,9 @@ workerTasks.post('/metadata/:id/reference',async c=>{
   return c.json({referenceCode:input.referenceCode,changed:true});
 });
 workerTasks.post('/metadata/:id/result',async c=>{
-  const input=z.object({claimToken:z.string().length(43),candidates:z.array(candidate).max(10),errors:z.array(z.object({provider:z.string().max(100),error:z.string().max(200)})).max(10).default([])}).parse(await boundedJson(c.req.raw,1_000_000));
-  const task=await c.env.DB.prepare("SELECT t.job_id,t.attempts,t.require_review,j.reference_code,j.metadata,j.metadata_version FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND t.status='running' AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?")
-    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;metadata:string;metadata_version:number;require_review:number}>();
+  const input=z.object({claimToken:z.string().length(43),candidates:z.array(candidate).max(10),errors:z.array(z.object({provider:z.string().max(100),error:z.string().max(200)})).max(16).default([])}).parse(await boundedJson(c.req.raw,1_000_000));
+  const task=await c.env.DB.prepare("SELECT t.job_id,t.attempts,t.require_review,t.provider_scope,j.reference_code,j.metadata,j.metadata_version FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND t.status='running' AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?")
+    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;metadata:string;metadata_version:number;require_review:number;provider_scope:string|null}>();
   if(!task)throw new HTTPException(409,{message:'The metadata claim expired.'});
   const automatic=await c.env.DB.prepare('SELECT auto_fetch_new FROM metadata_preferences WHERE id=1').first<number>('auto_fetch_new')===1;
   const accepted=input.candidates.filter(value=>normalized(value.referenceCode)===normalized(task.reference_code)&&(!value.patch.referenceCode||normalized(value.patch.referenceCode)===normalized(task.reference_code))).map(value=>{
@@ -113,7 +113,7 @@ workerTasks.post('/metadata/:id/result',async c=>{
   statements.push(c.env.DB.prepare(`UPDATE jobs SET metadata_status=? WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) AND metadata_status NOT IN ('approved','synced','conflict','partial') AND ${editable}`).bind(status,...args));
   let exact=(automatic||task.require_review===0)&&candidates.length===1&&verifiedCandidate(candidates[0].value,task.reference_code)?candidates[0]:null;
   if(exact&&automatic){
-    const merged=mergeAutomaticMetadata(exact.value,task.metadata,task.reference_code);
+    const merged=mergeAutomaticMetadata(exact.value,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'});
     exact=merged?{...exact,value:merged}:null;
   }
   const requestId=crypto.randomUUID();
@@ -220,7 +220,8 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
   const receipt=warnings.length?{...acknowledgement,ignored:[...new Set([...acknowledgement.ignored,...warnings.map(warning=>warning.field)])],
     warnings:[...(Array.isArray(acknowledgement.warnings)?acknowledgement.warnings:[]),...warnings]}:acknowledgement;
   const coverage=metadata.projectData as {completeness?:{missingFields?:unknown[]};translationPending?:unknown[];unsyncedTags?:unknown[];castSummary?:{needsIdentityReview?:boolean};presentation?:{formatVersion?:number;untranslatedFields?:unknown[]}}|undefined;
-  const pendingEnglish=metadata.automatic&&Number(coverage?.presentation?.formatVersion)>=6&&Boolean(coverage?.translationPending?.length||coverage?.unsyncedTags?.length||coverage?.presentation?.untranslatedFields?.length||coverage?.castSummary?.needsIdentityReview);
+  const pendingTranslation=Array.isArray(coverage?.translationPending)&&coverage.translationPending.some(field=>typeof field==='string'&&!Object.hasOwn(metadata.patch??{},field));
+  const pendingEnglish=metadata.automatic&&Number(coverage?.presentation?.formatVersion)>=6&&Boolean(pendingTranslation||coverage?.unsyncedTags?.length||coverage?.presentation?.untranslatedFields?.length||coverage?.castSummary?.needsIdentityReview);
   const incomplete=metadata.automatic===true&&Array.isArray(coverage?.completeness?.missingFields)&&coverage.completeness.missingFields.length>0;
   const status=Object.keys(receipt.conflicts).length?'conflict':receipt.ignored.length||pendingEnglish||incomplete?'partial':'synced';
   const referenceOnly=job.metadata_version===0||metadata.referenceOnly===true;

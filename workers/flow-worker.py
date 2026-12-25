@@ -28,7 +28,7 @@ import uuid
 import unicodedata
 
 STAGES = ['queued', 'downloading', 'downloaded', 'uploading', 'uploaded', 'registering', 'registered', 'processing', 'completed']
-METADATA_PROVIDERS = frozenset({'avchecker','r18dev','libredmm','javtrailers','javlibrary','javdb','javbus','javguru','javdatabase','javmost'})
+METADATA_PROVIDERS = frozenset({'avchecker','r18dev','libredmm','javtrailers','javlibrary','javdb','javbus','javguru','javdatabase','javmost','jav321'})
 _libredmm_request_lock=threading.Lock()
 _libredmm_last_request=None
 _metadata_deadline=ContextVar('flow_metadata_deadline',default=None)
@@ -125,7 +125,7 @@ def parse_date(value):
     except ValueError:
         return None
 
-def public_html(url, *, allowed_hosts=None, language=None, as_json=False, timeout=15):
+def public_html(url, *, allowed_hosts=None, language=None, as_json=False, timeout=15, form=None):
     deadline=time.monotonic()+timeout
     if _metadata_deadline.get() is not None:deadline=min(deadline,_metadata_deadline.get())
     def remaining():
@@ -141,7 +141,8 @@ def public_html(url, *, allowed_hosts=None, language=None, as_json=False, timeou
     headers={'User-Agent': 'NileframeFlow/0.1 (metadata and publication-date reader)', 'Accept': 'application/json' if as_json else 'text/html'}
     if language:
         headers['Accept-Language']='en-US,en;q=0.9' if language=='en' else language
-    request = urllib.request.Request(url, headers=headers)
+    if form is not None:headers['Content-Type']='application/x-www-form-urlencoded'
+    request = urllib.request.Request(url, data=urllib.parse.urlencode(form).encode('utf-8') if form is not None else None, headers=headers)
     curl_binary=shutil.which('curl')
     if os.environ.get('FLOW_METADATA_HTTP_CLIENT','curl')=='curl' and curl_binary:
         for _ in range(6):
@@ -152,6 +153,8 @@ def public_html(url, *, allowed_hosts=None, language=None, as_json=False, timeou
                 args=[curl_binary,'--silent','--show-error','--proto','=https','--max-time',str(budget),'--connect-timeout',str(min(5,budget)),
                       '--max-filesize','2000000','--output',str(body_path),'--dump-header',str(header_path),'--write-out','%{http_code}']
                 for name,value in headers.items():args.extend(['--header',name+': '+value])
+                if form is not None:
+                    for name,value in form.items():args.extend(['--data-urlencode',str(name)+'='+str(value)])
                 args.extend(['--url',url])
                 try:result=subprocess.run(args,capture_output=True,timeout=budget+1,check=False,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
                 except subprocess.TimeoutExpired:raise TimeoutError('Metadata provider request budget expired') from None
@@ -167,7 +170,9 @@ def public_html(url, *, allowed_hosts=None, language=None, as_json=False, timeou
                 if status in {301,302,303,307,308}:
                     location=response_headers.get('Location')
                     if not location:raise ValueError('Invalid provider redirect')
-                    url=urllib.parse.urljoin(url,location);validate(url);continue
+                    url=urllib.parse.urljoin(url,location);validate(url)
+                    if status in {301,302,303}:form=None
+                    continue
                 if not 200<=status<300:raise urllib.error.HTTPError(url,status,'Provider request failed',response_headers,None)
                 if not body_path.exists() or body_path.stat().st_size>2000000:raise ValueError('Provider response too large')
                 data=body_path.read_bytes()
@@ -461,6 +466,86 @@ def english_catalog_metadata(code,provider,html=None,*,fetch_profiles=None):
     proof={'provider':provider,'referenceCode':requested,'sourceUrl':source,'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
     project['fieldProvenance']={field:proof.copy() for field in ['releaseDate','durationMinutes','director','series'] if project.get(field)}
     return {'provider':provider,'referenceCode':requested,'patch':patch,'provenance':{field:proof.copy() for field in patch},'projectData':project}
+
+
+def jav321_metadata(code, html=None, source_url=None):
+    """Only the exact release's information block supplies credits and fields."""
+    requested=code.strip().upper()
+    if not re.fullmatch(r'[A-Z0-9_-]{2,80}',requested):raise ValueError('This code format needs a configured metadata provider')
+    hosts={'jav321.com','www.jav321.com','jp.jav321.com'}
+    from bs4 import BeautifulSoup
+    if html is None:
+        soup=public_html('https://www.jav321.com/search',allowed_hosts=hosts,language='ja',timeout=8,form={'sn':requested})
+        source_url=getattr(soup,'_flow_source_url',None)
+    else:soup=BeautifulSoup(html,'html.parser')
+    source_url=source_url or 'https://www.jav321.com/search?sn='+urllib.parse.quote(requested,safe='')
+    address=checked_url(source_url)
+    if address.hostname not in hosts or address.port not in (None,443):raise ValueError('The metadata provider redirected outside trusted hosts')
+    heading=soup.select_one('.panel-heading h3')
+    panel=heading.find_parent(class_='panel') if heading else None
+    info=panel.select_one('.col-md-9') if panel else None
+    if not heading or not info:raise ValueError('The provider did not return a recognized metadata page')
+    fields={}
+    for label in info.select('b'):
+        key=label.get_text(' ',strip=True).rstrip(':\uff1a').strip().casefold()
+        fragments=[]
+        for sibling in label.next_siblings:
+            if getattr(sibling,'name',None) in {'br','b','div','section'}:break
+            fragments.append(str(sibling))
+        fields.setdefault(key,[]).append(BeautifulSoup(''.join(fragments),'html.parser'))
+    def field(*labels):
+        rows=[row for label in labels for row in fields.get(label,[])]
+        return rows[0] if len(rows)==1 else None
+    def value(*labels):
+        row=field(*labels)
+        return row.get_text(' ',strip=True).lstrip(':\uff1a').strip() if row else ''
+    identity=value('\u54c1\u756a','product id','id')
+    if identity.upper()!=requested:raise ValueError('The provider returned a different reference code')
+    title=re.sub(r'^\s*\[?'+re.escape(requested)+r'\]?\s*[-:|]?\s*','',heading.get_text(' ',strip=True),flags=re.I).strip()
+    if not title:raise ValueError('The provider returned no title')
+    patch={'referenceCode':requested,'title':bounded_text(title,1000)}
+    project={'locale':'ja','original':{'title':title},'entities':[]}
+    cast=field('\u51fa\u6f14\u8005','\u5973\u512a','actor','cast')
+    if cast:
+        # Delimiters separate unlinked credits, but punctuation/NBSP inside an
+        # actual performer link belongs to that one credited name.
+        linked={}
+        for index,anchor in enumerate(cast.select('a')):
+            marker='FLOWCASTTOKEN'+str(index)+'END'
+            linked[marker]=' '.join(anchor.get_text(' ',strip=True).split())
+            anchor.replace_with(marker)
+        names=[linked.get(name.strip().lstrip(':\uff1a').strip(),name) for name in re.split(r'[\u00a0\u3001,\uff0c/\uff06&]+',cast.get_text('\u00a0',strip=True))]
+        names=[' '.join(re.sub(r'[\u2640\u2642]','',name).strip().lstrip(':\uff1a').split()) for name in names]
+        names=list(dict.fromkeys(name for name in names if name))
+        if any(len(name.encode('utf-16-le'))//2>80 for name in names) or len(names)>1024:raise ValueError('The provider did not return a recognized metadata page')
+        if names:
+            patch['performers']=names
+            for name in names:
+                source_id='credit/'+requested+'/'+hashlib.sha256(name.encode('utf-8')).hexdigest()[:24]
+                project['entities'].append({'kind':'performer','provider':'jav321','sourceId':source_id,'sourceUrl':source_url,'name':name,'originalName':name,'aliases':[]})
+    for target,labels in [('studio',('\u30e1\u30fc\u30ab\u30fc','maker','studio'))]:
+        text=value(*labels)
+        if text:patch[target]=bounded_text(text,255)
+    genre=field('\u30b8\u30e3\u30f3\u30eb','genre')
+    if genre:
+        tags=[anchor.get_text(' ',strip=True) for anchor in genre.select('a[href]')]
+        tags=list(dict.fromkeys(tag for tag in tags if tag))
+        if tags:patch['tags']=[bounded_text(tag,80) for tag in tags][:24]
+    for target,labels in [('director',('\u76e3\u7763','director')),('series',('\u30b7\u30ea\u30fc\u30ba','series')),('label',('\u30ec\u30fc\u30d9\u30eb','label'))]:
+        text=value(*labels)
+        if text:project[target]=bounded_text(text,255)
+    release=value('\u914d\u4fe1\u958b\u59cb\u65e5','\u767a\u58f2\u65e5','date')
+    if re.fullmatch(r'\d{4}[-/]\d{2}[-/]\d{2}',release) and parse_date(release) is not None:project['releaseDate']=release.replace('/','-')
+    runtime=re.search(r'\d{1,4}',value('\u53ce\u9332\u6642\u9593','runtime'))
+    if runtime and 0<int(runtime[0])<=1440:project['durationMinutes']=int(runtime[0])
+    # Explicit labels only: other panel bodies are recommendation grids, and
+    # site-wide meta descriptions may advertise unrelated releases.
+    description=value('\u8aac\u660e','\u5185\u5bb9','description','synopsis')
+    if description and description not in {identity,title} and not re.search(r'window\.|function\(|adsby|adzone|videojs\(',description,re.I):patch['semanticDescription']=source_text(description)
+    project['original'].update({key:value for key,value in patch.items() if key!='referenceCode'})
+    proof={'provider':'jav321','referenceCode':requested,'sourceUrl':source_url,'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
+    project['fieldProvenance']={key:proof.copy() for key in ['director','series','label','releaseDate','durationMinutes'] if project.get(key)}
+    return {'provider':'jav321','referenceCode':requested,'patch':patch,'provenance':{key:proof.copy() for key in patch},'projectData':project}
 
 
 def javguru_metadata(code, html=None, source_url=None):
@@ -2055,7 +2140,9 @@ class Worker:
 
     def _lookup_metadata(self, task):
         task = dict(task)
-        if task.get('sourceUrl'):
+        scope=task.get('lookupProviders')
+        if scope is not None and scope!=['jav321']:raise ValueError('Unsupported metadata lookup scope')
+        if task.get('sourceUrl') and scope is None:
             try:
                 address = task['sourceUrl']
                 host = checked_url(address).hostname
@@ -2086,9 +2173,10 @@ class Worker:
         # credited identities and translate an already fetched synopsis.
         provider_deadline = min(time.monotonic() + 135, overall_deadline - 65) if overall_deadline is not None else time.monotonic() + 135
         for provider, lookup in [('libredmm', libredmm_metadata),('r18dev',lambda code:r18dev_metadata(code,identity=next((item for item in candidates if item['provider']=='libredmm'),None))),
-                                 ('javdatabase',lambda code:english_catalog_metadata(code,'javdatabase')),('javmost',lambda code:english_catalog_metadata(code,'javmost')),('avchecker',avchecker_metadata),
+                                 ('jav321',jav321_metadata),('javdatabase',lambda code:english_catalog_metadata(code,'javdatabase')),('javmost',lambda code:english_catalog_metadata(code,'javmost')),('avchecker',avchecker_metadata),
                                  ('javtrailers',lambda code:javtrailers_metadata(code,next((item for item in candidates if item['provider']=='libredmm'),None))),
                                  ('javlibrary', javlibrary_metadata), ('javdb', lambda code:javdb_with_hints(code,task.get('providerHints',{}).get('javdb',[]))), ('javbus', javbus_metadata),('javguru',javguru_metadata)]:
+            if scope is not None and provider not in scope:continue
             phase_budget = _metadata_deadline.set(provider_deadline)
             try:
                 _phase.set('looking up reference-code metadata')
@@ -2120,7 +2208,7 @@ class Worker:
                 finally:
                     _metadata_deadline.reset(profile_budget)
                 candidates=[english_metadata(task['referenceCode'],candidates,task.get('sourceTitle'),translate_missing=True)]
-                if task.get('sourceUrl'):
+                if task.get('sourceUrl') and scope is None:
                     candidates[0].setdefault('projectData', {})['sourceReference'] = resolution
             except Exception as error:
                 report_failure(error,phase='validating English metadata')

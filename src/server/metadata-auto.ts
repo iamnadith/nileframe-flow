@@ -10,12 +10,12 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
   if(await env.DB.prepare('SELECT auto_fetch_new FROM metadata_preferences WHERE id=1').first<number>('auto_fetch_new')!==1)return {reviewed:0,approved:0};
   const count=Math.max(0,Math.min(50,Math.trunc(limit)));
   if(!count||!Number.isFinite(count))return {reviewed:0,approved:0};
-  const tasks=(await env.DB.prepare(`SELECT t.id AS task_id,t.created_at AS task_created_at,j.id AS job_id,j.reference_code,j.metadata,j.metadata_version
+  const tasks=(await env.DB.prepare(`SELECT t.id AS task_id,t.created_at AS task_created_at,t.provider_scope,j.id AS job_id,j.reference_code,j.metadata,j.metadata_version
     FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.status='review' AND j.panel_deleted_at=0
     AND j.status NOT IN ('cancelled','cancel_requested')
     AND EXISTS(SELECT 1 FROM metadata_candidates c WHERE c.job_id=j.id AND c.status='review' AND c.created_at>=t.created_at)
     ORDER BY t.auto_checked_at,t.created_at DESC,t.id LIMIT ?`).bind(count).all<{
-      task_id:string;task_created_at:number;job_id:string;reference_code:string;metadata:string;metadata_version:number;
+      task_id:string;task_created_at:number;provider_scope:string|null;job_id:string;reference_code:string;metadata:string;metadata_version:number;
     }>()).results;
   let approved=0;
   for(const task of tasks){
@@ -36,7 +36,7 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
     let value;
     try{value=metadataCandidate.safeParse({...JSON.parse(row.data),provider:row.provider,referenceCode:row.reference_code,provenance:JSON.parse(row.provenance)});}catch{continue;}
     if(!value.success||!verifiedCandidate(value.data,task.reference_code)||value.data.patch.referenceCode&&normalizeReferenceCode(value.data.patch.referenceCode)!==normalizeReferenceCode(task.reference_code))continue;
-    const merged=mergeAutomaticMetadata(value.data,task.metadata,task.reference_code);
+    const merged=mergeAutomaticMetadata(value.data,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'});
     if(!merged)continue;
     const requestId=crypto.randomUUID(),metadata=JSON.stringify({requestId,automatic:true,patch:merged.patch,provenance:merged.provenance,projectData:merged.projectData});
     const [, , ,changed]=await env.DB.batch([
