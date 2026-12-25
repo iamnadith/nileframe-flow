@@ -5,6 +5,7 @@ import {Hono} from 'hono';
 import {connect,database} from '../src/server/database';
 import {workerTasks,metadataRoutes} from '../src/server/tasks';
 import {reconcileAutomaticMetadata} from '../src/server/metadata-auto';
+import {resumeInterruptedRefreshes} from '../src/server/metadata-source-recovery';
 import {mergeAutomaticMetadata,metadataCandidate,englishSupplement,verifiedCandidate,deferUnlinkedSupplementalCast} from '../src/server/metadata-auto-policy';
 import {digest,now} from '../src/server/security';
 import type {ContextEnv,Env} from '../src/server/types';
@@ -99,6 +100,21 @@ test('automatic metadata promotion uses current exact verified candidates with i
       .bind(taskId,id,status,hash,now()+3600,created).run();
     return {id,taskId,created};
   }
+  await t.test('upgrade resumes only the same recent manual request with distributor proof once',async()=>{
+    const original=candidate();
+    original.provenance.referenceCode={...proof,provider:'r18dev',sourceUrl:'https://r18.dev/videos/vod/movies/detail/-/combined=auto001/json'};
+    const f=await fixture({...original,automatic:true},2,'lookup_failed');
+    const error=JSON.stringify([{provider:'source-identifier',error:'The source identifier could not be verified. Review its source record before matching metadata.'}]);
+    await db.prepare("UPDATE jobs SET metadata_status='partial',metadata_synced_version=2 WHERE id=?").bind(f.id).run();
+    await db.prepare("UPDATE metadata_tasks SET error=?,attempts=1,claim_hash=NULL,lease_until=NULL WHERE id=?").bind(error,f.taskId).run();
+    assert.equal(await resumeInterruptedRefreshes(env,'account'),0);
+    await db.prepare("INSERT INTO events(job_id,kind,data,dedupe,created_at) VALUES(?,'metadata_lookup_requested',?,?,?)").bind(f.id,JSON.stringify({referenceCode:code}),crypto.randomUUID(),now()).run();
+    assert.equal(await resumeInterruptedRefreshes(env,'other'),0);
+    assert.equal(await resumeInterruptedRefreshes(env,'account'),1);
+    assert.equal(await resumeInterruptedRefreshes(env,'account'),0);
+    await db.prepare("UPDATE metadata_tasks SET status='lookup_failed',error=?,account_id='account',attempts=2 WHERE id=?").bind(error,f.taskId).run();
+    assert.equal(await resumeInterruptedRefreshes(env,'account'),0);
+  });
   async function result(f:{taskId:string},values:unknown[],currentEnv=env){
     const response=await api.request('/metadata/'+f.taskId+'/result',{method:'POST',headers:{'Content-Type':'application/json','X-Flow-Metadata-Scopes':'jav321,saved-text'},body:JSON.stringify({claimToken:token,candidates:values})},currentEnv);
     const text=await response.text();assert.equal(response.status,200,text);return JSON.parse(text);

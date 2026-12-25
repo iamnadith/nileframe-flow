@@ -7,6 +7,7 @@ import {provision,desiredWorkerVersion} from './github-provisioning';
 import {reconcileRemoved} from './github-removal';
 import {GitHubAuthenticationError} from './github-token';
 import {metadataRetryLimit} from './metadata-policy';
+import {resumeInterruptedRefreshes} from './metadata-source-recovery';
 import {metadataScopes} from './metadata-scope';
 import {capacityProtocol,knownWorkerRepositories,reconcileWorkerRuns,runnerOwners,slotOccupancy} from './github-capacity';
 
@@ -174,6 +175,7 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     const members=[];
     for(let account of accounts){
       try{
+        const upgrading=account.enabled&&account.state==='ready'&&account.worker_version&&account.worker_version!==desiredWorkerVersion(env);
         if(account.enabled&&(account.state==='needs_sync'||account.state==='connected'||
           account.state==='provisioning'&&(account.sync_until===null||account.sync_until<now())||
           account.state==='ready'&&account.worker_version!==desiredWorkerVersion(env))){
@@ -182,6 +184,7 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
         }
         if(!account.repository_id)continue;
         const member=await inspect(env,account,key);
+        if(upgrading&&member.currentScopedCapable)await resumeInterruptedRefreshes(env,account.id);
         members.push(member);
         total+=member.used;
       }catch(error){

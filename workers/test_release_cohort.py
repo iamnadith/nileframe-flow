@@ -125,10 +125,13 @@ class ReleaseCohort(unittest.TestCase):
 
 
 class ReleaseCohortTask(unittest.TestCase):
-    def run_task(self,task,providers):
+    def run_task(self,task,providers,page=None):
         root=TemporaryDirectory();self.addCleanup(root.cleanup);worker=w.Worker('https://flow.example.test','fixture',root.name)
         with ExitStack() as stack:
             for name in ['public_html','metadata_text_candidates','translate_source_text']:
+                if name=='public_html' and page is not None:
+                    stack.enter_context(patch.object(w,name,return_value=page))
+                    continue
                 stack.enter_context(patch.object(w,name,**({'return_value':[]} if name=='metadata_text_candidates' and not task.get('lookupProviders') else {'side_effect':AssertionError('Unexpected network or saved text')})))
             mocks={}
             for name in ['libredmm_metadata','r18dev_metadata','avdanyu_metadata','jav321_metadata','english_catalog_metadata','avchecker_metadata','javtrailers_metadata','javlibrary_metadata','javdb_with_hints','javbus_metadata','javguru_metadata']:
@@ -150,6 +153,19 @@ class ReleaseCohortTask(unittest.TestCase):
         self.assertEqual(reuse.call_args.args[1],[])
         candidate=result['candidates'][0];self.assertEqual(candidate['projectData']['contentId'],CID)
         self.assertNotIn('sourceTitle',candidate['projectData']);self.assertEqual(candidate['provider'],'multi-source')
+
+    def test_refresh_of_expired_download_requires_fresh_exact_distributor_record(self):
+        task=self.task();task.pop('lookupProviders');task['metadataVersion']=3
+        for page in [None,'<html>Expired link</html>']:
+            result,mocks,_,_=self.run_task(task,{'r18dev_metadata':anchor()},page)
+            self.assertEqual(result['candidates'][0]['projectData']['contentId'],CID)
+            mocks['r18dev_metadata'].assert_called_once_with(CODE,lookup={'content_id':CID})
+            result,_,_,_=self.run_task(task,{'jav321_metadata':source()},page)
+            self.assertEqual(result['candidates'],[])
+        for changes,page in [({'metadataVersion':0},''),({'contentIdentity':None},''),({},'<meta itemprop="sku" content="ABC-001"><meta itemprop="sku" content="XYZ-002">')]:
+            result,mocks,_,_=self.run_task({**task,**changes},{'r18dev_metadata':anchor()},page)
+            self.assertEqual(result['candidates'],[])
+            mocks['r18dev_metadata'].assert_not_called()
 
     def test_unavailable_anchor_does_not_set_permanent_conflict(self):
         result,_,profile,_=self.run_task(self.task(),{'avchecker_metadata':source('javdb','2026-12-29',MAKER,['Riku Mukai'])})
