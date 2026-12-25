@@ -117,7 +117,10 @@ workerTasks.post('/metadata/:id/result',async c=>{
   const task=await c.env.DB.prepare(`SELECT t.job_id,t.attempts,t.require_review,t.provider_scope,t.cohort_snapshot,t.created_at,j.reference_code,j.metadata,j.metadata_version,j.avdanyu_lookup_hash,j.cohort_lookup_hash,j.asset_id,j.upload_id,j.media_id,j.generation FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND ${metadataRunningSql(c.req.header(metadataScopeHeader))} AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?`)
     .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;metadata:string;metadata_version:number;require_review:number;provider_scope:string|null;avdanyu_lookup_hash:string|null;cohort_lookup_hash:string|null;cohort_snapshot:string|null;created_at:number;asset_id:string;upload_id:string;media_id:string|null;generation:number}>();
   if(!task)throw new HTTPException(409,{message:'The metadata claim expired.'});
-  const automatic=await c.env.DB.prepare('SELECT auto_fetch_new FROM metadata_preferences WHERE id=1').first<number>('auto_fetch_new')===1;
+  // The preference controls initiating lookups. A requested full lookup always
+  // merges verified fields, even if automatic first fetch is disabled.
+  const explicitFetch=task.provider_scope===null&&task.require_review===1;
+  const automatic=explicitFetch||await c.env.DB.prepare('SELECT auto_fetch_new FROM metadata_preferences WHERE id=1').first<number>('auto_fetch_new')===1;
   const contentIdentity=task.provider_scope==='avdanyu'?metadataContentIdentity(task.metadata,task.reference_code):null;
   const currentIdentity=!!contentIdentity&&await metadataContentIdentityHash(contentIdentity)===task.avdanyu_lookup_hash;
   const cohortJob={...task,id:task.job_id},repair=task.provider_scope==='release-cohort';
@@ -165,10 +168,10 @@ workerTasks.post('/metadata/:id/result',async c=>{
       AND (?<>1 OR (cohort_lookup_hash IS NOT DISTINCT FROM ? AND asset_id=? AND upload_id=? AND media_id IS NOT DISTINCT FROM ? AND generation=? AND EXISTS(SELECT 1 FROM metadata_tasks WHERE ${fence} AND cohort_snapshot=? AND require_review=0)))
       AND (?<>1 OR (status='completed' AND metadata_status IN ('synced','partial') AND metadata_version=metadata_synced_version AND media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND metadata::jsonb->>'automatic'='true' AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)
         AND EXISTS(SELECT 1 FROM metadata_tasks WHERE ${fence} AND require_review=0)))
-      AND ((?=1 AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)) OR
+      AND ((?=1 AND (EXISTS(SELECT 1 FROM metadata_tasks WHERE ${fence} AND provider_scope IS NULL AND require_review=1) OR EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1))) OR
         (EXISTS(SELECT 1 FROM metadata_tasks WHERE ${fence} AND require_review=0) AND ${editable}))`)
       .bind(approved,Number(repair),JSON.stringify({metadata:task.metadata,metadataVersion:task.metadata_version,identityHash:task.cohort_lookup_hash,createdAt:now()}),now(),now(),...args,task.reference_code,task.metadata_version,task.metadata,Number(task.provider_scope==='avdanyu'),task.avdanyu_lookup_hash,
-        Number(repair),task.cohort_lookup_hash,task.asset_id,task.upload_id,task.media_id,task.generation,...args,task.cohort_snapshot,Number(task.provider_scope==='avdanyu'||repair),...args,Number(automatic),...args));
+        Number(repair),task.cohort_lookup_hash,task.asset_id,task.upload_id,task.media_id,task.generation,...args,task.cohort_snapshot,Number(task.provider_scope==='avdanyu'||repair),...args,Number(automatic),...args,...args));
     statements.push(c.env.DB.prepare("UPDATE metadata_candidates SET status='approved' WHERE id=? AND job_id=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)")
       .bind(exact.id,task.job_id,task.job_id,approved));
     statements.push(c.env.DB.prepare(`INSERT INTO events(job_id,kind,data,dedupe,created_at)

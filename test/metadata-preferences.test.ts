@@ -1,3 +1,4 @@
+import {maintain} from '../src/server/maintenance';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
@@ -104,6 +105,21 @@ test('metadata collection defaults to automatic verified sync and preserves exac
   assert.equal(await db.prepare('SELECT provider_scope FROM metadata_tasks WHERE job_id=?').bind(job.id).first('provider_scope'),null);
   await assert.rejects(updateReferenceCode(env,job.id,'OTHER-003',job.metadata_version,job.reference_code));
   assert.equal((await tasks(job.id))?.status,'not_requested');
+ });
+ await t.test('maintenance never refetches saved or partial metadata, including a due legacy translation timer',async()=>{
+  await call('PUT',{autoFetchNew:false});
+  const saved=await createJob(env,input('saved-no-task')),partial=await createJob(env,input('partial-with-timer'));
+  const metadata=JSON.stringify({automatic:true,patch:{title:'Published title'},projectData:{translationPending:['semanticDescription'],original:{semanticDescription:'Source synopsis'}}});
+  for(const job of [saved,partial])await db.prepare("UPDATE jobs SET metadata=?,metadata_version=1,metadata_synced_version=1,metadata_status='partial',stage='completed',status='completed',media_id=? WHERE id=?").bind(metadata,job.id,job.id).run();
+  await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,attempts,next_retry_at,created_at) VALUES(?,?,'approved',1,1,0)").bind(crypto.randomUUID(),partial.id).run();
+  await call('PUT',{autoFetchNew:true});
+  for(let i=0;i<2;i++){
+   await db.prepare('UPDATE pool_lock SET maintained_at=0 WHERE id=1').run();
+   await maintain(env);
+   assert.equal(await tasks(saved.id),null);
+   const task=await tasks(partial.id);
+   assert.equal(task?.status,'approved');assert.equal(task?.next_retry_at,0);assert.equal(task?.attempts,1);
+  }
  });
  await t.test('workspace clear preserves the preference and factory reset restores automatic mode atomically',async()=>{
   await call('PUT',{autoFetchNew:true});

@@ -1,7 +1,7 @@
 export const metadataRetryLimit=3;
 
 // Provider failures retry only when temporary. Matching results do not retry
-// here; the separate scheduler handles still-missing source-backed English fields.
+// even when optional fields are missing. Another fetch requires a user request.
 export function metadataRetryAt(attempts:number,matched:boolean,review:boolean,errors:{error?:string}[],time:number,options:{savedText?:boolean}={}){
   if(matched||review||attempts>=metadataRetryLimit)return 0;
   const temporary=errors.some(value=>typeof value.error==='string'&&(

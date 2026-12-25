@@ -484,7 +484,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.deepEqual(preserved.projectData.completeness.missingFields,[]);
     assert.ok(preserved.projectData.completeness.englishFields.includes('title'));
     assert.equal(preserved.provenance.studio.provider,'r18dev');
-    // Explicit opt-out retains the optional review/Apply workflow.
+    // Turning off the first lookup does not disable sync on explicit refresh.
     await expect(await call('/metadata/preferences',{autoFetchNew:false},undefined,'PUT'),200);
     const beforeFetch=await db.prepare('SELECT metadata,metadata_version FROM jobs WHERE id=?').bind(job.id).first<{metadata:string;metadata_version:number}>();
     await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
@@ -492,13 +492,11 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const manualTask=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
     assert.equal(manualTask.jobId,job.id,'Explicit metadata fetch is independent of paused transfers.');
     const manualResult=await expect(await call('/worker/metadata/'+manualTask.id+'/result',{claimToken:manualTask.claimToken,candidates:[candidate]},workerToken),200);
-    assert.equal(manualResult.autoApproved,undefined);
-    const afterFetch=await db.prepare('SELECT metadata,metadata_version FROM jobs WHERE id=?').bind(job.id).first();
-    assert.deepEqual(afterFetch,beforeFetch,'Fetch must not replace approved automatic metadata before Apply.');
+    assert.equal(manualResult.autoApproved,true);
+    const afterFetch=await db.prepare('SELECT metadata,metadata_version FROM jobs WHERE id=?').bind(job.id).first<{metadata_version:number}>();
+    assert.equal(afterFetch?.metadata_version,beforeFetch!.metadata_version+1);
     const fetchedReview=await expect(await call('/jobs/'+job.id+'/metadata'),200);
-    assert.equal(fetchedReview.task.require_review,1);assert.equal(fetchedReview.task.status,'review');
-    const selected=fetchedReview.candidates.find((item:{status:string;id:string})=>item.status==='review');assert.ok(selected);
-    await expect(await call('/jobs/'+job.id+'/metadata/approve',{candidateId:selected.id,expectedVersion:3,patch:candidate.patch,provenance:candidate.provenance,projectData:candidate.projectData}),200);
+    assert.equal(fetchedReview.task.require_review,0);assert.equal(fetchedReview.task.status,'approved');
     assert.equal(await db.prepare('SELECT require_review FROM metadata_tasks WHERE id=?').bind(manualTask.id).first('require_review'),0);
     await db.prepare("UPDATE jobs SET status='queued' WHERE id=?").bind(job.id).run();
     await expect(await call('/jobs/'+job.id+'/metadata/approve',{expectedVersion:4,patch:{studio:'Manual studio'}}),200);

@@ -19,7 +19,7 @@ metadataPreferenceRoutes.put('/metadata/preferences',async c=>{
 // Existing fetched tasks stay settled; only never-requested work can be queued.
 export async function queueInitialMetadata(env:Env,jobId:string){
   return env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at)
-    SELECT ?,j.id,? FROM jobs j WHERE j.id=? AND (j.reference_code<>'' OR j.kind='download') AND j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested')
+    SELECT ?,j.id,? FROM jobs j WHERE j.id=? AND (j.reference_code<>'' OR j.kind='download') AND j.panel_deleted_at=0 AND j.metadata_version=0 AND NOT EXISTS(SELECT 1 FROM metadata_candidates c WHERE c.job_id=j.id) AND j.status NOT IN ('cancelled','cancel_requested')
     AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)
     ON CONFLICT(job_id) DO UPDATE SET status='queued',require_review=0,provider_scope=NULL,error=NULL,next_retry_at=0,created_at=excluded.created_at
     WHERE metadata_tasks.status='not_requested' AND metadata_tasks.claim_hash IS NULL`).bind(crypto.randomUUID(),now(),jobId).run();
@@ -31,7 +31,7 @@ export async function queueMissingInitialMetadata(env:Env,limit=50){
   const size=Number.isFinite(limit)?Math.max(1,Math.min(1000,Math.trunc(limit))):50;
   return env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at,require_review)
     SELECT gen_random_uuid()::text,j.id,?,0 FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id
-    WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested')
+    WHERE j.panel_deleted_at=0 AND j.metadata_version=0 AND NOT EXISTS(SELECT 1 FROM metadata_candidates c WHERE c.job_id=j.id) AND j.status NOT IN ('cancelled','cancel_requested')
     AND (j.reference_code<>'' OR j.kind='download')
     AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)
     AND (t.job_id IS NULL OR t.status='not_requested' AND t.claim_hash IS NULL)

@@ -92,7 +92,7 @@ browseRoutes.post('/browse/transfers',async c=>{
       FROM jobs j JOIN jsonb_to_recordset(?::text::jsonb) AS v(id text) ON j.id=v.id ON CONFLICT(dedupe) DO NOTHING`).bind(now(),payload),
     c.env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at)
       SELECT v.metadata_id,j.id,? FROM jobs j JOIN jsonb_to_recordset(?::text::jsonb) AS v(id text,metadata_id text) ON j.id=v.id
-      WHERE j.reference_code<>'' ON CONFLICT(job_id) DO NOTHING`).bind(now(),payload),
+      WHERE (j.reference_code<>'' OR j.kind='download') AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1) ON CONFLICT(job_id) DO NOTHING`).bind(now(),payload),
     c.env.DB.prepare('SELECT * FROM jobs WHERE panel_id=? AND quality=? AND source_key=ANY(string_to_array(?,\',\'))')
       .bind(selection.panelId,selection.quality,rows.map(row=>row.source_key).join(',')),
   ]);

@@ -141,9 +141,9 @@ test('automatic metadata promotion uses current exact verified candidates with i
     assert.equal(await db.prepare('SELECT require_review FROM metadata_tasks WHERE id=?').bind(f.taskId).first('require_review'),0);
     assert.equal(await db.prepare('SELECT indexed_version FROM library_assets WHERE job_id=?').bind(f.id).first('indexed_version'),4);
   });
-  await t.test('disabled preference keeps an explicitly requested result in review',async()=>{
+  await t.test('disabled first fetch still syncs an explicitly requested verified result',async()=>{
     const f=await fixture();await db.prepare('UPDATE metadata_preferences SET auto_fetch_new=0 WHERE id=1').run();
-    assert.equal((await result(f,[candidate()])).autoApproved,undefined);assert.equal((await read(f.id)).metadata_version,0);
+    assert.equal((await result(f,[candidate()])).autoApproved,true);assert.equal((await read(f.id)).metadata_version,1);
     assert.equal((await reconcileAutomaticMetadata(env)).approved,0);
   });
   await t.test('missing proof and multiple candidates remain review work',async()=>{
