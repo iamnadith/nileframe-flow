@@ -20,4 +20,8 @@ Full TypeScript checking passed. Scoped production/new-test lint passed. The leg
 
 The production build passed at 03:28:55 UTC. The 16-scenario three-service HTTP audit passed at 03:31:27 UTC, including automatic exact-code synchronization without Apply or another upload, the optional opt-out review path, full cast, manual edits, processor readiness, deletion receipts and revocation. Evidence: `.runtime/latest-test-build.status.json`, `.runtime/latest-http-system.status.json`, `.runtime/audit-results.json`.
 
-Deployment/live media verification is still pending at this checkpoint. Local tests do not prove that production media has changed. Provider omissions remain explicit; no minimum cast count is fabricated.
+Commit `91165f7` deployed successfully (GitHub deployment `8835694674`), and migration 0031 was verified in the live database. A read-only preflight confirmed all five pending saved candidates are current, verified and mergeable; MNT-010 contains two credited names and KIBD-016 contains eleven. Their `auto_checked_at=0` shows no maintenance scan since deployment at that checkpoint. Final production synchronization remains unverified until the normal authenticated workspace wake-up or scheduled runner executes.
+
+The compiled Metadata page browser audit passed at 03:37:53 UTC: desktop/mobile review, automation preference, selected-only explicit refresh, source diagnostics, preserved unsaved edits and stale-approval guards. Its first attempt stopped at an outdated checkbox label; only the test selector/text changed before the successful rerun.
+
+Local tests and a successful deployment do not prove that production media has changed. Provider omissions remain explicit; no minimum cast count is fabricated.

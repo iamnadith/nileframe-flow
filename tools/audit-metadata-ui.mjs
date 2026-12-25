@@ -65,12 +65,12 @@ try{
   await page.getByRole('heading',{name:'Media metadata',exact:true}).waitFor();
   await page.getByText('Second media',{exact:true}).filter({visible:true}).waitFor();
   assert.equal(await page.getByText('Unregistered fixture',{exact:true}).count(),0);
-  assert.equal(await page.getByRole('checkbox',{name:'Fetch and sync new media automatically',exact:true}).isChecked(),false);
+  assert.equal(await page.getByRole('checkbox',{name:'Fetch and sync metadata automatically',exact:true}).isChecked(),false);
   const beforePreference=enrichIds.length;
   const preferenceSaved=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/metadata/preferences'&&response.request().method()==='PUT');
-  await page.getByRole('checkbox',{name:'Fetch and sync new media automatically',exact:true}).click();await preferenceSaved;
+  await page.getByRole('checkbox',{name:'Fetch and sync metadata automatically',exact:true}).click();await preferenceSaved;
   await page.locator('#metadata-auto-new[aria-checked="true"]').waitFor();
-  assert.equal(autoFetchNew,true);assert.equal(enrichIds.length,beforePreference,'Preference opt-in does not fetch existing jobs.');
+  assert.equal(autoFetchNew,true);assert.equal(enrichIds.length,beforePreference,'Preference changes do not issue duplicate per-row fetch requests from the browser.');
   await page.getByRole('checkbox',{name:'Select ABC-001',exact:true}).check();
   await page.getByRole('button',{name:'Fetch selected (1)',exact:true}).click();
   await page.getByText('Fetch queued',{exact:true}).filter({visible:true}).waitFor();
@@ -157,5 +157,5 @@ try{
   await page.getByRole('button',{name:job.title,exact:true}).filter({visible:true}).click();
   await page.getByRole('dialog').getByText('Deleted in Media Panel. This is retained audit history, not an active media record.',{exact:true}).waitFor();
   assert.deepEqual(errors,[]);
-  console.log('Reference-code-first workspace, selected-onlyfetch, manualopt-in, freshnessguards and desktop/mobile review pass.');
+  console.log('Reference-code-first workspace, selected-onlyfetch, automation preference, freshnessguards and desktop/mobile review pass.');
 }finally{await browser.close();}
