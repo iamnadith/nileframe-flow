@@ -24,9 +24,9 @@ export function Status({value}:{value:string}){
   const finished=['completed','transferred','synced','ready'].includes(value),busy=['running','processing','connected'].includes(value),warning=['partial','awaiting_panel_approval','needs_review','no_match'].includes(value);
   return <Badge variant={['failed','blocked','conflict'].includes(value)?'destructive':finished||busy?'secondary':'outline'}>{finished?<CheckCircle2 data-icon="inline-start" className="text-success"/>:busy?<CircleDot data-icon="inline-start" className="text-primary"/>:warning?<TriangleAlert data-icon="inline-start" className="text-warning"/>:value==='paused'?<Pause data-icon="inline-start"/>:null}{value.replaceAll('_',' ')}</Badge>;
 }
-export function transferProgress(job:Pick<Job,'status'|'stage'|'bytes'|'uploaded_bytes'|'total_bytes'>&{error?:string|null}):{label:string;detail:string;value:number|null}{
+export function transferProgress(job:Pick<Job,'status'|'stage'|'bytes'|'uploaded_bytes'|'total_bytes'|'segments_done'|'segments_total'>&{error?:string|null}):{label:string;detail:string;value:number|null}{
   const total=job.total_bytes,downloaded=Math.max(0,job.bytes||0),uploaded=Math.max(0,job.uploaded_bytes||0);
-  if(job.error==='processing_failed')return {label:'Transfer complete',detail:'Registered ? Media Panel processing failed; review details',value:null};
+  if(job.error==='processing_failed')return {label:'Transfer complete',detail:'Registered - processing failed in Media Panel',value:null};
   if(job.status==='completed')return {label:'Media ready',detail:'Registered and processed',value:null};
   if(job.stage==='completed')return {label:'Media processed',detail:job.error?'Metadata synchronization needs attention':'Final metadata synchronization pending',value:null};
   const later:Record<string,[string,string]>={uploaded:['Uploaded','Waiting for registration'],registering:['Registering','Media Panel is registering this asset'],registered:['Transfer complete','Registered · Media Panel processing pending'],processing:['Transfer complete','Registered · Media Panel processing pending']};
@@ -36,6 +36,11 @@ export function transferProgress(job:Pick<Job,'status'|'stage'|'bytes'|'uploaded
     return {label:total&&uploaded>=total?'Confirming upload':'Uploading',detail:total&&uploaded>=total?'All bytes sent - waiting for upload receipt':size(uploaded)+(total?' / '+size(total)+' - '+Math.floor(value!)+'%':' uploaded'),value};
   }
   if(job.stage==='downloaded')return {label:'Download ready',detail:size(downloaded)+' - upload pending',value:null};
+  if(job.stage==='downloading'&&job.segments_total&&job.segments_done!=null){
+    const value=Math.min(100,job.segments_done/job.segments_total*100);
+    return {label:value===100?'Preparing file':'Downloading',detail:job.segments_done+' / '+job.segments_total+' segments - '+Math.floor(value)+'%',value};
+  }
+  if(job.stage==='downloading'&&!downloaded&&!total)return {label:'Preparing download',detail:'Waiting for source progress',value:null};
   if(job.stage==='downloading')return {label:'Downloading',detail:size(downloaded)+(total?' / '+size(total)+' - '+Math.floor(Math.min(100,downloaded/total*100))+'%':' downloaded'),value:total?Math.min(100,downloaded/total*100):null};
   return {label:'Queued',detail:'Waiting for a transfer worker',value:null};
 }

@@ -1082,6 +1082,21 @@ class UavContract(unittest.TestCase):
                 self.assertEqual(caught.exception.code,code);self.assertEqual(caught.exception.status,status)
                 self.assertNotIn('PRIVATE_URL_AND_TOKEN',str(caught.exception))
 
+    def test_segment_progress_is_throttled_and_never_reported_as_bytes(self):
+        from uav_downloader.web import queue
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            job={'id':'fixture','generation':1,'claimToken':'test','stage':'queued','source_url':'https://jable.tv/videos/abc-001/','quality':'highest'}
+            def adapter(settings,folder,cancel,progress):
+                for done in [0,1,2,3,20]:progress(done,20,0,'segments')
+                (folder/'file.mp4').write_bytes(b'fixture')
+                return True
+            with patch.object(queue,'run_download',side_effect=adapter),patch.object(worker,'api') as send:
+                worker.download(job,Path(root),runner.threading.Event())
+            reports=[call.args[1] for call in send.call_args_list if 'segmentsDone' in call.args[1]]
+            self.assertEqual([row['segmentsDone'] for row in reports],[0,20])
+            self.assertTrue(all(row['segmentsTotal']==20 and 'bytes' not in row for row in reports))
+
     def test_unknown_source_value_errors_are_never_misclassified(self):
         from uav_downloader.web import queue
         import threading

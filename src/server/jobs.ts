@@ -76,7 +76,7 @@ export async function claimJob(env: Env, account: string, worker: string) {
   const claim=random(), hash=await digest(claim);
   // A single conditional UPDATE is the serialization point across all runners.
   const job=await env.DB.prepare(`UPDATE jobs SET status='running',error=NULL,generation=generation+1,uploaded_bytes=CASE WHEN stage='uploading' THEN 0 ELSE uploaded_bytes END,claim_hash=?,worker_id=?,account_id=?,
-    lease_until=?,attempts=attempts+1,updated_at=? WHERE id=(SELECT id FROM jobs
+    segments_done=NULL,segments_total=NULL,lease_until=?,attempts=attempts+1,updated_at=? WHERE id=(SELECT id FROM jobs
     WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts AND ${workerTransferDue}
     ORDER BY priority DESC,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now()).first<Job>();
   if(!job) return null;
@@ -90,6 +90,7 @@ export async function requireClaim(env: Env,id: string,account: string,claim: st
   return job;
 }
 export const checkpointInput=z.object({claimToken:z.string().length(43),generation:z.number().int().positive(),eventId:z.uuid(),
+  segmentsDone:z.number().int().nonnegative().max(2147483647).optional(),segmentsTotal:z.number().int().positive().max(2147483647).optional(),
   stage:z.enum(['downloading','downloaded','uploading','uploaded','registering','registered','processing','completed']),
   bytes:z.number().int().nonnegative().optional(),uploadedBytes:z.number().int().nonnegative().max(8*1024**3).optional(),totalBytes:z.number().int().positive().max(8*1024**3).optional(),
   sha256:z.string().regex(/^[a-f0-9]{64}$/).optional(),mediaId:z.string().min(1).max(100).optional(),objectKey:z.string().max(1024).optional(),metadataRevision:z.number().int().nonnegative().optional(),
@@ -101,6 +102,16 @@ export async function checkpoint(env: Env,id: string,account: string,input: z.in
   if((job.media_id && input.mediaId && job.media_id!==input.mediaId) || (job.sha256 && input.sha256 && job.sha256!==input.sha256) ||
      (job.object_key && input.objectKey && job.object_key!==input.objectKey)) throw new HTTPException(409,{message:'The immutable asset or media receipt does not match.'});
   if(stages.indexOf(input.stage)<stages.indexOf(job.stage)) throw new HTTPException(409,{message:'A checkpoint cannot move backwards.'});
+  if(input.segmentsDone!==undefined||input.segmentsTotal!==undefined){
+    if(input.stage!=='downloading'||input.segmentsDone===undefined||input.segmentsTotal===undefined||input.segmentsDone>input.segmentsTotal||
+      Object.keys(input).some(key=>!['claimToken','generation','eventId','stage','segmentsDone','segmentsTotal'].includes(key)))
+      throw new HTTPException(400,{message:'Invalid download segment counters.'});
+    const progress=await env.DB.prepare(`UPDATE jobs SET segments_done=greatest(segments_done,?),segments_total=greatest(segments_total,?),updated_at=?
+      WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND status='running' AND stage='downloading'`)
+      .bind(input.segmentsDone,input.segmentsTotal,now(),id,input.generation,job.claim_hash,now()).run();
+    if(!progress.meta.changes)throw new HTTPException(409,{message:'Download claim changed.'});
+    return;
+  }
   const saved=await env.DB.prepare('SELECT upload_input FROM jobs WHERE id=?').bind(id).first<{upload_input:string|null}>();
   if(input.uploadInput&&(input.uploadInput.id!==job.upload_id||(saved?.upload_input&&JSON.stringify(JSON.parse(saved.upload_input))!==JSON.stringify(input.uploadInput))))throw new HTTPException(409,{message:'The immutable upload request does not match this asset.'});
   if(stages.indexOf(input.stage)>=stages.indexOf('registered') && !(input.mediaId||job.media_id)) throw new HTTPException(409,{message:'Registration requires an authoritative media receipt.'});

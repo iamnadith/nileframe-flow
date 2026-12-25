@@ -2397,7 +2397,8 @@ class Worker:
         # claim. Replay only the counter, never a storage PUT or stage change.
         telemetry = cancel is not None and stage == job['stage'] and (
             stage == 'uploading' and set(values) == {'uploadedBytes'} or
-            stage == 'downloading' and 'bytes' in values and set(values) <= {'bytes','totalBytes'})
+            stage == 'downloading' and 'bytes' in values and set(values) <= {'bytes','totalBytes'} or
+            stage == 'downloading' and set(values) == {'segmentsDone','segmentsTotal'})
         for attempt in range(3):
             if cancel is not None:self.check_stop(cancel)
             try:
@@ -2465,12 +2466,19 @@ class Worker:
                 settings = validate_job({'url': job['source_url'], 'resolution': job['quality'], 'max_workers': 4})
             except ValueError:
                 raise RemoteError(400, 'source_settings_invalid', 'The source URL or download settings were rejected by the maintained adapter.', operation='validate_source') from None
-            last_report = [0.0]
+            last_report = [float('-inf')]
+            report_lock = threading.Lock()
             def progress(done, total, _speed, unit):
                 self.check_stop(cancel)
-                if unit == 'bytes' and time.monotonic() - last_report[0] > 5:
-                    self.checkpoint(job, 'downloading', cancel=cancel, bytes=int(done), **({'totalBytes': int(total)} if total else {}))
+                if unit=='segments' and total and 0<=done<=total<=2147483647:
+                    counters={'segmentsDone':int(done),'segmentsTotal':int(total)}
+                elif unit=='bytes':
+                    counters={'bytes':int(done),**({'totalBytes':int(total)} if total else {})}
+                else:return
+                with report_lock:
+                    if time.monotonic()-last_report[0]<5 and done!=total:return
                     last_report[0] = time.monotonic()
+                self.checkpoint(job, 'downloading', cancel=cancel, **counters)
             try:
                 downloaded = run_download(settings, folder, cancel, progress)
             except ValueError as error:

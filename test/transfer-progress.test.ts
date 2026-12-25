@@ -36,6 +36,14 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
     job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/progress-fixture/',panelId:'panel',title:'Progress fixture'}),201)).job;
     claim=(await expect(await call('/worker/claim',{workerId:'fixture'},true),200)).job;
     await expect(await checkpoint({stage:'downloading',bytes:500,totalBytes:1000,uploadedBytes:1}),400);
+    await expect(await checkpoint({stage:'downloading'}),200);
+    await expect(await checkpoint({stage:'downloading',segmentsDone:8,segmentsTotal:20}),200);
+    await expect(await checkpoint({stage:'downloading',segmentsDone:3,segmentsTotal:20}),200);
+    await expect(await checkpoint({stage:'downloading',segmentsDone:30,segmentsTotal:20}),400);
+    await expect(await checkpoint({stage:'downloading',segmentsDone:8,segmentsTotal:20,bytes:100}),400);
+    const counter=await db.prepare('SELECT segments_done,segments_total,bytes,uploaded_bytes FROM jobs WHERE id=?').bind(job.id).first();
+    assert.deepEqual(counter,{segments_done:8,segments_total:20,bytes:0,uploaded_bytes:0});
+    assert.equal(await db.prepare("SELECT count(*) AS n FROM events WHERE job_id=? AND kind='downloading'").bind(job.id).first('n'),1);
     await expect(await checkpoint({stage:'downloaded',bytes:1000,totalBytes:1000,sha256:'a'.repeat(64)}),200);
     assert.equal((await read(job.id)).uploaded_bytes,0);
     await expect(await checkpoint({stage:'uploading',uploadedBytes:250}),200);
@@ -48,6 +56,8 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
     await db.prepare('UPDATE jobs SET lease_until=? WHERE id=?').bind(now()-1,job.id).run();
     claim=(await expect(await call('/worker/claim',{workerId:'replacement'},true),200)).job;
     assert.equal(claim.generation,2);assert.equal(claim.asset_id,old.asset_id);assert.equal(claim.upload_id,old.upload_id);
+    assert.equal(await db.prepare('SELECT segments_done FROM jobs WHERE id=?').bind(job.id).first('segments_done'),null);
+    await expect(await checkpoint({stage:'downloading',segmentsDone:10,segmentsTotal:20},old),409);
     assert.equal((await read(job.id)).uploaded_bytes,0);
     await expect(await checkpoint({stage:'uploading',uploadedBytes:800},old),409);
     assert.equal((await read(job.id)).uploaded_bytes,0);
@@ -180,6 +190,10 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
   });
   await t.test('UI distinguishes each phase instead of showing download bytes as upload success',()=>{
     const fixture={status:'running',stage:'uploading',bytes:1000,uploaded_bytes:200,total_bytes:1000};
+    const segmentJob={...fixture,stage:'downloading',bytes:0,total_bytes:null,segments_done:8,segments_total:20};
+    assert.deepEqual(transferProgress(segmentJob),{label:'Downloading',detail:'8 / 20 segments - 40%',value:40});
+    assert.equal(transferProgress({...segmentJob,segments_done:20}).label,'Preparing file');
+    assert.equal(transferProgress({...segmentJob,segments_done:null}).value,null);
     assert.deepEqual(transferProgress(fixture),{label:'Uploading',detail:'200 B / 1000 B - 20%',value:20});
     assert.equal(transferProgress({...fixture,uploaded_bytes:1000}).label,'Confirming upload');
     assert.equal(transferProgress({...fixture,stage:'processing'}).value,null);
