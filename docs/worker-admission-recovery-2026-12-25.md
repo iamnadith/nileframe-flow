@@ -15,3 +15,8 @@ Validation:
 - Scoped ESLint passes (the unchanged UI unused-import warning remains), TypeScript passes, and the full production build with migration 0030 passed at 2026-12-25T02:37:57Z.
 
 Publication and live recovery must be verified separately. The private metadata repair previews are not applied by this change.
+
+
+Live closeout: commit 2c32478 deployed successfully (deployment 8834966065). Read-only database checks confirm protocol1, runner_slots4, configured limit5 and last_error null, with the original uncertain reservation retained. GitHub reports the workflow active, and its actual default-branch job condition admits only slots1..4 with the stable slot concurrency group. The account therefore recovered without reconnecting or deleting the historical dispatch.
+
+The responsive console audit passed all eight populated/empty views, desktop/mobile sizing and dark desktop, including the neutral retained-reservation note. A follow-up changes the Workers page background check from inspection-only to the existing demand-bounded automatic pool endpoint, so explicitly queued metadata can resume after capacity recovery without waiting for another page or scheduled probe. No due work still means no dispatch; this uses the already-tested pool demand logic. Its production build passed at 2026-12-25T02:47:36Z. Seven metadata lookups were still queued at the last live snapshot; completed transfers remained eleven. Actual fresh lookup receipts remain to be observed.

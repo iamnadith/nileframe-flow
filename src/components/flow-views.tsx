@@ -111,7 +111,7 @@ export function WorkersView({onChange}:{onChange:()=>void}){
   const draining=data?.accounts.some(account=>account.capacityState==='draining')??false;
   useEffect(()=>{
     if(!data?.accounts.length)return;
-    const check=()=>{if(!document.hidden)void api('/github/refresh',{}).catch(()=>{});};
+    const check=()=>{if(!document.hidden)void api('/github/auto',{}).catch(()=>{});};
     check();
     const timer=setInterval(check,30000);
     return ()=>clearInterval(timer);
