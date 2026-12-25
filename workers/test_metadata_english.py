@@ -60,6 +60,15 @@ class WikidataIdentity(unittest.TestCase):
         self.assertEqual(candidate['projectData']['performerLookups'][0]['status'],'deferred')
 
 class CatalogIdentity(unittest.TestCase):
+    def test_redacted_english_title_never_beats_complete_published_title(self):
+        def item(provider,title):
+            proof={'provider':provider,'referenceCode':'ABC-001','sourceUrl':'https://r18.dev/example','fetchedAt':'2026-12-25T00:00:00Z'}
+            return {'provider':provider,'referenceCode':'ABC-001','patch':{'referenceCode':'ABC-001','title':title},'provenance':{'referenceCode':proof,'title':proof},'projectData':{'englishTitleVerified':True,'original':{'title':'\u539f\u984c'}}}
+        result=runner.english_metadata('ABC-001',[item('r18dev','Masked S******** title'),item('javtrailers','Complete source title')])
+        self.assertEqual(result['patch']['title'],'Complete source title')
+        result=runner.english_metadata('ABC-001',[item('r18dev','Masked S******** title')])
+        self.assertNotIn('title',result['patch'])
+
     def test_multiple_search_hits_require_one_exact_profile_and_complete_checks(self):
         from bs4 import BeautifulSoup
         listing='<a href="/performer/first">First</a><a href="/performer/second">Second</a>'

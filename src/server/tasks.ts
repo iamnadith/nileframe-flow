@@ -9,122 +9,12 @@ import { destination } from './connections';
 import { boundedJson, digest, now, random, externalJson } from './security';
 import type { ContextEnv } from './types';
 import {indexMetadata} from './metadata-library';
-import {mappedGroups,assertGroupMapping,customGroupAssignmentsInput} from './panel-groups';
+import {mappedGroups,assertGroupMapping} from './panel-groups';
+import {editorialPatch,metadataCandidate as candidate,metadataProvenance as provenance,verifiedCandidate,preserveVerifiedEnglish,mergeAutomaticMetadata} from './metadata-auto-policy';
+export {editorialPatch} from './metadata-auto-policy';
 import {metadataRetryAt,metadataRetryLimit} from './metadata-policy';
 
-const list=z.array(z.string().trim().min(1).max(80)).max(24);
-const performers=z.array(z.string().trim().min(1).max(80)).max(128);
-export const editorialPatch=z.object({title:z.string().trim().min(1).max(255).optional(),referenceCode:z.string().trim().max(255).optional(),caption:z.string().max(1000).optional(),semanticDescription:z.string().max(1000).optional(),tags:list.optional(),categories:list.optional(),studio:z.string().max(255).optional(),performers:performers.optional(),contentType:list.optional(),hidden:z.boolean().optional(),excludeFromFeeds:z.boolean().optional(),customGroups:customGroupAssignmentsInput.optional()}).strict();
-const provenance=z.record(z.string().max(100),z.object({provider:z.string().max(100),referenceCode:z.string().max(255),sourceUrl:z.string().url().max(2048).optional(),fetchedAt:z.string().datetime()}));
-const candidate=z.object({provider:z.string().min(1).max(100),referenceCode:z.string().min(1).max(255),patch:editorialPatch,provenance,projectData:z.record(z.string().max(100),z.unknown()).default({})});
 const normalized=normalizeReferenceCode;
-function verifiedCandidate(value:z.infer<typeof candidate>,referenceCode:string){
-  const provider=value.provider.trim().toLowerCase();
-  const providers:Record<string,string[]>={avchecker:['av-checker.com','www.av-checker.com'],javdatabase:['javdatabase.com','www.javdatabase.com'],javmost:['javmost.ws','www.javmost.ws','javmost.com','www.javmost.com'],javguru:['jav.guru','www.jav.guru'],javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
-  const presentation=value.projectData.presentation as {language?:string;formatVersion?:number;untranslatedFields?:unknown}|undefined;
-  if(presentation?.language!=='en'||![2,3,4,5,6,7].includes(presentation.formatVersion??0))return false;
-  if(Number(presentation.formatVersion)>=6&&[...JSON.stringify(value.patch)].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character)))return false;
-  // Proper names retain their verified native spelling when no authoritative
-  // Romanized alias exists. Narrative and taxonomy fields still use English.
-  const english={...value.patch};delete english.performers;delete english.studio;
-  if(Array.isArray(presentation.untranslatedFields)&&presentation.untranslatedFields.includes('title'))delete english.title;
-  if(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(JSON.stringify(english)))return false;
-  const fields=Object.keys(value.patch);
-  if((!providers[provider]&&provider!=='multi-source')||!fields.some(field=>field!=='referenceCode')||normalized(value.referenceCode)!==normalized(referenceCode))return false;
-  return fields.every(field=>{
-    const source=value.provenance[field];
-    if(!source||normalized(source.referenceCode)!==normalized(referenceCode)||!source.sourceUrl)return false;
-    const sourceProvider=source.provider.trim().toLowerCase(),hosts=providers[sourceProvider];
-    if(!hosts||(provider!=='multi-source'&&sourceProvider!==provider))return false;
-    const time=Date.parse(source.fetchedAt);
-    if(!Number.isFinite(time)||time>Date.now())return false;
-    try{
-      const url=new URL(source.sourceUrl);
-      return url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&hosts.includes(url.hostname);
-    }catch{return false;}
-  });
-}
-function preserveVerifiedEnglish(incoming:z.infer<typeof candidate>,saved:string,referenceCode:string){
-  let previous:Record<string,unknown>;
-  try{previous=JSON.parse(saved);}catch{return incoming;}
-  if(!previous||typeof previous!=='object'||previous.automatic!==true)return incoming;
-  const parsed=candidate.safeParse({...previous,provider:'multi-source',referenceCode});
-  if(!parsed.success||!verifiedCandidate(parsed.data,referenceCode))return incoming;
-  const prior=parsed.data,display=prior.projectData.presentation as Record<string,unknown>;
-  const nextDisplay=incoming.projectData.presentation as Record<string,unknown>;
-  if(Number(prior.projectData.tagPolicyVersion??0)>Number(incoming.projectData.tagPolicyVersion??0))return prior;
-  // Old finite runners can finish after an installation upgrade. Their legacy
-  // record must not replace a verified full-cast record from the newer pipeline.
-  if(Number(display.formatVersion)>=4&&Number(nextDisplay.formatVersion)<Math.min(7,Number(display.formatVersion)))return prior;
-  const creditKeys=(person:unknown)=>{
-    if(!person||typeof person!=='object'||!('sources' in person)||!Array.isArray(person.sources))return [];
-    return person.sources.flatMap(source=>source&&typeof source==='object'&&typeof source.provider==='string'&&typeof source.sourceId==='string'?[JSON.stringify([source.provider,source.sourceId])]:[]);
-  };
-  const priorCast=Array.isArray(prior.projectData.cast)?prior.projectData.cast:[];
-  const nextCast=Array.isArray(incoming.projectData.cast)?incoming.projectData.cast:[];
-  const nextCredits=new Set(nextCast.flatMap(creditKeys));
-  if(Number(display.formatVersion)>=7&&(priorCast.some(person=>{const keys=creditKeys(person);return keys.length>0&&!keys.some(key=>nextCredits.has(key));})||
-    (prior.patch.performers?.length??0)>(incoming.patch.performers?.length??0))){
-    const summary=prior.projectData.castSummary&&typeof prior.projectData.castSummary==='object'?prior.projectData.castSummary:{};
-    return {...prior,projectData:{...prior.projectData,castSummary:{...summary,needsIdentityReview:true},presentation:{...display,
-      notes:[...(Array.isArray(display.notes)?display.notes:[]).filter(note=>note!=='Previous verified cast retained because this lookup omitted existing credits.'),'Previous verified cast retained because this lookup omitted existing credits.'].slice(-50)}}};
-  }
-  const currentFullCast=Number(nextDisplay.formatVersion)>=4&&Array.isArray(incoming.projectData.cast)&&incoming.projectData.cast.length>0;
-  const missing=new Set(Array.isArray(nextDisplay.untranslatedFields)?nextDisplay.untranslatedFields:[]);
-  const priorMissing=new Set(Array.isArray(display.untranslatedFields)?display.untranslatedFields:[]);
-  const patch:Record<string,unknown>={...incoming.patch},proof={...incoming.provenance},kept=new Set<string>();
-  const oldDisplay=prior.projectData.titleDisplay as {method?:string;fullTitle?:string}|undefined;
-  const oldCleanup=prior.projectData.titleCleanup as {originalTitle?:string}|undefined;
-  const repairingExcerpt=Number(nextDisplay.formatVersion)>=6&&oldDisplay?.method==='source-excerpt';
-  const derivedDescription=repairingExcerpt&&typeof prior.patch.semanticDescription==='string'&&
-    [oldDisplay?.fullTitle,oldCleanup?.originalTitle].includes(prior.patch.semanticDescription);
-  if(derivedDescription&&patch.semanticDescription===undefined){
-    patch.semanticDescription='';proof.semanticDescription=prior.provenance.semanticDescription;
-    incoming={...incoming,projectData:{...incoming.projectData,repairedFields:['semanticDescription']}};
-  }
-  for(const [field,value] of Object.entries(prior.patch)){
-    if(Number(nextDisplay.formatVersion)>=6&&[...JSON.stringify(value)].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character)))continue;
-    if(field==='referenceCode'||field==='title'&&typeof value==='string'&&normalized(value)===normalized(referenceCode))continue;
-    if(repairingExcerpt&&field==='title'||derivedDescription&&field==='semanticDescription')continue;
-    // A complete cast can contain names whose English spelling is unavailable.
-    // An older English subset must not replace those additional verified actors.
-    if(field==='performers'&&(currentFullCast||Array.isArray(value)&&Array.isArray(patch[field])&&patch[field].length>value.length))continue;
-    if(patch[field]===undefined||missing.has(field)&&!priorMissing.has(field)){
-      patch[field]=value;proof[field]=prior.provenance[field];
-      if(priorMissing.has(field))missing.add(field);else missing.delete(field);
-      kept.add(field);
-    }
-  }
-  if(!kept.size)return candidate.parse({...incoming,patch,provenance:proof});
-  const kinds:Record<string,string>={performer:'performers',studio:'studio',tag:'tags',series:'series',director:'director',label:'label'};
-  const entities=new Map<string,unknown>();
-  for(const [records,old] of [[incoming.projectData.entities,false],[prior.projectData.entities,true]] as const){
-    for(const entry of Array.isArray(records)?records:[]){
-      if(!entry||typeof entry!=='object'||old&&!kept.has(kinds[entry.kind]))continue;
-      const key=JSON.stringify([entry.kind,entry.provider,entry.sourceId]);
-      if(old||!entities.has(key))entities.set(key,entry);
-    }
-  }
-  const completeness=incoming.projectData.completeness;
-  const summary=completeness&&typeof completeness==='object'&&!Array.isArray(completeness)?{...completeness as Record<string,unknown>}:null;
-  if(summary){
-    for(const [name,include] of [['availableFields',true],['missingFields',false],['englishFields',null],['partialEnglishFields',null]] as const){
-      const fields=new Set(Array.isArray(summary[name])?summary[name].filter((value):value is string=>typeof value==='string'):[]);
-      for(const field of kept){
-        const contains=include??(name==='englishFields'?!missing.has(field):missing.has(field));
-        if(contains)fields.add(field);else fields.delete(field);
-      }
-      summary[name]=[...fields];
-    }
-  }
-  const mergedProject={...prior.projectData,...incoming.projectData};
-  mergedProject.translationPending=(Array.isArray(incoming.projectData.translationPending)?incoming.projectData.translationPending:[])
-    .filter(field=>typeof field==='string'&&(!kept.has(field)||missing.has(field)));
-  if(repairingExcerpt)delete mergedProject.titleDisplay;
-  return candidate.parse({...incoming,provider:'multi-source',patch,provenance:proof,projectData:{...mergedProject,
-    ...(summary?{completeness:summary}:{}),entities:[...entities.values()].slice(0,1024),presentation:{...nextDisplay,untranslatedFields:[...missing],
-      notes:(Array.isArray(nextDisplay.notes)?nextDisplay.notes:[]).filter(note=>typeof note==='string'&&(!kept.has('title')||!/(?:English.*title.*unavailable|retains the original source video title)/i.test(note))&&(!kept.has('semanticDescription')||!/^English semanticDescription is pending/i.test(note)))}}});
-}
 export const metadataRoutes=new Hono<ContextEnv>();
 metadataRoutes.post('/jobs/:id/reference-code',async c=>{
   const input=z.object({referenceCode:z.string().trim().min(1).max(255),expectedVersion:z.number().int().nonnegative()}).strict().parse(await boundedJson(c.req.raw));
@@ -161,10 +51,12 @@ metadataRoutes.post('/jobs/:id/metadata/approve',async c=>{
     if(selected.status==='rejected'||normalized(selected.reference_code)!==normalized(job.reference_code))throw new HTTPException(409,{message:'This metadata candidate is no longer valid for this asset and reference code.'});
   }
   const appliedMetadata=JSON.stringify({requestId:crypto.randomUUID(),patch:input.patch,provenance:input.provenance,projectData:input.projectData});
-  const applied=await c.env.DB.batch([c.env.DB.prepare("UPDATE jobs SET metadata=?,metadata_version=metadata_version+1,metadata_status='approved',status=CASE WHEN status='failed' AND error='panel_approval_required' THEN 'blocked' WHEN status IN ('completed','failed') THEN 'queued' ELSE status END,attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,updated_at=?,available_at=? WHERE id=? AND metadata_version=? AND reference_code=?")
+  const applied=await c.env.DB.batch([
+    c.env.DB.prepare('SELECT id FROM metadata_tasks WHERE job_id=? FOR UPDATE').bind(job.id),
+    c.env.DB.prepare("UPDATE jobs SET metadata=?,metadata_version=metadata_version+1,metadata_status='approved',status=CASE WHEN status='failed' AND error='panel_approval_required' THEN 'blocked' WHEN status IN ('completed','failed') THEN 'queued' ELSE status END,attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,updated_at=?,available_at=? WHERE id=? AND metadata_version=? AND reference_code=?")
     .bind(appliedMetadata,now(),now(),job.id,input.expectedVersion??job.metadata_version,job.reference_code),
     c.env.DB.prepare("UPDATE metadata_tasks SET require_review=0,status='approved',claim_hash=NULL,lease_until=NULL WHERE job_id=? AND require_review=1 AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)").bind(job.id,job.id,appliedMetadata)]);
-  const changed=applied[0];
+  const changed=applied[1];
   if(!changed.meta.changes) throw new HTTPException(409,{message:'Another edit was approved. Reopen the review before saving.'});
   if(input.candidateId)await c.env.DB.prepare("UPDATE metadata_candidates SET status='approved' WHERE id=?").bind(input.candidateId).run();
   await appendEvent(c.env,job.id,'metadata_approved',{fields:Object.keys(input.patch),candidateId:input.candidateId},crypto.randomUUID());
@@ -197,9 +89,10 @@ workerTasks.post('/metadata/:id/reference',async c=>{
 });
 workerTasks.post('/metadata/:id/result',async c=>{
   const input=z.object({claimToken:z.string().length(43),candidates:z.array(candidate).max(10),errors:z.array(z.object({provider:z.string().max(100),error:z.string().max(200)})).max(10).default([])}).parse(await boundedJson(c.req.raw,1_000_000));
-  const task=await c.env.DB.prepare("SELECT t.job_id,t.attempts,t.require_review,j.reference_code,j.metadata FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND t.status='running' AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?")
-    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;metadata:string;require_review:number}>();
+  const task=await c.env.DB.prepare("SELECT t.job_id,t.attempts,t.require_review,j.reference_code,j.metadata,j.metadata_version FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND t.status='running' AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?")
+    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;metadata:string;metadata_version:number;require_review:number}>();
   if(!task)throw new HTTPException(409,{message:'The metadata claim expired.'});
+  const automatic=await c.env.DB.prepare('SELECT auto_fetch_new FROM metadata_preferences WHERE id=1').first<number>('auto_fetch_new')===1;
   const accepted=input.candidates.filter(value=>normalized(value.referenceCode)===normalized(task.reference_code)&&(!value.patch.referenceCode||normalized(value.patch.referenceCode)===normalized(task.reference_code))).map(value=>{
     if(value.patch.title&&normalized(value.patch.title)===normalized(task.reference_code)){
       const patch={...value.patch},proof={...value.provenance};delete patch.title;delete proof.title;
@@ -207,16 +100,22 @@ workerTasks.post('/metadata/:id/result',async c=>{
     }
     return value;
   });
-  if(accepted.length===1&&verifiedCandidate(accepted[0],task.reference_code))accepted[0]=preserveVerifiedEnglish(accepted[0],task.metadata,task.reference_code);
+  if(!automatic&&accepted.length===1&&verifiedCandidate(accepted[0],task.reference_code))accepted[0]=preserveVerifiedEnglish(accepted[0],task.metadata,task.reference_code);
   const fence="id=? AND claim_hash=? AND status='running' AND lease_until>?";
   const args=[c.req.param('id'),await digest(input.claimToken),now()] as const;
   const candidates=accepted.map(value=>({value,id:crypto.randomUUID()}));
-  const statements=[c.env.DB.prepare('SELECT id FROM metadata_tasks WHERE '+fence+' FOR UPDATE').bind(...args),...candidates.map(({value,id})=>c.env.DB.prepare('INSERT INTO metadata_candidates(id,job_id,provider,reference_code,data,provenance,created_at) SELECT ?,job_id,?,?,?,?,? FROM metadata_tasks WHERE '+fence)
+  const statements=[c.env.DB.prepare('SELECT id FROM metadata_tasks WHERE '+fence+' FOR UPDATE').bind(...args),
+    c.env.DB.prepare(`SELECT id FROM jobs WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) FOR UPDATE`).bind(...args),
+    ...candidates.map(({value,id})=>c.env.DB.prepare('INSERT INTO metadata_candidates(id,job_id,provider,reference_code,data,provenance,created_at) SELECT ?,job_id,?,?,?,?,? FROM metadata_tasks WHERE '+fence)
     .bind(id,value.provider,task.reference_code,JSON.stringify({patch:value.patch,projectData:value.projectData}),JSON.stringify(value.provenance),now(),...args))];
   const status=accepted.length?'review':input.errors.length?'lookup_failed':'no_match';
   const editable="(metadata::jsonb->>'automatic'='true' OR ((metadata_version=0 OR metadata::jsonb->>'referenceOnly'='true') AND (metadata::jsonb->'patch' IS NULL OR metadata::jsonb->'patch'='{}'::jsonb)))";
   statements.push(c.env.DB.prepare(`UPDATE jobs SET metadata_status=? WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) AND metadata_status NOT IN ('approved','synced','conflict','partial') AND ${editable}`).bind(status,...args));
-  const exact=task.require_review===0&&candidates.length===1&&verifiedCandidate(candidates[0].value,task.reference_code)?candidates[0]:null;
+  let exact=(automatic||task.require_review===0)&&candidates.length===1&&verifiedCandidate(candidates[0].value,task.reference_code)?candidates[0]:null;
+  if(exact&&automatic){
+    const merged=mergeAutomaticMetadata(exact.value,task.metadata,task.reference_code);
+    exact=merged?{...exact,value:merged}:null;
+  }
   const requestId=crypto.randomUUID();
   const approved=exact?JSON.stringify({requestId,patch:exact.value.patch,provenance:exact.value.provenance,projectData:exact.value.projectData,automatic:true}):'';
   let approvalIndex=-1;
@@ -225,16 +124,21 @@ workerTasks.post('/metadata/:id/result',async c=>{
     statements.push(c.env.DB.prepare(`UPDATE jobs SET metadata=?,metadata_version=metadata_version+1,metadata_status='approved',
       status=CASE WHEN status='failed' AND error='panel_approval_required' THEN 'blocked' WHEN status IN ('completed','failed') THEN 'queued' ELSE status END,
       attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,updated_at=?,available_at=?
-      WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) AND reference_code=? AND ${editable}`)
-      .bind(approved,now(),now(),...args,task.reference_code));
+      WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) AND reference_code=? AND metadata_version=? AND metadata=?
+      AND panel_deleted_at=0 AND status NOT IN ('cancelled','cancel_requested')
+      AND ((?=1 AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)) OR
+        (EXISTS(SELECT 1 FROM metadata_tasks WHERE ${fence} AND require_review=0) AND ${editable}))`)
+      .bind(approved,now(),now(),...args,task.reference_code,task.metadata_version,task.metadata,Number(automatic),...args));
     statements.push(c.env.DB.prepare("UPDATE metadata_candidates SET status='approved' WHERE id=? AND job_id=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)")
       .bind(exact.id,task.job_id,task.job_id,approved));
     statements.push(c.env.DB.prepare(`INSERT INTO events(job_id,kind,data,dedupe,created_at)
       SELECT id,'metadata_auto_approved',?,?,? FROM jobs WHERE id=? AND metadata=? ON CONFLICT(dedupe) DO NOTHING`)
       .bind(JSON.stringify({candidateId:exact.id,provider:exact.value.provider,referenceCode:task.reference_code,fields:Object.keys(exact.value.patch),requestId}),'auto-metadata:'+requestId,now(),task.job_id,approved));
   }
-  statements.push(c.env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE id=metadata_tasks.job_id AND metadata=? AND metadata_status='approved') THEN 'approved' ELSE ? END,error=?,next_retry_at=?,lease_until=NULL,claim_hash=NULL WHERE ${fence}`)
-    .bind(approved,status,JSON.stringify(input.errors),metadataRetryAt(task.attempts,!!exact,status==='review',input.errors,now()),...args));
+  statements.push(c.env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE id=metadata_tasks.job_id AND metadata=? AND metadata_status='approved') THEN 'approved' ELSE ? END,
+    require_review=CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE id=metadata_tasks.job_id AND metadata=? AND metadata_status='approved') THEN 0 ELSE require_review END,
+    error=?,next_retry_at=?,lease_until=NULL,claim_hash=NULL WHERE ${fence}`)
+    .bind(approved,status,approved,JSON.stringify(input.errors),metadataRetryAt(task.attempts,!!exact,status==='review',input.errors,now()),...args));
   const result=await c.env.DB.batch(statements);
   if(!result.at(-1)?.meta.changes)throw new HTTPException(409,{message:'The metadata claim expired.'});
   await appendEvent(c.env,task.job_id,'metadata_candidates',{accepted:accepted.length,rejected:input.candidates.length-accepted.length,errors:input.errors},crypto.randomUUID());
@@ -315,9 +219,10 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
     throw new HTTPException(409,{message:'The metadata acknowledgement does not match this registration.'});
   const receipt=warnings.length?{...acknowledgement,ignored:[...new Set([...acknowledgement.ignored,...warnings.map(warning=>warning.field)])],
     warnings:[...(Array.isArray(acknowledgement.warnings)?acknowledgement.warnings:[]),...warnings]}:acknowledgement;
-  const coverage=metadata.projectData as {translationPending?:unknown[];unsyncedTags?:unknown[];castSummary?:{needsIdentityReview?:boolean};presentation?:{formatVersion?:number;untranslatedFields?:unknown[]}}|undefined;
+  const coverage=metadata.projectData as {completeness?:{missingFields?:unknown[]};translationPending?:unknown[];unsyncedTags?:unknown[];castSummary?:{needsIdentityReview?:boolean};presentation?:{formatVersion?:number;untranslatedFields?:unknown[]}}|undefined;
   const pendingEnglish=metadata.automatic&&Number(coverage?.presentation?.formatVersion)>=6&&Boolean(coverage?.translationPending?.length||coverage?.unsyncedTags?.length||coverage?.presentation?.untranslatedFields?.length||coverage?.castSummary?.needsIdentityReview);
-  const status=Object.keys(receipt.conflicts).length?'conflict':receipt.ignored.length||pendingEnglish?'partial':'synced';
+  const incomplete=metadata.automatic===true&&Array.isArray(coverage?.completeness?.missingFields)&&coverage.completeness.missingFields.length>0;
+  const status=Object.keys(receipt.conflicts).length?'conflict':receipt.ignored.length||pendingEnglish||incomplete?'partial':'synced';
   const referenceOnly=job.metadata_version===0||metadata.referenceOnly===true;
   await currentMetadata();
   const changed=await c.env.DB.prepare("UPDATE jobs SET metadata_receipt=?,metadata_revision=?,metadata_synced_version=?,metadata_status=CASE WHEN ?=1 AND ?='synced' THEN metadata_status ELSE ? END WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND metadata_synced_version<? AND metadata_revision<=? AND metadata_version=? AND reference_code=? AND (?::bigint IS NULL OR coalesce((SELECT version FROM panel_group_mappings WHERE panel_id=jobs.panel_id),0)=?)")

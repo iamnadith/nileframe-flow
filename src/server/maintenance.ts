@@ -1,3 +1,6 @@
+import {queueMissingInitialMetadata} from './metadata-preferences';
+import {reconcileAutomaticMetadata} from './metadata-auto';
+import {scheduleDeferredMetadata} from './metadata-retry';
 import {now} from './security';
 import type {Env} from './types';
 import {blockUnavailableConnections} from './connection-recovery';
@@ -7,13 +10,16 @@ export async function maintain(env: Env) {
   const scheduled=await env.DB.prepare('UPDATE pool_lock SET maintained_at=? WHERE id=1 AND maintained_at<=? RETURNING id').bind(now(),now()-30).first();
   if(!scheduled)return;
   await blockUnavailableConnections(env);
+  await queueMissingInitialMetadata(env);
+  await reconcileAutomaticMetadata(env,5);
+  await scheduleDeferredMetadata(env);
   await env.DB.batch([
     env.DB.prepare('DELETE FROM flow_operations WHERE expires_at<?').bind(now()),
     env.DB.prepare("UPDATE jobs SET status='blocked' WHERE status='failed' AND error='panel_approval_required'"),
     env.DB.prepare(`UPDATE metadata_tasks SET status='lookup_failed',claim_hash=NULL,account_id=NULL,lease_until=NULL,next_retry_at=0,
       error='[{"provider":"flow","error":"The metadata worker stopped repeatedly. Request a fresh lookup."}]'
       WHERE status IN ('running','queued') AND attempts>=${metadataRetryLimit} AND (status='queued' OR lease_until<?)`).bind(now()),
-    env.DB.prepare("UPDATE metadata_tasks SET next_retry_at=0 WHERE status IN ('approved','review') AND next_retry_at<>0"),
+    env.DB.prepare("UPDATE metadata_tasks SET next_retry_at=0 WHERE next_retry_at<>0 AND (status='review' OR (status='approved' AND NOT EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)))"),
     env.DB.prepare(`UPDATE metadata_tasks t SET status='queued',claim_hash=NULL,account_id=NULL,lease_until=NULL
       FROM jobs j WHERE j.id=t.job_id AND j.status NOT IN ('paused','pause_requested','cancelled','cancel_requested')
       AND t.attempts<${metadataRetryLimit} AND t.next_retry_at>0 AND t.next_retry_at<=?

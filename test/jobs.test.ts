@@ -57,10 +57,11 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const settings=await expect(await call('/settings'),200);assert.equal(settings.dashboard,env.NILEFRAME_DASHBOARD_URL);assert.equal(settings.configuredByEnvironment,true);assert.equal(settings.clientId,'');
     await expect(await app.request(env.PUBLIC_ORIGIN+'/api/jobs',{method:'POST',headers:{cookie,'Content-Type':'application/json'},body:'{}'},env),403);
   });
-  await t.test('initial lookup automation requires explicit opt-in',async()=>{
-    assert.deepEqual(await expect(await call('/metadata/preferences'),200),{autoFetchNew:false});
+  await t.test('initial lookup automation is enabled by default with an explicit opt-out',async()=>{
+    assert.deepEqual(await expect(await call('/metadata/preferences'),200),{autoFetchNew:true});
     await expect(await call('/metadata/preferences',{autoFetchNew:true},undefined,'PUT'),200);
     assert.deepEqual(await expect(await call('/metadata/preferences'),200),{autoFetchNew:true});
+    await expect(await call('/metadata/preferences',{autoFetchNew:false},undefined,'PUT'),200);
   });
   await db.prepare('INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES(?,?,?,?,?,?)').bind('connection',env.NILEFRAME_DASHBOARD_URL!,'sample-subject','Sample account',await seal(env,{access_token:'sample-access',refresh_token:'sample-refresh'},'connection:connection'),now()+3600).run();
   await db.prepare('INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES(?,?,?,?,?,?)').bind('panel','connection','Sample panel','https://panel.example.test',crypto.randomUUID(),'admin').run();
@@ -68,6 +69,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
   const workerToken='w'.repeat(43);await db.prepare('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,?,?)').bind(await digest(workerToken),'account',now()+3600).run();
   const browseToken='b'.repeat(43);await db.prepare("INSERT INTO worker_credentials(hash,account_id,expires_at,purpose) VALUES(?,?,?,'browse')").bind(await digest(browseToken),'account',now()+21600).run();
   let job:any,claim:any;
+  await expect(await call('/metadata/preferences',{autoFetchNew:true},undefined,'PUT'),200);
   await t.test('idempotent creation, private URL rejection, and stable identity for same-code assets',async()=>{
     const input={sourceUrl:'https://jable.tv/videos/sample-001/',panelId:'panel',title:'Sample video',referenceCode:'SAMPLE-001'};
     job=(await expect(await call('/jobs',input),201)).job;
@@ -482,6 +484,8 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.deepEqual(preserved.projectData.completeness.missingFields,[]);
     assert.ok(preserved.projectData.completeness.englishFields.includes('title'));
     assert.equal(preserved.provenance.studio.provider,'r18dev');
+    // Explicit opt-out retains the optional review/Apply workflow.
+    await expect(await call('/metadata/preferences',{autoFetchNew:false},undefined,'PUT'),200);
     const beforeFetch=await db.prepare('SELECT metadata,metadata_version FROM jobs WHERE id=?').bind(job.id).first<{metadata:string;metadata_version:number}>();
     await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
     await db.prepare("UPDATE jobs SET status='paused' WHERE id=?").bind(job.id).run();
@@ -498,12 +502,14 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal(await db.prepare('SELECT require_review FROM metadata_tasks WHERE id=?').bind(manualTask.id).first('require_review'),0);
     await db.prepare("UPDATE jobs SET status='queued' WHERE id=?").bind(job.id).run();
     await expect(await call('/jobs/'+job.id+'/metadata/approve',{expectedVersion:4,patch:{studio:'Manual studio'}}),200);
+    await expect(await call('/metadata/preferences',{autoFetchNew:true},undefined,'PUT'),200);
     await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
     const again=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
     const noOverwrite=await expect(await call('/worker/metadata/'+again.id+'/result',{claimToken:again.claimToken,candidates:[candidate]},workerToken),200);
-    assert.equal(noOverwrite.autoApproved,undefined);
+    assert.equal(noOverwrite.autoApproved,true,'Automatic sync must preserve the manually authored studio.');
     assert.equal(JSON.parse((await db.prepare('SELECT metadata FROM jobs WHERE id=?').bind(job.id).first<string>('metadata'))!).patch.studio,'Manual studio');
     const ambiguous=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/ambiguous-auto-release/',panelId:'panel',title:'Ambiguous fixture',referenceCode:'AUTO-002'}),201)).job;
+    await db.prepare("UPDATE metadata_tasks SET status='no_match' WHERE job_id<>?").bind(ambiguous.id).run();
     const multiple=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
     assert.equal(multiple.jobId,ambiguous.id);
     const candidates=[{...candidate,referenceCode:'AUTO-002',patch:{title:'Fixture result'},provenance:{title:{...provenance.title,referenceCode:'AUTO-002'}}},{provider:'fixture',referenceCode:'AUTO-002',patch:{title:'Different fixture'},provenance:{}}];
@@ -632,6 +638,8 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
   });
   await t.test('metadata failures retry automatically with backoff and stop at the bounded limit',async()=>{
     const retryJob=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/automatic-metadata-retry/',panelId:'panel',title:'Retry fixture',referenceCode:'RETRY-001'}),201)).job;
+    // Materialize old direct-insert fixtures before isolating this retry queue.
+    await expect(await call('/metadata/preferences',{autoFetchNew:true},undefined,'PUT'),200);
     await db.prepare("UPDATE metadata_tasks SET status='no_match',next_retry_at=0 WHERE job_id<>?").bind(retryJob.id).run();
     await db.prepare("UPDATE metadata_tasks SET status='lookup_failed',attempts=1,next_retry_at=? WHERE job_id=?").bind(now()-1,retryJob.id).run();
     await db.prepare('UPDATE pool_lock SET maintained_at=0 WHERE id=1').run();

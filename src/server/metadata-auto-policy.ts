@@ -1,0 +1,170 @@
+import {z} from 'zod';
+import {normalizeReferenceCode} from '../lib/reference-code';
+import {customGroupAssignmentsInput} from './panel-groups';
+
+const list=z.array(z.string().trim().min(1).max(80)).max(24);
+const performers=z.array(z.string().trim().min(1).max(80)).max(128);
+export const editorialPatch=z.object({title:z.string().trim().min(1).max(255).optional(),referenceCode:z.string().trim().max(255).optional(),caption:z.string().max(1000).optional(),semanticDescription:z.string().max(1000).optional(),tags:list.optional(),categories:list.optional(),studio:z.string().max(255).optional(),performers:performers.optional(),contentType:list.optional(),hidden:z.boolean().optional(),excludeFromFeeds:z.boolean().optional(),customGroups:customGroupAssignmentsInput.optional()}).strict();
+export const metadataProvenance=z.record(z.string().max(100),z.object({provider:z.string().max(100),referenceCode:z.string().max(255),sourceUrl:z.string().url().max(2048).optional(),fetchedAt:z.string().datetime()}));
+export const metadataCandidate=z.object({provider:z.string().min(1).max(100),referenceCode:z.string().min(1).max(255),patch:editorialPatch,provenance:metadataProvenance,projectData:z.record(z.string().max(100),z.unknown()).default({})});
+export type MetadataCandidate=z.infer<typeof metadataCandidate>;
+const normalized=normalizeReferenceCode;
+export function verifiedCandidate(value:z.infer<typeof metadataCandidate>,referenceCode:string){
+  const provider=value.provider.trim().toLowerCase();
+  const providers:Record<string,string[]>={avchecker:['av-checker.com','www.av-checker.com'],javdatabase:['javdatabase.com','www.javdatabase.com'],javmost:['javmost.ws','www.javmost.ws','javmost.com','www.javmost.com'],javguru:['jav.guru','www.jav.guru'],javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
+  const presentation=value.projectData.presentation as {language?:string;formatVersion?:number;untranslatedFields?:unknown}|undefined;
+  if(presentation?.language!=='en'||![2,3,4,5,6,7].includes(presentation.formatVersion??0))return false;
+  if(Number(presentation.formatVersion)>=6&&[...JSON.stringify(value.patch)].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character)))return false;
+  // Proper names retain their verified native spelling when no authoritative
+  // Romanized alias exists. Narrative and taxonomy fields still use English.
+  const english={...value.patch};delete english.performers;delete english.studio;
+  if(Array.isArray(presentation.untranslatedFields)&&presentation.untranslatedFields.includes('title'))delete english.title;
+  if(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(JSON.stringify(english)))return false;
+  const fields=Object.keys(value.patch);
+  if((!providers[provider]&&provider!=='multi-source')||!fields.some(field=>field!=='referenceCode')||normalized(value.referenceCode)!==normalized(referenceCode))return false;
+  return fields.every(field=>{
+    const source=value.provenance[field];
+    if(!source||normalized(source.referenceCode)!==normalized(referenceCode)||!source.sourceUrl)return false;
+    const sourceProvider=source.provider.trim().toLowerCase(),hosts=providers[sourceProvider];
+    if(!hosts||(provider!=='multi-source'&&sourceProvider!==provider))return false;
+    const time=Date.parse(source.fetchedAt);
+    if(!Number.isFinite(time)||time>Date.now())return false;
+    try{
+      const url=new URL(source.sourceUrl);
+      return url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&hosts.includes(url.hostname);
+    }catch{return false;}
+  });
+}
+export function preserveVerifiedEnglish(incoming:z.infer<typeof metadataCandidate>,saved:string,referenceCode:string){
+  let previous:Record<string,unknown>;
+  try{previous=JSON.parse(saved);}catch{return incoming;}
+  if(!previous||typeof previous!=='object'||previous.automatic!==true)return incoming;
+  const parsed=metadataCandidate.safeParse({...previous,provider:'multi-source',referenceCode});
+  if(!parsed.success||!verifiedCandidate(parsed.data,referenceCode))return incoming;
+  const prior=parsed.data,display=prior.projectData.presentation as Record<string,unknown>;
+  const nextDisplay=incoming.projectData.presentation as Record<string,unknown>;
+  if(Number(prior.projectData.tagPolicyVersion??0)>Number(incoming.projectData.tagPolicyVersion??0))return prior;
+  // Old finite runners can finish after an installation upgrade. Their legacy
+  // record must not replace a verified full-cast record from the newer pipeline.
+  if(Number(display.formatVersion)>=4&&Number(nextDisplay.formatVersion)<Math.min(7,Number(display.formatVersion)))return prior;
+  const creditKeys=(person:unknown)=>{
+    if(!person||typeof person!=='object'||!('sources' in person)||!Array.isArray(person.sources))return [];
+    return person.sources.flatMap(source=>source&&typeof source==='object'&&typeof source.provider==='string'&&typeof source.sourceId==='string'?[JSON.stringify([source.provider,source.sourceId])]:[]);
+  };
+  const priorCast=Array.isArray(prior.projectData.cast)?prior.projectData.cast:[];
+  const nextCast=Array.isArray(incoming.projectData.cast)?incoming.projectData.cast:[];
+  const nextCredits=new Set(nextCast.flatMap(creditKeys));
+  if(Number(display.formatVersion)>=7&&(priorCast.some(person=>{const keys=creditKeys(person);return keys.length>0&&!keys.some(key=>nextCredits.has(key));})||
+    (prior.patch.performers?.length??0)>(incoming.patch.performers?.length??0))){
+    const summary=prior.projectData.castSummary&&typeof prior.projectData.castSummary==='object'?prior.projectData.castSummary:{};
+    return {...prior,projectData:{...prior.projectData,castSummary:{...summary,needsIdentityReview:true},presentation:{...display,
+      notes:[...(Array.isArray(display.notes)?display.notes:[]).filter(note=>note!=='Previous verified cast retained because this lookup omitted existing credits.'),'Previous verified cast retained because this lookup omitted existing credits.'].slice(-50)}}};
+  }
+  const currentFullCast=Number(nextDisplay.formatVersion)>=4&&Array.isArray(incoming.projectData.cast)&&incoming.projectData.cast.length>0;
+  const missing=new Set(Array.isArray(nextDisplay.untranslatedFields)?nextDisplay.untranslatedFields:[]);
+  const priorMissing=new Set(Array.isArray(display.untranslatedFields)?display.untranslatedFields:[]);
+  const patch:Record<string,unknown>={...incoming.patch},proof={...incoming.provenance},kept=new Set<string>();
+  const oldDisplay=prior.projectData.titleDisplay as {method?:string;fullTitle?:string}|undefined;
+  const oldCleanup=prior.projectData.titleCleanup as {originalTitle?:string}|undefined;
+  const repairingExcerpt=Number(nextDisplay.formatVersion)>=6&&oldDisplay?.method==='source-excerpt';
+  const derivedDescription=repairingExcerpt&&typeof prior.patch.semanticDescription==='string'&&
+    [oldDisplay?.fullTitle,oldCleanup?.originalTitle].includes(prior.patch.semanticDescription);
+  if(derivedDescription&&patch.semanticDescription===undefined){
+    patch.semanticDescription='';proof.semanticDescription=prior.provenance.semanticDescription;
+    incoming={...incoming,projectData:{...incoming.projectData,repairedFields:['semanticDescription']}};
+  }
+  for(const [field,value] of Object.entries(prior.patch)){
+    if(Number(nextDisplay.formatVersion)>=6&&[...JSON.stringify(value)].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character)))continue;
+    if(field==='referenceCode'||field==='title'&&typeof value==='string'&&normalized(value)===normalized(referenceCode))continue;
+    if(repairingExcerpt&&field==='title'||derivedDescription&&field==='semanticDescription')continue;
+    // A complete cast can contain names whose English spelling is unavailable.
+    // An older English subset must not replace those additional verified actors.
+    if(field==='performers'&&(currentFullCast||Array.isArray(value)&&Array.isArray(patch[field])&&patch[field].length>value.length))continue;
+    if(patch[field]===undefined||missing.has(field)&&!priorMissing.has(field)){
+      patch[field]=value;proof[field]=prior.provenance[field];
+      if(priorMissing.has(field))missing.add(field);else missing.delete(field);
+      kept.add(field);
+    }
+  }
+  if(!kept.size)return metadataCandidate.parse({...incoming,patch,provenance:proof});
+  const kinds:Record<string,string>={performer:'performers',studio:'studio',tag:'tags',series:'series',director:'director',label:'label'};
+  const entities=new Map<string,unknown>();
+  for(const [records,old] of [[incoming.projectData.entities,false],[prior.projectData.entities,true]] as const){
+    for(const entry of Array.isArray(records)?records:[]){
+      if(!entry||typeof entry!=='object'||old&&!kept.has(kinds[entry.kind]))continue;
+      const key=JSON.stringify([entry.kind,entry.provider,entry.sourceId]);
+      if(old||!entities.has(key))entities.set(key,entry);
+    }
+  }
+  const completeness=incoming.projectData.completeness;
+  const summary=completeness&&typeof completeness==='object'&&!Array.isArray(completeness)?{...completeness as Record<string,unknown>}:null;
+  if(summary){
+    for(const [name,include] of [['availableFields',true],['missingFields',false],['englishFields',null],['partialEnglishFields',null]] as const){
+      const fields=new Set(Array.isArray(summary[name])?summary[name].filter((value):value is string=>typeof value==='string'):[]);
+      for(const field of kept){
+        const contains=include??(name==='englishFields'?!missing.has(field):missing.has(field));
+        if(contains)fields.add(field);else fields.delete(field);
+      }
+      summary[name]=[...fields];
+    }
+  }
+  const mergedProject={...prior.projectData,...incoming.projectData};
+  mergedProject.translationPending=(Array.isArray(incoming.projectData.translationPending)?incoming.projectData.translationPending:[])
+    .filter(field=>typeof field==='string'&&(!kept.has(field)||missing.has(field)));
+  if(repairingExcerpt)delete mergedProject.titleDisplay;
+  return metadataCandidate.parse({...incoming,provider:'multi-source',patch,provenance:proof,projectData:{...mergedProject,
+    ...(summary?{completeness:summary}:{}),entities:[...entities.values()].slice(0,1024),presentation:{...nextDisplay,untranslatedFields:[...missing],
+      notes:(Array.isArray(nextDisplay.notes)?nextDisplay.notes:[]).filter(note=>typeof note==='string'&&(!kept.has('title')||!/(?:English.*title.*unavailable|retains the original source video title)/i.test(note))&&(!kept.has('semanticDescription')||!/^English semanticDescription is pending/i.test(note)))}}});
+}
+
+// Automation can update source-backed fields, but cannot infer consent to
+// replace an authored Flow field. Missing provenance is a manual edit too.
+export function mergeAutomaticMetadata(incoming:MetadataCandidate,saved:string,referenceCode:string):MetadataCandidate|null{
+  let previous:Record<string,unknown>;
+  try{previous=JSON.parse(saved);}catch{return null;}
+  if(!previous||typeof previous!=='object'||Array.isArray(previous))return null;
+  const parsed=editorialPatch.safeParse(previous.patch??{});
+  if(!parsed.success)return null;
+  const priorPatch=parsed.data,priorProof=metadataProvenance.safeParse(previous.provenance??{});
+  if(priorPatch.referenceCode&&normalized(priorPatch.referenceCode)!==normalized(referenceCode))return null;
+  const proof=priorProof.success?priorProof.data:{};
+  const project=previous.projectData&&typeof previous.projectData==='object'&&!Array.isArray(previous.projectData)?previous.projectData as Record<string,unknown>:{};
+  const automaticPatch:Record<string,unknown>={},automaticProof:MetadataCandidate['provenance']={};
+  for(const [field,value] of Object.entries(priorPatch)){
+    const source=proof[field];
+    if(source&&source.provider.trim().toLowerCase()!=='manual'){
+      automaticPatch[field]=value;automaticProof[field]=source;
+    }
+  }
+  const retained=preserveVerifiedEnglish(incoming,JSON.stringify({automatic:true,patch:automaticPatch,provenance:automaticProof,projectData:project}),referenceCode);
+  const patch:Record<string,unknown>={...retained.patch},provenance={...retained.provenance};
+  for(const [field,value] of Object.entries(priorPatch)){
+    if(!proof[field]||proof[field].provider.trim().toLowerCase()==='manual'||patch[field]===undefined){
+      patch[field]=value;
+      if(proof[field])provenance[field]=proof[field];else delete provenance[field];
+    }
+  }
+  const mergeProject=(old:Record<string,unknown>,next:Record<string,unknown>):Record<string,unknown>=>{
+    const output={...old,...next};
+    for(const [key,value] of Object.entries(next)){
+      const before=old[key];
+      if(value&&before&&typeof value==='object'&&typeof before==='object'&&!Array.isArray(value)&&!Array.isArray(before))
+        output[key]=mergeProject(before as Record<string,unknown>,value as Record<string,unknown>);
+    }
+    return output;
+  };
+  const projectData=mergeProject(project,retained.projectData);
+  if(Array.isArray(project.textSources)&&Array.isArray(retained.projectData.textSources)){
+    const texts=new Map<string,unknown>();
+    for(const entry of [...project.textSources,...retained.projectData.textSources]){
+      if(!entry||typeof entry!=='object'||Array.isArray(entry))continue;
+      const record=entry as Record<string,unknown>;
+      texts.set(JSON.stringify([record.field,record.language,record.provider,record.sourceUrl]),entry);
+    }
+    projectData.textSources=[...texts.values()].slice(-60);
+  }
+  // The explicit title-excerpt repair intentionally removes this obsolete
+  // display derivation; preserving unrelated missing fields must not revive it.
+  if(Array.isArray(retained.projectData.repairedFields)&&retained.projectData.repairedFields.includes('semanticDescription'))delete projectData.titleDisplay;
+  return metadataCandidate.parse({...retained,patch,provenance,projectData});
+}

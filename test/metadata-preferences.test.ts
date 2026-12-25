@@ -4,10 +4,10 @@ import {readFile,readdir} from 'node:fs/promises';
 import {Hono} from 'hono';
 import {connect,database} from '../src/server/database';
 import {createJob,updateReferenceCode} from '../src/server/jobs';
-import {metadataPreferenceRoutes,queueInitialMetadata} from '../src/server/metadata-preferences';
+import {metadataPreferenceRoutes,queueInitialMetadata,queueMissingInitialMetadata} from '../src/server/metadata-preferences';
 import type {ContextEnv,Env} from '../src/server/types';
 
-test('metadata collection defaults to deliberate requests and preserves exact media on code changes',async t=>{
+test('metadata collection defaults to automatic verified sync and preserves exact media on code changes',async t=>{
  assert.ok(process.env.TEST_DATABASE_URL);
  const url=new URL(process.env.TEST_DATABASE_URL),admin=connect(url.href),schema='preferences_'+crypto.randomUUID().replaceAll('-','');
  await admin`CREATE SCHEMA ${admin(schema)}`;url.searchParams.set('search_path',schema);
@@ -22,28 +22,74 @@ test('metadata collection defaults to deliberate requests and preserves exact me
  const call=(method='GET',body?:unknown)=>api.request(env.PUBLIC_ORIGIN+'/metadata/preferences',{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined},env);
  const input=(slug:string)=>({sourceUrl:'https://jable.tv/videos/'+slug+'/',title:'Fixture',referenceCode:'SAMPLE-001',panelId:'panel',quality:'highest' as const});
  const tasks=(id:string)=>db.prepare('SELECT * FROM metadata_tasks WHERE job_id=?').bind(id).first<Record<string,unknown>>();
- await t.test('new transfers do not create lookup demand unless explicitly opted in',async()=>{
-  assert.deepEqual(await (await call()).json(),{autoFetchNew:false});
-  const manual=await createJob(env,input('manual'));assert.equal(await tasks(manual.id),null);
-  assert.equal((await call('PUT',{autoFetchNew:true})).status,200);
+ await t.test('new transfers queue automatically and an explicit opt-out stops future collection',async()=>{
+  assert.deepEqual(await (await call()).json(),{autoFetchNew:true});
   const unidentified=await createJob(env,{...input('unidentified'),referenceCode:''});assert.equal(unidentified.reference_code,'');assert.equal((await tasks(unidentified.id))?.status,'queued');
-  const automatic=await createJob(env,input('automatic'));assert.equal((await tasks(automatic.id))?.status,'queued');
+  const automatic=await createJob(env,input('automatic'));assert.equal((await tasks(automatic.id))?.status,'queued');assert.equal((await tasks(automatic.id))?.require_review,0);
   await db.prepare("UPDATE metadata_tasks SET status='approved',attempts=2 WHERE job_id=?").bind(automatic.id).run();
   await Promise.all(Array.from({length:6},()=>queueInitialMetadata(env,automatic.id)));
   assert.equal((await tasks(automatic.id))?.status,'approved');assert.equal((await tasks(automatic.id))?.attempts,2);
   await call('PUT',{autoFetchNew:false});
   const next=await createJob(env,input('manual-again'));assert.equal(await tasks(next.id),null);
+  await queueInitialMetadata(env,next.id);assert.equal(await tasks(next.id),null);
  });
- await t.test('backlog recovery queues missing initial work once and respects terminal tasks and opt-out',async()=>{
+ await t.test('enabling automation seeds only missing eligible tasks and never loops settled or reviewed work',async()=>{
   const missing=await createJob(env,{...input('backlog-missing'),referenceCode:''});
-  const approved=await createJob(env,input('backlog-approved'));
-  await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,created_at) VALUES(?,?,'approved',0)").bind(crypto.randomUUID(),approved.id).run();
-  const script=await readFile(new URL('../migrations/0027_initial_metadata_backlog.sql',import.meta.url),'utf8');
-  await migration.unsafe(script);assert.equal(await tasks(missing.id),null);
-  await call('PUT',{autoFetchNew:true});await migration.unsafe(script);
-  assert.equal((await tasks(missing.id))?.status,'queued');assert.equal((await tasks(approved.id))?.status,'approved');
-  await db.prepare("UPDATE metadata_tasks SET status='no_match' WHERE job_id=?").bind(missing.id).run();
-  await migration.unsafe(script);assert.equal((await tasks(missing.id))?.status,'no_match');
+  const settled=[];
+  for(const status of ['approved','review','no_match']){
+   const job=await createJob(env,input('backlog-'+status));
+   await db.prepare('INSERT INTO metadata_tasks(id,job_id,status,attempts,created_at) VALUES(?,?,?,2,0)').bind(crypto.randomUUID(),job.id,status).run();settled.push({id:job.id,status});
+  }
+  const neverRequested=await createJob(env,input('backlog-never-requested'));
+  await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,created_at) VALUES(?,?,'not_requested',0)").bind(crypto.randomUUID(),neverRequested.id).run();
+  const neverRequestedId=(await tasks(neverRequested.id))?.id;
+  const cancelled=await createJob(env,input('backlog-cancelled')),deleted=await createJob(env,input('backlog-deleted'));
+  await db.prepare("UPDATE jobs SET status='cancelled' WHERE id=?").bind(cancelled.id).run();
+  await db.prepare('UPDATE jobs SET panel_deleted_at=1 WHERE id=?').bind(deleted.id).run();
+  assert.equal(await tasks(missing.id),null);
+  await Promise.all(Array.from({length:6},()=>call('PUT',{autoFetchNew:true})));
+  assert.equal((await tasks(neverRequested.id))?.status,'queued');assert.equal((await tasks(neverRequested.id))?.id,neverRequestedId);
+  const initial=await tasks(missing.id);assert.equal(initial?.status,'queued');assert.equal(initial?.require_review,0);
+  assert.equal(await tasks(cancelled.id),null);assert.equal(await tasks(deleted.id),null);
+  for(const job of settled){assert.equal((await tasks(job.id))?.status,job.status);assert.equal((await tasks(job.id))?.attempts,2);}
+  await db.prepare("UPDATE metadata_tasks SET status='approved',attempts=1 WHERE job_id=?").bind(missing.id).run();
+  await call('PUT',{autoFetchNew:true});assert.equal((await tasks(missing.id))?.id,initial?.id);assert.equal((await tasks(missing.id))?.status,'approved');
+  await call('PUT',{autoFetchNew:false});
+ });
+ await t.test('bounded recovery skips settled and claimed rows before limiting so every missing task progresses',async()=>{
+  const backlog=[];
+  for(let index=0;index<5;index++)backlog.push(await createJob(env,input('bounded-'+index)));
+  const claimed=await createJob(env,input('bounded-claimed'));
+  await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,claim_hash,created_at) VALUES(?,?,'not_requested','preserve-claim',0)").bind(crypto.randomUUID(),claimed.id).run();
+  await queueMissingInitialMetadata(env,2);for(const job of backlog)assert.equal(await tasks(job.id),null,'Opt-out prevents maintenance recovery');
+  await db.prepare('UPDATE metadata_preferences SET auto_fetch_new=1 WHERE id=1').run();
+  await queueMissingInitialMetadata(env,2);
+  assert.equal((await Promise.all(backlog.map(job=>tasks(job.id)))).filter(Boolean).length,2);
+  await queueMissingInitialMetadata(env,2);await queueMissingInitialMetadata(env,2);
+  assert.equal((await Promise.all(backlog.map(job=>tasks(job.id)))).filter(Boolean).length,5);
+  assert.equal((await tasks(claimed.id))?.status,'not_requested');assert.equal((await tasks(claimed.id))?.claim_hash,'preserve-claim');
+  const before=await Promise.all(backlog.map(job=>tasks(job.id)));await queueMissingInitialMetadata(env,2);
+  assert.deepEqual(await Promise.all(backlog.map(job=>tasks(job.id))),before);
+  await call('PUT',{autoFetchNew:false});
+ });
+ await t.test('upgrade enables the installation once and releases queued or review gates without refetching candidates',async()=>{
+  const missing=await createJob(env,input('upgrade-missing'));
+  const statuses=['queued','review','approved','no_match','not_requested'];
+  const existing=[];
+  for(const status of statuses){
+   const job=await createJob(env,input('upgrade-'+status));
+   await db.prepare('INSERT INTO metadata_tasks(id,job_id,status,require_review,attempts,created_at) VALUES(?,?,?,1,2,0)').bind(crypto.randomUUID(),job.id,status).run();
+   existing.push({id:job.id,status});
+  }
+  await migration.unsafe('ALTER TABLE metadata_tasks DROP COLUMN auto_checked_at').simple(); // Simulate the pre-upgrade schema.
+  const script=await readFile(new URL('../migrations/0031_automatic_metadata.sql',import.meta.url),'utf8');await migration.unsafe(script).simple();
+  assert.deepEqual(await (await call()).json(),{autoFetchNew:true});assert.equal((await tasks(missing.id))?.status,'queued');
+  for(const job of existing){
+   const task=await tasks(job.id);assert.equal(task?.status,job.status==='not_requested'?'queued':job.status);assert.equal(task?.attempts,2);
+   assert.equal(task?.require_review,['queued','review','not_requested'].includes(job.status)?0:1);
+  }
+  await call('PUT',{autoFetchNew:true});
+  for(const job of existing)assert.equal((await tasks(job.id))?.status,job.status==='not_requested'?'queued':job.status);
   await call('PUT',{autoFetchNew:false});
  });
  await t.test('editing a code invalidates old lookup claims without dispatching a replacement',async()=>{
@@ -57,7 +103,7 @@ test('metadata collection defaults to deliberate requests and preserves exact me
   await assert.rejects(updateReferenceCode(env,job.id,'OTHER-003',job.metadata_version,job.reference_code));
   assert.equal((await tasks(job.id))?.status,'not_requested');
  });
- await t.test('workspace clear preserves the preference and factory reset restores manual mode atomically',async()=>{
+ await t.test('workspace clear preserves the preference and factory reset restores automatic mode atomically',async()=>{
   await call('PUT',{autoFetchNew:true});
   await db.prepare("INSERT INTO flow_operator VALUES(1,'fixture','fixture-hash','fixture-salt')").run();
   await db.prepare("INSERT INTO sessions(hash,expires_at) VALUES('fixture-session',?)").bind(Math.floor(Date.now()/1000)+3600).run();
@@ -66,6 +112,6 @@ test('metadata collection defaults to deliberate requests and preserves exact me
   assert.equal(await db.prepare('SELECT count(*) AS n FROM retired_media_audits').first('n'),0);
   assert.deepEqual(await (await call()).json(),{autoFetchNew:true});
   await db.prepare("SELECT flow_reset_workspace('factory','fixture-session','fixture-hash')").run();
-  assert.deepEqual(await (await call()).json(),{autoFetchNew:false});
+  assert.deepEqual(await (await call()).json(),{autoFetchNew:true});
  });
 });

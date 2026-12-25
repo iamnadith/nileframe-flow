@@ -417,7 +417,8 @@ if(process.argv.includes('--test-build')){
     assert.equal((await panel.db.query('SELECT count(*)::int AS total FROM media')).rows[0].total,1);
     const receipt=await expect(await fetch(panelOrigin+'/api/v1/integrations/uploads/'+job.upload_id,{headers:panelHeaders}),200);assert.equal(receipt.mediaId,job.media_id);
   });
-  await scenario('Manual exact-code lookup requires Apply, then syncs to its registered media',async()=>{
+  await scenario('Opt-out review and automatic exact-code metadata sync preserve registered media',async()=>{
+    await expect(await flowCall('/metadata/preferences',{autoFetchNew:false},'PUT'),200);
     await expect(await flowCall('/jobs/'+job.id+'/metadata/enrich',{}),200);
     const workerCall=(path,data)=>fetch(flowOrigin+'/api/worker'+path,{method:'POST',headers:{authorization:'Bearer '+workerToken,'Content-Type':'application/json'},body:JSON.stringify(data)});
     const {task}=await expect(await workerCall('/metadata/claim',{}),200);
@@ -459,6 +460,22 @@ if(process.argv.includes('--test-build')){
     assert.equal(panelProject.project_data.titleTranslationStatus,'not-declared');
     assert.equal(panelProject.project_data.cast.length,128);assert.equal(panelProject.project_data.cast[127].name,credits[127]);
     assert.equal(linked.movie.projectData.performerLookups[0].name,'Verified sample performer');
+
+    // Re-enable the default policy: a fresh verified result must synchronize
+    // without a separate user Apply action or a second file upload.
+    await expect(await flowCall('/metadata/preferences',{autoFetchNew:true},'PUT'),200);
+    await expect(await flowCall('/jobs/'+job.id+'/metadata/enrich',{}),200);
+    const automaticTask=(await expect(await workerCall('/metadata/claim',{}),200)).task;
+    assert.equal(automaticTask.jobId,job.id);
+    const automatic=await expect(await workerCall('/metadata/'+automaticTask.id+'/result',{claimToken:automaticTask.claimToken,candidates:[{provider:'javtrailers',referenceCode:'SAMPLE-001',patch:{...patch,title:'Automatically synchronized sample title'},provenance,projectData:authored.projectData}]}),200);
+    assert.equal(automatic.autoApproved,true);
+    await flow.db.query('UPDATE jobs SET available_at=0 WHERE id=$1',[job.id]);
+    await runWorker();
+    const automaticallySynced=await expect(await flowCall('/jobs/'+job.id),200);
+    assert.equal(automaticallySynced.job.metadata_status,'synced');
+    assert.equal(automaticallySynced.job.media_id,job.media_id);
+    assert.equal(puts,before);
+    assert.equal((await panel.db.query('SELECT title FROM media WHERE id=$1',[job.media_id])).rows[0].title,'Automatically synchronized sample title');
 
   });
   const directorGroup='custom-fixture-director',manualGroup='custom-fixture-manual';

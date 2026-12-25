@@ -1,0 +1,156 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile,readdir} from 'node:fs/promises';
+import {Hono} from 'hono';
+import {connect,database} from '../src/server/database';
+import {workerTasks,metadataRoutes} from '../src/server/tasks';
+import {reconcileAutomaticMetadata} from '../src/server/metadata-auto';
+import {mergeAutomaticMetadata,metadataCandidate} from '../src/server/metadata-auto-policy';
+import {digest,now} from '../src/server/security';
+import type {ContextEnv,Env} from '../src/server/types';
+
+const code='AUTO-001';
+const proof={provider:'javtrailers',referenceCode:code,sourceUrl:'https://javtrailers.com/video/auto001',fetchedAt:'2026-01-01T00:00:00.000Z'};
+function candidate(title='Published English title',formatVersion=7){
+  const patch={referenceCode:code,title,tags:['Drama']};
+  return metadataCandidate.parse({provider:'multi-source',referenceCode:code,patch,
+    provenance:Object.fromEntries(Object.keys(patch).map(field=>[field,proof])),
+    projectData:{presentation:{language:'en',formatVersion},tagPolicyVersion:1}});
+}
+
+test('automatic merge preserves manual fields repeatedly and retains omitted source descriptions',()=>{
+  const incoming=candidate(),previous={patch:{title:'My title',caption:'My caption',semanticDescription:'Published JPD description'},
+    provenance:{caption:{...proof,provider:'manual'},semanticDescription:proof},projectData:{presentation:{language:'en',formatVersion:7},
+      original:{semanticDescription:'Original source description'},textSources:[{field:'semanticDescription',provider:'javdatabase',language:'en',value:'Published JPD description'}]}};
+  const first=mergeAutomaticMetadata(incoming,JSON.stringify(previous),code)!;
+  assert.equal(first.patch.title,'My title');assert.equal(first.patch.caption,'My caption');
+  assert.equal(first.provenance.title,undefined);assert.equal(first.provenance.caption.provider,'manual');
+  assert.equal(first.patch.semanticDescription,'Published JPD description');assert.deepEqual(first.projectData.original,previous.projectData.original);
+  assert.deepEqual(first.projectData.textSources,previous.projectData.textSources);
+  const second=mergeAutomaticMetadata(candidate('Another source title'),JSON.stringify({...first,automatic:true}),code)!;
+  assert.equal(second.patch.title,'My title');assert.equal(second.patch.semanticDescription,'Published JPD description');
+});
+
+test('an older result cannot replace newer verified fields even alongside a manual override',()=>{
+  const prior=candidate('Current verified title',7);
+  const previous={...prior,automatic:true,patch:{...prior.patch,studio:'My studio'},projectData:{...prior.projectData,cast:[{name:'Verified actor'}]}};
+  const merged=mergeAutomaticMetadata(candidate('Obsolete title',5),JSON.stringify(previous),code)!;
+  assert.equal(merged.patch.title,'Current verified title');assert.equal(merged.patch.studio,'My studio');
+  assert.equal((merged.projectData.presentation as {formatVersion:number}).formatVersion,7);
+  assert.deepEqual(merged.projectData.cast,previous.projectData.cast);
+});
+
+test('automatic metadata promotion uses current exact verified candidates with isolated PostgreSQL',async t=>{
+  assert.ok(process.env.TEST_DATABASE_URL,'Use a disposable PostgreSQL database.');
+  const url=new URL(process.env.TEST_DATABASE_URL),admin=connect(url.href),schema='auto_'+crypto.randomUUID().replaceAll('-','');
+  await admin`CREATE SCHEMA ${admin(schema)}`;url.searchParams.set('search_path',schema);
+  const sql=connect(url.href),db=database(url.href,8);
+  t.after(async()=>{await db.close();await sql.end();await admin`DROP SCHEMA ${admin(schema)} CASCADE`;await admin.end();});
+  await sql`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
+  for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort())
+    await sql.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
+  const env={DB:db,PUBLIC_ORIGIN:'https://flow.example.test'} as Env;
+  await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.example.test','sample','Sample','unused',0)").run();
+  await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Panel','https://panel.example.test',?,'admin')").bind(crypto.randomUUID()).run();
+  await db.prepare("INSERT INTO accounts(id,login,token,updated_at) VALUES('account','fixture','unused',0)").run();
+  const api=new Hono<ContextEnv>();api.use('*',async(c,next)=>{c.set('account','account');c.set('workerRun',null);await next();});api.route('/',workerTasks);api.route('/',metadataRoutes);
+  const token='a'.repeat(43),hash=await digest(token);
+  async function fixture(metadata:unknown={},version=0,status='running'){
+    await db.prepare("UPDATE metadata_tasks SET status='approved'").run();
+    await db.prepare('UPDATE metadata_preferences SET auto_fetch_new=1 WHERE id=1').run();
+    const id=crypto.randomUUID(),taskId=crypto.randomUUID(),created=now()-60;
+    await db.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,status,stage,media_id,object_key,sha256,metadata_revision,metadata_synced_version,metadata_version,metadata,available_at,created_at,updated_at)
+      VALUES(?,?,?,?,'https://jable.tv/videos/fixture/','highest','Source title',?,'panel','completed','completed',?,'original-object',?,9,?,?,?,0,0,0)`)
+      .bind(id,crypto.randomUUID(),crypto.randomUUID(),id,code,'media-'+id,'b'.repeat(64),version-1,version,JSON.stringify(metadata)).run();
+    await db.prepare(`INSERT INTO metadata_tasks(id,job_id,status,claim_hash,account_id,lease_until,require_review,created_at) VALUES(?,?,?,?,'account',?,1,?)`)
+      .bind(taskId,id,status,hash,now()+3600,created).run();
+    return {id,taskId,created};
+  }
+  async function result(f:{taskId:string},values:unknown[],currentEnv=env){
+    const response=await api.request('/metadata/'+f.taskId+'/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({claimToken:token,candidates:values})},currentEnv);
+    const text=await response.text();assert.equal(response.status,200,text);return JSON.parse(text);
+  }
+  async function read(id:string){const row=await db.prepare('SELECT * FROM jobs WHERE id=?').bind(id).first<{metadata:string;metadata_version:number;media_id:string;object_key:string;metadata_revision:number}>();assert.ok(row);return {...row,metadata:JSON.parse(row.metadata)};}
+  async function save(f:{id:string;created:number},value:ReturnType<typeof candidate>,offset=1){
+    const id=crypto.randomUUID();await db.prepare('INSERT INTO metadata_candidates(id,job_id,provider,reference_code,data,provenance,created_at) VALUES(?,?,?,?,?,?,?)')
+      .bind(id,f.id,value.provider,value.referenceCode,JSON.stringify({patch:value.patch,projectData:value.projectData}),JSON.stringify(value.provenance),f.created+offset).run();return id;
+  }
+  await t.test('verified manual-request result autoapproves and preserves asset identity and saved descriptions',async()=>{
+    const f=await fixture({patch:{title:'My editorial title',semanticDescription:'Published JPD description'},provenance:{semanticDescription:proof},projectData:{original:{semanticDescription:'Original JPD source'}}},3);
+    assert.equal((await result(f,[candidate()])).autoApproved,true);
+    const job=await read(f.id);assert.equal(job.metadata.patch.title,'My editorial title');assert.equal(job.metadata.patch.semanticDescription,'Published JPD description');
+    assert.equal(job.metadata_version,4);assert.equal(job.media_id,'media-'+f.id);assert.equal(job.object_key,'original-object');assert.equal(job.metadata_revision,9);
+    assert.equal(await db.prepare('SELECT require_review FROM metadata_tasks WHERE id=?').bind(f.taskId).first('require_review'),0);
+    assert.equal(await db.prepare('SELECT indexed_version FROM library_assets WHERE job_id=?').bind(f.id).first('indexed_version'),4);
+  });
+  await t.test('disabled preference keeps an explicitly requested result in review',async()=>{
+    const f=await fixture();await db.prepare('UPDATE metadata_preferences SET auto_fetch_new=0 WHERE id=1').run();
+    assert.equal((await result(f,[candidate()])).autoApproved,undefined);assert.equal((await read(f.id)).metadata_version,0);
+    assert.equal((await reconcileAutomaticMetadata(env)).approved,0);
+  });
+  await t.test('missing proof and multiple candidates remain review work',async()=>{
+    const f=await fixture();const invalid={...candidate(),provenance:{}};
+    assert.equal((await result(f,[invalid])).autoApproved,undefined);
+    assert.equal((await read(f.id)).metadata_version,0);assert.equal((await reconcileAutomaticMetadata(env)).approved,0);
+    const multiple=await fixture();assert.equal((await result(multiple,[candidate(),candidate('Other title')])).autoApproved,undefined);
+    assert.equal((await reconcileAutomaticMetadata(env)).approved,0);
+  });
+  await t.test('latest single current lookup is promoted without refetching historical candidates',async()=>{
+    const f=await fixture({},0,'review');await save(f,candidate('Earlier candidate'),-1);
+    await save(f,candidate('Previous attempt'),1);const selected=await save(f,candidate('Latest verified candidate'),2);
+    assert.deepEqual(await reconcileAutomaticMetadata(env),{reviewed:1,approved:1});
+    const job=await read(f.id);assert.equal(job.metadata.patch.title,'Latest verified candidate');assert.equal(job.media_id,'media-'+f.id);
+    assert.equal(await db.prepare('SELECT status FROM metadata_candidates WHERE id=?').bind(selected).first('status'),'approved');
+    assert.equal(await db.prepare("SELECT count(*)::int n FROM events WHERE job_id=? AND kind='metadata_auto_approved'").bind(f.id).first('n'),1);
+    assert.equal((await reconcileAutomaticMetadata(env)).approved,0);
+  });
+  await t.test('a candidate predating this lookup or belonging to another code cannot be promoted',async()=>{
+    const f=await fixture({},0,'review');await save(f,candidate(),-1);assert.equal((await reconcileAutomaticMetadata(env)).approved,0);
+    await save(f,{...candidate(),referenceCode:'OTHER-001'},2);assert.equal((await reconcileAutomaticMetadata(env)).approved,0);
+    assert.equal((await read(f.id)).metadata_version,0);
+  });
+  await t.test('concurrent reconciliation approves once under task and job locks',async()=>{
+    const f=await fixture({},0,'review');await save(f,candidate());
+    const outcomes=await Promise.all([reconcileAutomaticMetadata(env),reconcileAutomaticMetadata(env)]);
+    assert.equal(outcomes.reduce((sum,value)=>sum+value.approved,0),1);assert.equal((await read(f.id)).metadata_version,1);
+  });
+  await t.test('bounded reconciliation makes fair progress past newer invalid reviews',async()=>{
+    const valid=await fixture({},0,'review');await save(valid,candidate(),1);
+    await db.prepare('UPDATE metadata_tasks SET created_at=? WHERE id=?').bind(valid.created-100,valid.taskId).run();
+    const tasks=[valid.taskId];
+    for(let index=0;index<6;index++){
+      const invalid=await fixture({},0,'review');await save(invalid,{...candidate(),provenance:{}},1);tasks.push(invalid.taskId);
+    }
+    for(const id of tasks)await db.prepare("UPDATE metadata_tasks SET status='review',auto_checked_at=0 WHERE id=?").bind(id).run();
+    let approvals=0;
+    for(let pass=0;pass<4;pass++)approvals+=(await reconcileAutomaticMetadata(env,2)).approved;
+    assert.equal(approvals,1);assert.equal((await read(valid.id)).metadata_version,1);
+  });
+  await t.test('concurrent manual approval and reconciliation serialize without losing the winning edit',async()=>{
+    const f=await fixture({},0,'review');await save(f,candidate());
+    const [automatic,manual]=await Promise.all([reconcileAutomaticMetadata(env),api.request('/jobs/'+f.id+'/metadata/approve',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({expectedVersion:0,patch:{title:'Concurrent authored title'}}),
+    },env)]);
+    const text=await manual.text();assert.ok([200,409].includes(manual.status),text);
+    const job=await read(f.id);assert.equal(job.metadata_version,1);
+    if(manual.status===200){assert.equal(job.metadata.patch.title,'Concurrent authored title');assert.equal(automatic.approved,0);}
+    else{assert.equal(job.metadata.patch.title,'Published English title');assert.equal(automatic.approved,1);}
+  });
+  await t.test('a manual edit between result read and commit wins its version fence',async()=>{
+    const f=await fixture();let changed=false;
+    const racing={...env,DB:{...db,batch:async(statements:Parameters<typeof db.batch>[0])=>{
+      if(!changed){changed=true;await db.prepare('UPDATE jobs SET metadata=?,metadata_version=metadata_version+1 WHERE id=?').bind(JSON.stringify({patch:{title:'Concurrent manual title'}}),f.id).run();}
+      return db.batch(statements);
+    }}} as Env;
+    assert.equal((await result(f,[candidate()],racing)).autoApproved,undefined);
+    assert.equal((await read(f.id)).metadata.patch.title,'Concurrent manual title');assert.equal((await read(f.id)).metadata_version,1);
+  });
+  await t.test('reference changes between reconciliation read and commit invalidate the saved candidate',async()=>{
+    const f=await fixture({},0,'review');await save(f,candidate());let changed=false;
+    const racing={...env,DB:{...db,batch:async(statements:Parameters<typeof db.batch>[0])=>{
+      if(!changed){changed=true;await db.prepare("UPDATE jobs SET reference_code='OTHER-001',metadata_version=metadata_version+1 WHERE id=?").bind(f.id).run();}
+      return db.batch(statements);
+    }}} as Env;
+    assert.equal((await reconcileAutomaticMetadata(racing)).approved,0);assert.equal((await read(f.id)).metadata_version,1);
+  });
+});

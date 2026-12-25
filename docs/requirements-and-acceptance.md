@@ -2,6 +2,12 @@
 
 This records the user's requested end state. Passing a local check is not a claim of live completion. The active goal remains open until the unfinished items below are verified.
 
+## Automatic metadata policy - 2026-12-25 user instruction
+
+The latest instruction supersedes the earlier mandatory Fetch/Review/Apply workflow: fetch missing metadata and synchronize verified exact-media results automatically, including existing pending records. Review remains an optional correction tool. A later explicit automation opt-out retains the manual workflow.
+
+This does not authorize replacing manual fields, guessing missing cast members, or repeatedly dispatching workers for unavailable optional fields. Saved verified candidates should be promoted without refetching; actual source-backed temporary language gaps receive bounded delayed retries. Exact asset/upload/media identity, version fences and Panel conflict handling remain required. Implementation and combined local/production validation are in progress; earlier manual-only acceptance rows below describe the previous release.
+
 ## Immediate reliability release
 
 - Recover database socket failures and poisoned pools; preserve SQL errors and roll back uncertain transactions. Local PostgreSQL fault-injection checks pass. Never replay writes or OAuth exchanges. Named read-only page requests may retry once after a fast connection interruption.

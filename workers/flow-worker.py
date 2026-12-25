@@ -1356,7 +1356,7 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
     title_candidates.sort(key=lambda item:2 if item[0].get('projectData',{}).get('titleTranslationStatus')=='declared-machine' else 0 if item[0].get('projectData',{}).get('englishTitleVerified') is True else 1)
     for candidate,source in title_candidates:
         title,removed=clean_cast_title(source,cast)
-        if not latin_text(title) or title.upper()==code.upper() or physical_edition_title(source):continue
+        if not latin_text(title) or title.upper()==code.upper() or physical_edition_title(source) or re.search(r'\*{2,}|[\u25cf\u25a0]{2,}|\[(?:censored|redacted)\]',title,re.I):continue
         if len(title.encode('utf-16-le'))//2>255:
             notes.append('A source English title exceeds the panel title limit; the complete source text is retained for review.')
             continue

@@ -17,6 +17,9 @@ test('registered metadata recovers uncertain acknowledgements without crossing a
   await migration`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
   for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort())
     await migration.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
+  // These protocol fixtures supply each lookup task explicitly. Keep automatic
+  // backlog collection opted out so maintenance cannot author extra claims.
+  await db.prepare('UPDATE metadata_preferences SET auto_fetch_new=0 WHERE id=1').run();
   const env={DB:db,ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test',NILEFRAME_DASHBOARD_URL:'https://hub.example.test'} as Env;
   const installation=crypto.randomUUID(),workerToken='w'.repeat(43);
   await db.prepare('INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES(?,?,?,?,?,?)')
@@ -57,7 +60,7 @@ test('registered metadata recovers uncertain acknowledgements without crossing a
     const uploadReceipt=(revision:number)=>({status:'registered',assetId:asset,uploadId:upload,workId:id,mediaId:claim.media_id,installationId:installation,generation:claim.generation,declaredSha256:claim.sha256,objectKey:claim.object_key,metadataRevision:revision});
     return {id,claim,metadata,projectData,receipt,sync,uploadReceipt};
   }
-  await t.test('explicit fetch blocks panel synchronization until manual Apply',async()=>{
+  await t.test('an existing explicit review fence blocks panel synchronization until manual approval',async()=>{
     const f=await fixture(),original=globalThis.fetch;let requests=0;
     await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,require_review,created_at) VALUES(?,?,'review',1,?)").bind(crypto.randomUUID(),f.id,now()).run();
     globalThis.fetch=async()=>{requests++;throw Error('Panel must not be called before Apply');};
