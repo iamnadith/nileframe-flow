@@ -20,11 +20,13 @@ export async function authorizeWorkflow(env:Env,account:Account,payload:JWTPaylo
     typeof payload.run_id!=='string'||!/^\d+$/.test(payload.run_id)||String(payload.run_attempt)!=='1')
     throw new HTTPException(403,{message:'This workflow or repository is not authorized for the account.'});
   if(payload.sha!==account.workflow_sha){
-    const verified=await env.DB.prepare(`SELECT capacity_protocol FROM worker_workflows WHERE account_id=? AND repository_id=? AND branch=? AND sha=? AND expires_at>?`)
+    const verified=await env.DB.prepare(`SELECT capacity_protocol,runner_slots FROM worker_workflows WHERE account_id=? AND repository_id=? AND branch=? AND sha=? AND expires_at>?`)
       .bind(account.id,account.repository_id,account.branch,payload.sha,now()).first();
     if(!verified)throw new HTTPException(403,{message:'This worker commit is not verified or its retirement window has ended. Sync the account for new runs.'});
     if(account.capacity_protocol===1&&verified.capacity_protocol!==1)
       throw new HTTPException(403,{message:'A legacy workflow cannot activate after runner-slot migration.'});
+    if(typeof verified.runner_slots!=='number'||verified.runner_slots>(account.runner_slots??5))
+      throw new HTTPException(403,{message:'This worker commit exceeds the current runner admission budget.'});
   }
 }
 

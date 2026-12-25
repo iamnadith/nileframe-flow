@@ -29,7 +29,7 @@ async function reserved(env:Env,a:Account){
   return {used:slotOccupancy(dispatches,a.repository_id??'',a.max_workers).used+extra,
     transfers:dispatches.filter(dispatch=>dispatch.kind==='dispatch'&&dispatch.purpose==='transfer').length};
 }
-async function inspect(env:Env,a:Account){
+async function inspect(env:Env,a:Account,key:string){
   const repo=await github<GitHubRepository>(env,a,'/repositories/'+a.repository_id);
   if(String(repo.id)!==a.repository_id||String(repo.owner.id)!==a.github_id||repo.private!==(a.visibility==='private'))
     conflict('Worker repository identity changed. Dispatch stopped.');
@@ -59,36 +59,49 @@ async function inspect(env:Env,a:Account){
   }
   const observed=await reconcileWorkerRuns(env,a,a.repository_id!,a.repository!,path=>github(env,a,path));
   const runs=observed.map(run=>({id:String(run.id),status:run.status,url:run.html_url}));
-  const owners=await runnerOwners(env,a.id),occupancy=slotOccupancy(owners,a.repository_id!,a.max_workers);
-  const legacy=owners.some(owner=>owner.capacity_protocol!==capacityProtocol||owner.repository_id!==a.repository_id);
-  if(legacy&&a.capacity_protocol===capacityProtocol){
-    // Discovery of an old/unknown run reopens the drain fence. Existing tokens
-    // remain valid, but no further scheduled or dispatched run is activated.
+  const owners=await runnerOwners(env,a.id);
+  let occupancy=slotOccupancy(owners,a.repository_id!,a.max_workers,a.runner_slots??5);
+  const unknownSource=owners.some(owner=>owner.kind!=='dispatch'&&!owner.admission_sha);
+  const budget=unknownSource?0:occupancy.budget;
+  if((a.runner_slots??5)!==budget){
+    const changed=await env.DB.prepare(`UPDATE accounts SET capacity_protocol=0,runner_slots=?,worker_version='',capacity_checked_at=NULL
+      WHERE id=? AND state='ready' AND repository_id=? AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?) RETURNING id`)
+      .bind(budget,a.id,a.repository_id!,key,now()+16).first();
+    if(!changed)conflict('Worker admission changed. Refresh the account.');
+    a.capacity_protocol=0;a.runner_slots=budget;
     await github(env,a,'/repos/'+a.repository+workflow+'/disable','PUT');
-    await env.DB.prepare('UPDATE accounts SET capacity_protocol=0,capacity_checked_at=NULL WHERE id=? AND repository_id=?')
-      .bind(a.id,a.repository_id!).run();a.capacity_protocol=0;
+    await provision(env,a);
+    a=(await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(a.id).first<Account>())!;
   }
   if(a.capacity_protocol!==capacityProtocol){
-    if(legacy){
-      await env.DB.prepare("UPDATE accounts SET capacity_checked_at=NULL,last_error='Waiting for legacy or unresolved GitHub runners to finish; runner-slot activation is paused.' WHERE id=? AND capacity_protocol=0")
-        .bind(a.id).run();
+    if(budget===0){
+      await env.DB.prepare("UPDATE accounts SET capacity_checked_at=NULL,last_error=? WHERE id=? AND capacity_protocol=0")
+        .bind(unknownSource?'An unverified external runner must finish before safe admission.':'All configured capacity is reserved by older or unresolved runs.',a.id).run();
     }else{
       const historical=await env.DB.prepare('SELECT 1 FROM worker_workflows WHERE account_id=? AND capacity_protocol=0 LIMIT 1').bind(a.id).first();
-      // Two inventories across requests reduce listing races. They are not an
-      // atomic GitHub fence; unresolved durable reservations never time out.
       if(historical&&(a.capacity_checked_at==null||a.capacity_checked_at>now()-30)){
-        await env.DB.prepare("UPDATE accounts SET capacity_checked_at=coalesce(capacity_checked_at,?),last_error='Legacy runner inventory is pending confirmation; dispatch remains paused.' WHERE id=? AND capacity_protocol=0")
+        await env.DB.prepare("UPDATE accounts SET capacity_checked_at=coalesce(capacity_checked_at,?),last_error='Confirming legacy inventory before activating the reduced runner budget.' WHERE id=? AND capacity_protocol=0")
           .bind(now(),a.id).run();
       }else if(a.enabled&&a.state==='ready'){
-        await github(env,a,'/repos/'+a.repository+workflow+'/enable','PUT');
-        const activated=await env.DB.prepare(`UPDATE accounts SET capacity_protocol=1,capacity_checked_at=?,last_error=NULL WHERE id=? AND state='ready'
-          AND repository_id=? AND workflow_sha=? AND NOT EXISTS(SELECT 1 FROM dispatches WHERE account_id=? AND state<>'completed'
-            AND (capacity_protocol<>1 OR repository_id IS DISTINCT FROM ?)) RETURNING id`)
-          .bind(now(),a.id,a.repository_id!,a.workflow_sha,a.id,a.repository_id!).first();
-        if(activated)a.capacity_protocol=capacityProtocol;
+        const activated=await env.DB.prepare(`UPDATE accounts SET capacity_protocol=1,capacity_checked_at=?,last_error=NULL WHERE id=? AND state='ready' AND enabled=1
+          AND runner_slots=? AND repository_id=? AND workflow_sha=? AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?) RETURNING id`)
+          .bind(now(),a.id,budget,a.repository_id!,a.workflow_sha,key,now()+16).first();
+        if(activated){
+          try{
+            await github(env,a,'/repos/'+a.repository+workflow+'/enable','PUT');
+            const current=await env.DB.prepare(`SELECT id FROM accounts WHERE id=? AND capacity_protocol=1 AND runner_slots=? AND workflow_sha=? AND enabled=1 AND state='ready'
+              AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)`).bind(a.id,budget,a.workflow_sha,key,now()).first();
+            if(!current){await github(env,a,'/repos/'+a.repository+workflow+'/disable','PUT');conflict('Worker activation changed. Refresh the account.');}
+            a.capacity_protocol=capacityProtocol;
+          }catch(error){
+            await env.DB.prepare('UPDATE accounts SET capacity_protocol=0 WHERE id=? AND runner_slots=? AND workflow_sha=?').bind(a.id,budget,a.workflow_sha).run();
+            throw error;
+          }
+        }
       }
     }
   }
+  occupancy=slotOccupancy(owners,a.repository_id!,a.max_workers,a.runner_slots??5);
   await env.DB.prepare("UPDATE accounts SET runs=?,checked_at=?,last_error=CASE WHEN state='ready' AND capacity_protocol=1 THEN NULL ELSE last_error END WHERE id=?").bind(JSON.stringify(runs),now(),a.id).run();
   return {account:a,runs,...occupancy,availableSlots:a.capacity_protocol===capacityProtocol?occupancy.availableSlots:[],
     drainingTransfers:owners.filter(owner=>owner.kind==='dispatch'&&owner.purpose==='transfer'&&owner.state!=='uncertain').length,
@@ -96,15 +109,16 @@ async function inspect(env:Env,a:Account){
 }
 async function submit(env:Env,a:Account,key:string,purpose:Purpose,slot:number){
   const id=crypto.randomUUID();
-  const reservation=await env.DB.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at,purpose,repository_id,slot,capacity_protocol)
-    SELECT ?,id,'dispatching',?,?,?,repository_id,?,1 FROM accounts WHERE id=? AND enabled=1 AND state='ready' AND max_workers=?
-    AND capacity_protocol=1 AND repository_id=? AND ? BETWEEN 1 AND least(5,max_workers)
+  const reservation=await env.DB.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at,purpose,repository_id,slot,capacity_protocol,admission_sha,runner_slots)
+    SELECT ?,id,'dispatching',?,?,?,repository_id,?,1,workflow_sha,runner_slots FROM accounts WHERE id=? AND enabled=1 AND state='ready' AND max_workers=?
+    AND capacity_protocol=1 AND repository_id=? AND ? BETWEEN 1 AND least(5,max_workers,runner_slots)
     AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)
     AND NOT EXISTS(SELECT 1 FROM dispatches d WHERE d.account_id=accounts.id AND d.state<>'completed'
-      AND (d.capacity_protocol<>1 OR d.repository_id IS DISTINCT FROM accounts.repository_id OR d.slot=? AND d.kind<>'probe'))
+      AND d.repository_id=accounts.repository_id AND d.slot=? AND d.kind='dispatch')
+    AND workflow_sha=? AND runner_slots=?
     AND (?<>'browse' OR NOT EXISTS(SELECT 1 FROM dispatches d JOIN accounts a ON a.id=d.account_id
       WHERE d.kind='dispatch' AND d.purpose='browse' AND d.state<>'completed'))`)
-    .bind(id,now(),now(),purpose,slot,a.id,a.max_workers,a.repository_id!,slot,key,now()+16,slot,purpose).run();
+    .bind(id,now(),now(),purpose,slot,a.id,a.max_workers,a.repository_id!,slot,key,now()+16,slot,a.workflow_sha,a.runner_slots??5,purpose).run();
   if(!reservation.meta.changes)conflict('Worker capacity changed. Refresh the pool.');
   try{
     const result=await github<{workflow_run_id?:number}|null>(env,a,'/repos/'+a.repository+workflow+'/dispatches','POST',{ref:a.branch,inputs:{dispatch_id:id,purpose,slot:String(slot)}});
@@ -140,7 +154,7 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
           account=(await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(account.id).first<PoolAccount>())!;
         }
         if(!account.repository_id)continue;
-        const member=await inspect(env,account);
+        const member=await inspect(env,account,key);
         members.push(member);
         total+=member.used;
       }catch(error){

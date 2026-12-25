@@ -23,20 +23,22 @@ test('queued original runners retain bounded verified-commit trust after a sync'
   await db.prepare(`INSERT INTO accounts(id,login,token,repository,repository_id,github_id,visibility,state,workflow_sha,updated_at)
     VALUES(?,'fixture',?,'fixture/worker','20','10','public','ready',?,?)`).bind(id,await seal(env,'fixture-access','github:'+id),current,now()).run();
   let run:Record<string,unknown>,dispatch:string;
-  let claims:Record<string,unknown>;
+  let claims:Record<string,unknown>;let beforeRun:(()=>Promise<void>)|undefined;
   globalThis.fetch=async(input)=>{
     const url=new URL(String(input));
     if(url.href==='https://token.actions.githubusercontent.com/.well-known/jwks')return Response.json({keys:[jwk]});
     assert.equal(url.href,'https://api.github.com/repos/fixture/worker/actions/runs/100');
+    if(beforeRun){const action=beforeRun;beforeRun=undefined;await action();}
     return Response.json(run);
   };
   async function reset(){
+    beforeRun=undefined;
     await db.prepare('DELETE FROM worker_credentials').run();await db.prepare('DELETE FROM dispatches').run();await db.prepare('DELETE FROM worker_workflows').run();
-    await db.prepare("UPDATE accounts SET enabled=1,state='ready',max_workers=2,capacity_protocol=1 WHERE id=?").bind(id).run();
+    await db.prepare("UPDATE accounts SET enabled=1,state='ready',max_workers=2,capacity_protocol=1,runner_slots=5 WHERE id=?").bind(id).run();
     await db.prepare('INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,expires_at,capacity_protocol) VALUES(?,?,\'main\',?,?,?,1)')
       .bind(id,'20',old,now()-60,now()+21600).run();
     dispatch=crypto.randomUUID();
-    await db.prepare("INSERT INTO dispatches(id,account_id,state,created_at,updated_at,repository_id,slot,capacity_protocol) VALUES(?,?,'dispatched',?,?,'20',1,1)").bind(dispatch,id,now()-60,now()-60).run();
+    await db.prepare("INSERT INTO dispatches(id,account_id,state,created_at,updated_at,repository_id,slot,capacity_protocol,admission_sha,runner_slots) VALUES(?,?,'dispatched',?,?,'20',1,1,?,5)").bind(dispatch,id,now()-60,now()-60,old).run();
     run={id:100,status:'in_progress',display_title:'Flow '+dispatch+' slot 1',run_attempt:1,path:'.github/workflows/flow-worker.yml',head_sha:old,head_branch:'main',event:'workflow_dispatch',html_url:'https://github.com/fixture/worker/actions/runs/100'};
     claims={runner_environment:'github-hosted',repository_visibility:'public',sha:old,workflow_sha:old,repository_owner_id:'10',repository_id:'20',repository:'fixture/worker',ref:'refs/heads/main',workflow_ref:'fixture/worker/.github/workflows/flow-worker.yml@refs/heads/main',event_name:'workflow_dispatch',run_id:'100',run_attempt:'1'};
   }
@@ -49,7 +51,9 @@ test('queued original runners retain bounded verified-commit trust after a sync'
     await reset();const result=await exchange();assert.ok('token' in result&&result.token);assert.equal(await db.prepare('SELECT workflow_sha FROM accounts WHERE id=?').bind(id).first('workflow_sha'),current);
     assert.equal(await db.prepare('SELECT run_id FROM dispatches WHERE id=?').bind(dispatch).first('run_id'),'100');
   });
-  await t.test('current verified pin works without historical allowance',async()=>{await reset();claims.sha=current;claims.workflow_sha=current;run.head_sha=current;await db.prepare('DELETE FROM worker_workflows').run();assert.ok('token' in await exchange());});
+  await t.test('current verified pin works without historical allowance',async()=>{await reset();claims.sha=current;claims.workflow_sha=current;run.head_sha=current;await db.prepare('UPDATE dispatches SET admission_sha=?').bind(current).run();await db.prepare('DELETE FROM worker_workflows').run();assert.ok('token' in await exchange());});
+  await t.test('a protocol fence raised during GitHub verification cannot issue credentials',async()=>{await reset();beforeRun=async()=>{await db.prepare('UPDATE accounts SET capacity_protocol=0 WHERE id=?').bind(id).run();};await denied();});
+  await t.test('a reduced admission budget during verification cannot borrow the earlier budget',async()=>{await reset();beforeRun=async()=>{await db.prepare('UPDATE accounts SET runner_slots=4 WHERE id=?').bind(id).run();};await denied();});
   await t.test('expired history cannot issue credentials',async()=>{await reset();await db.prepare('UPDATE worker_workflows SET expires_at=?').bind(now()-1).run();await denied();});
   await t.test('unknown commits and another repository cannot borrow trust',async()=>{
     await reset();claims.sha=unknown;claims.workflow_sha=unknown;run.head_sha=unknown;await denied();

@@ -24,15 +24,17 @@ githubRoutes.get('/callback',async c=>{
   }
 });
 githubRoutes.get('/accounts',async c=>{
-  const accounts=await c.env.DB.prepare("SELECT id,login,repository,enabled,max_workers,state,visibility,checked_at,runs,last_error,capacity_protocol FROM accounts WHERE state<>'removed' ORDER BY login").all<Account>();
+  const accounts=await c.env.DB.prepare("SELECT id,login,repository,enabled,max_workers,state,visibility,checked_at,runs,last_error,capacity_protocol,runner_slots,(SELECT count(*) FROM dispatches d WHERE d.account_id=accounts.id AND d.state<>'completed' AND (d.admission_sha IS NULL OR d.capacity_protocol<>1 OR d.repository_id IS DISTINCT FROM accounts.repository_id OR d.runner_slots>accounts.runner_slots)) AS reserved_slots FROM accounts WHERE state<>'removed' ORDER BY login").all<Account>();
   return c.json({configured:configured(c.env),retiring:(await removedRuns(c.env)).length,accounts:accounts.results.map(a=>{
     const capacityState=a.capacity_protocol===capacityProtocol?'ready':'draining';
-    const canDispatch=!!a.enabled&&a.state==='ready'&&capacityState==='ready';
+    const canDispatch=!!a.enabled&&a.state==='ready'&&capacityState==='ready'&&Number(a.runner_slots)>0;
+    const reserved=Number((a as Account&{reserved_slots?:number}).reserved_slots??0);
+    const capacityNote=reserved?`${reserved} older or unresolved run${reserved===1?'':'s'} reserved; ${a.runner_slots} managed runner slots admitted.`:undefined;
     try{
       const runs=JSON.parse(a.runs);
-      if(Array.isArray(runs))return {...a,capacityState,canDispatch,runs:runs.filter(r=>r&&typeof r.status==='string'&&typeof r.url==='string'&&r.url.startsWith('https://github.com/'))};
+      if(Array.isArray(runs))return {...a,capacityState,canDispatch,capacityNote,runs:runs.filter(r=>r&&typeof r.status==='string'&&typeof r.url==='string'&&r.url.startsWith('https://github.com/'))};
     }catch{}
-    return {...a,capacityState,canDispatch,runs:[],last_error:a.last_error||'Run history unavailable. Refresh this account.'};
+    return {...a,capacityState,canDispatch,capacityNote,runs:[],last_error:a.last_error||'Run history unavailable. Refresh this account.'};
   })});
 });
 githubRoutes.post('/refresh',async c=>c.json(await pool(c.env,'inspect')));
@@ -60,6 +62,8 @@ export async function exchangeRunner(env:Env,raw:unknown){
   const run=await github<GitHubRun>(env,account,'/repos/'+account.repository+'/actions/runs/'+payload.run_id);
   authorizeWorkflowRun(run,payload);
   if(payload.event_name==='schedule'){
+    const current=await env.DB.prepare("SELECT id FROM accounts WHERE id=? AND enabled=1 AND state='ready' AND capacity_protocol=1 AND runner_slots>0 AND workflow_sha=?").bind(account.id,String(payload.sha)).first();
+    if(!current)throw new HTTPException(409,{message:'Scheduled runner admission changed. Refresh the account.'});
     if(runnerSlot('schedule',run.display_title)!==1)throw new HTTPException(403,{message:'Only a scheduled worker in runner slot 1 can wake the pool.'});
     await observeWorkerRun(env,account,account.repository_id,run);
     await maintain(env);
@@ -69,8 +73,8 @@ export async function exchangeRunner(env:Env,raw:unknown){
   const match=dispatchIdentity(run.display_title);
   const confirmed=match&&await env.DB.prepare(`UPDATE dispatches SET state='observed',run_id=?,updated_at=? WHERE id=? AND account_id=? AND
     (run_id IS NULL OR run_id=?) AND state IN ('dispatching','dispatched','observed','uncertain')
-    AND kind='dispatch' AND capacity_protocol=1 AND repository_id=? AND slot=? RETURNING id,purpose`)
-    .bind(String(payload.run_id),now(),match.id,account.id,String(payload.run_id),account.repository_id,match.slot).first<{id:string;purpose:'browse'|'transfer'}>();
+    AND kind='dispatch' AND capacity_protocol=1 AND repository_id=? AND slot=? AND admission_sha=? RETURNING id,purpose,runner_slots`)
+    .bind(String(payload.run_id),now(),match.id,account.id,String(payload.run_id),account.repository_id,match.slot,String(payload.sha)).first<{id:string;purpose:'browse'|'transfer';runner_slots:number}>();
   if(!confirmed||!['queued','requested','waiting','pending','in_progress'].includes(run.status)||run.run_attempt!==1)
     throw new HTTPException(403,{message:'Only a current Flow dispatch can claim work.'});
   const token=random();
@@ -82,8 +86,11 @@ export async function exchangeRunner(env:Env,raw:unknown){
       WHERE w.expires_at>? AND d.state='observed' AND w.run_id<>?
     ) INSERT INTO worker_credentials(hash,account_id,expires_at,run_id,purpose,last_seen,last_activity)
       SELECT ?,id,?,?,?,?,? FROM accounts WHERE id=? AND enabled=1 AND state='ready'
+      AND capacity_protocol=1 AND runner_slots>=? AND ? BETWEEN 1 AND runner_slots
+      AND EXISTS(SELECT 1 FROM dispatches d WHERE d.id=? AND d.account_id=accounts.id AND d.state='observed' AND d.admission_sha=? AND d.runner_slots<=accounts.runner_slots)
+      AND (workflow_sha=? OR EXISTS(SELECT 1 FROM worker_workflows h WHERE h.account_id=accounts.id AND h.sha=? AND h.repository_id=accounts.repository_id AND h.capacity_protocol=1 AND h.runner_slots<=accounts.runner_slots AND h.expires_at>?))
       AND (SELECT count(*) FROM active WHERE account_id=?)<max_workers`)
-      .bind(now(),String(payload.run_id),await digest(token),now()+21600,String(payload.run_id),confirmed.purpose,0,0,account.id,account.id)
+      .bind(now(),String(payload.run_id),await digest(token),now()+21600,String(payload.run_id),confirmed.purpose,0,0,account.id,confirmed.runner_slots,match!.slot,confirmed.id,String(payload.sha),String(payload.sha),String(payload.sha),now(),account.id)
   ]);
   if(!issued.meta.changes)throw new HTTPException(409,{message:'Worker capacity changed.'});
   return {token,expiresIn:21600,purpose:confirmed.purpose};

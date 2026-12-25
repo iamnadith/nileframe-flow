@@ -2,16 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {runInNewContext} from 'node:vm';
-import {capacityProtocol,slotOccupancy,type RunnerOwner} from '../src/server/github-capacity';
+import {admissionBudget,capacityProtocol,slotOccupancy,type RunnerOwner} from '../src/server/github-capacity';
 import {workerWorkflow,workerVersion} from '../src/server/github-provisioning';
 import {workerSource} from '../src/server/worker-source';
 import type {Account} from '../src/server/github-oauth';
 import type {Env} from '../src/server/types';
 
-const workflow=workerWorkflow({PUBLIC_ORIGIN:'https://flow.example.test'} as Env,{id:'fixture'} as Account);
+const generated=(runner_slots=5)=>workerWorkflow({PUBLIC_ORIGIN:'https://flow.example.test'} as Env,{id:'fixture',runner_slots} as Account);
+const workflow=generated();
 // Evaluate the actual generated workflow's small expression subset. Allocation
 // happens only after its job condition and workflow concurrency have passed.
-function admission(event:string,slot?:string,purpose='transfer',dispatchId=crypto.randomUUID()){
+function admission(event:string,slot?:string,purpose='transfer',dispatchId=crypto.randomUUID(),runnerSlots=5){
+  const workflow=generated(runnerSlots);
   const github={event_name:event,run_id:'123'},inputs=event==='schedule'?{}:{slot,purpose,dispatch_id:dispatchId};
   const context={github,inputs,fromJSON:JSON.parse,contains:(values:unknown[],value:unknown)=>values.includes(value)};
   const expression=workflow.match(/^    if: \$\{\{ (.+) \}\}$/m)?.[1];
@@ -19,16 +21,16 @@ function admission(event:string,slot?:string,purpose='transfer',dispatchId=crypt
   if(!runInNewContext(expression,context,{timeout:1000}))return null;
   return group.replace(/\$\{\{ (.+?) \}\}/g,(_,value)=>String(runInNewContext(value,context,{timeout:1000})));
 }
-function simulator(){
+function simulator(runnerSlots=5){
   const running=new Set<string>(),pending=new Set<string>();let peak=0;
   return {running,pending,get peak(){return peak;},
-    trigger(event:string,slot?:string,purpose?:string){const group=admission(event,slot,purpose);if(!group)return;
+    trigger(event:string,slot?:string,purpose?:string){const group=admission(event,slot,purpose,crypto.randomUUID(),runnerSlots);if(!group)return;
       if(running.has(group))pending.add(group);else running.add(group);peak=Math.max(peak,running.size);},
     finish(slot:number){const group='flow-worker-slot-'+slot;running.delete(group);if(pending.delete(group))running.add(group);},
   };
 }
 function owner(extra:Partial<RunnerOwner>):RunnerOwner{
-  return {id:crypto.randomUUID(),run_id:null,repository_id:'20',slot:1,capacity_protocol:1,kind:'dispatch',purpose:'transfer',state:'uncertain',...extra};
+  return {id:crypto.randomUUID(),run_id:null,repository_id:'20',slot:1,capacity_protocol:1,kind:'dispatch',purpose:'transfer',state:'uncertain',admission_sha:'head',runner_slots:5,...extra};
 }
 test('actual generated concurrency groups keep five dispatches plus scheduled probes at five allocated runners',()=>{
   const github=simulator();for(let slot=1;slot<=5;slot++)github.trigger('workflow_dispatch',String(slot));
@@ -42,6 +44,23 @@ test('probe-first admission queues its same-slot worker while browse and transfe
   assert.equal(github.peak,5);assert.equal(github.running.size,5);assert.equal(github.pending.size,1);
   github.finish(1);assert.equal(github.running.size,5);
 });
+test('four-slot workflow rejects slot five before allocation and shares its probe with slot one',()=>{
+  const github=simulator(4);github.trigger('schedule');
+  for(let slot=1;slot<=5;slot++)github.trigger('workflow_dispatch',String(slot));
+  assert.equal(github.running.size,4);assert.equal(github.pending.size,1);assert.equal(github.peak,4);
+  assert.equal(admission('workflow_dispatch','5','transfer',crypto.randomUUID(),4),null);
+  assert.equal(admission('schedule',undefined,'transfer',crypto.randomUUID(),4),admission('workflow_dispatch','1','browse',crypto.randomUUID(),4));
+  assert.doesNotMatch(generated(4),/^          - '5'$/m);
+});
+
+test('zero-slot workflow has no schedule and denies all job allocation paths',()=>{
+  const github=simulator(0);github.trigger('schedule');
+  for(let slot=1;slot<=5;slot++)github.trigger('workflow_dispatch',String(slot));
+  assert.equal(github.running.size,0);assert.equal(github.pending.size,0);assert.equal(github.peak,0);
+  assert.doesNotMatch(generated(0),/^  schedule:/m);
+  assert.equal(admission('workflow_dispatch','1','browse',crypto.randomUUID(),0),null);
+});
+
 test('invalid or missing dispatch slots cannot reach runner allocation',()=>{
   const github=simulator();for(const slot of [undefined,'','0','6','01','1.0','-1','arbitrary','1\n'])github.trigger('workflow_dispatch',slot);
   github.trigger('push','1');assert.equal(github.running.size,0);
@@ -57,11 +76,28 @@ test('unknown outcomes reserve their slot without using an execution-age timeout
   const shared=slotOccupancy([owner({kind:'probe',slot:1}),owner({slot:1})],'20',5);
   assert.equal(shared.used,1);assert.deepEqual(shared.availableSlots,[2,3,4,5]);
 });
-test('legacy or previous-repository ownership blocks new slots; a probe alone permits its queued successor',()=>{
-  for(const existing of [owner({capacity_protocol:0,slot:null}),owner({repository_id:'previous'}),owner({slot:null})])
-    assert.deepEqual(slotOccupancy([existing],'20',5).availableSlots,[]);
-  assert.deepEqual(slotOccupancy([owner({kind:'probe',slot:1})],'20',1).availableSlots,[1]);
+test('one unresolved historical owner leaves four admitted groups and five leave none',()=>{
+  const legacy=owner({admission_sha:null,runner_slots:null,capacity_protocol:0,slot:null});
+  assert.equal(admissionBudget([legacy],'20',5).budget,4);
+  const reduced=slotOccupancy([legacy],'20',5,4);
+  assert.equal(reduced.quarantine,1);assert.deepEqual(reduced.availableSlots,[1,2,3,4]);assert.equal(reduced.used,1);
+  assert.equal(admissionBudget(Array.from({length:5},()=>owner({admission_sha:null,runner_slots:null,slot:null})),'20',5).budget,0);
+  assert.deepEqual(slotOccupancy(Array.from({length:5},()=>legacy),'20',5,0).availableSlots,[]);
 });
+
+test('larger-budget and previous-repository owners are charged separately from newly admitted groups',()=>{
+  const legacy=owner({admission_sha:null,runner_slots:null,slot:null});
+  const old=owner({admission_sha:'five-slot-source',runner_slots:5,slot:5});
+  assert.equal(admissionBudget([legacy,old],'20',5).budget,3);
+  assert.deepEqual(slotOccupancy([legacy,old],'20',5,3).availableSlots,[1,2,3]);
+  assert.equal(slotOccupancy([legacy,old],'20',5,3).used,2);
+  assert.equal(admissionBudget([owner({repository_id:'previous'})],'20',5).budget,4);
+  const probe=owner({kind:'probe',slot:1,runner_slots:4}),dispatch=owner({slot:1,runner_slots:4});
+  assert.equal(slotOccupancy([legacy,probe,dispatch],'20',5,4).used,2);
+  assert.deepEqual(slotOccupancy([legacy,probe],'20',5,4).availableSlots,[1,2,3,4]);
+  assert.deepEqual(slotOccupancy([legacy,probe,dispatch],'20',5,4).availableSlots,[2,3,4]);
+});
+
 test('worker synchronization hash includes the entire generated scheduling protocol',()=>{
   const protocol=workerWorkflow({PUBLIC_ORIGIN:'https://protocol.invalid'} as Env,{id:'protocol'} as Account);
   assert.equal(workerVersion,createHash('sha256').update(String(capacityProtocol)).update(workerSource).update(protocol).digest('hex'));

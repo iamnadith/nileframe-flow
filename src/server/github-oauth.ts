@@ -8,7 +8,7 @@ export type Account={
   id:string; state:string; login:string; repository:string|null; repository_id:string|null; branch:string;
   enabled:number; max_workers:number; github_id:string; token:string; workflow_sha:string; worker_version:string;
   visibility:string; runs:string; last_error:string|null; access?:string;
-  capacity_protocol?:number;capacity_checked_at?:number|null;
+  capacity_protocol?:number;capacity_checked_at?:number|null;runner_slots?:number;
 };
 export type GitHubUser={id:number;login:string};
 export type GitHubRepository={
