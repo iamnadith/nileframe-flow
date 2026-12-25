@@ -580,6 +580,30 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       await pool(env,'auto');
     }
   }
+  await t.test('an unresolved legacy POST reserves capacity without stranding one new file or importing unrelated history',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    const id=await legacyReservation();
+    for(let i=0;i<101;i++)addRun({status:'completed'});
+    await recoverBudget();
+    assert.equal(posts,0);
+    assert.equal(await db.prepare('SELECT count(*)::int n FROM dispatches').first('n'),1);
+    await transfer(1);
+    await Promise.all(Array.from({length:6},()=>pool(env,'auto')));
+    await pool(env,'auto');
+    assert.equal(posts,1);
+    assert.equal(await db.prepare('SELECT state FROM dispatches WHERE id=?').bind(id).first('state'),'uncertain');
+    assert.equal(await db.prepare("SELECT count(*)::int n FROM dispatches WHERE state<>'completed'").first('n'),2);
+    addRun({status:'completed',display_title:'Flow '+id});
+    await pool(env,'auto');
+    assert.equal(await db.prepare('SELECT state FROM dispatches WHERE id=?').bind(id).first('state'),'completed');
+    assert.equal(posts,1);
+  });
+  await t.test('recent uncertain file dispatches still suppress duplicate demand',async()=>{
+    await reset();await transfer(1);
+    const id=await legacyReservation('1',{sha:'head',budget:2,slot:1});
+    await db.prepare('UPDATE dispatches SET created_at=? WHERE id=?').bind(now()-15,id).run();
+    await pool(env,'auto');assert.equal(posts,0);
+  });
   await t.test('a migrated paused account republishes four verified slots while retaining its unknown legacy row',async()=>{
     await reset();await db.prepare("UPDATE accounts SET max_workers=5 WHERE id='1'").run();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
     await db.prepare("UPDATE accounts SET capacity_protocol=0,runner_slots=5 WHERE id='1'").run();disabled.add(1);

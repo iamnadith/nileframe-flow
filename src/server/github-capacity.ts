@@ -5,7 +5,7 @@ import type {Env} from './types';
 export const capacityProtocol=1;
 export const workerWorkflowPath='.github/workflows/flow-worker.yml';
 export const workerRunStatuses=['queued','in_progress','waiting','pending','requested'] as const;
-export type RunnerOwner={id:string;run_id:string|null;repository_id:string|null;slot:number|null;capacity_protocol:number;
+export type RunnerOwner={id:string;run_id:string|null;repository_id:string|null;slot:number|null;capacity_protocol:number;created_at?:number;
   admission_sha?:string|null;runner_slots?:number|null;kind:'dispatch'|'probe'|'external';purpose:'transfer'|'browse';state:string};
 export type ReadGitHub=<T>(path:string)=>Promise<T>;
 export function dispatchIdentity(title=''){
@@ -66,8 +66,10 @@ export async function observeWorkerRun(env:Env,account:Account,repositoryId:stri
 }
 export async function reconcileWorkerRuns(env:Env,account:Account,repositoryId:string,repository:string,read:ReadGitHub){
   const runs=new Map<string,GitHubRun>();
-  const unconfirmed=await env.DB.prepare(`SELECT min(created_at) AS since FROM dispatches WHERE account_id=? AND repository_id=?
-    AND run_id IS NULL AND kind='dispatch' AND state<>'completed'`).bind(account.id,repositoryId).first<number>('since');
+  const pending=(await env.DB.prepare(`SELECT id,created_at FROM dispatches WHERE account_id=? AND repository_id=?
+    AND run_id IS NULL AND kind='dispatch' AND state<>'completed'`).bind(account.id,repositoryId).all<{id:string;created_at:number}>()).results;
+  const missing=new Set(pending.map(row=>row.id));
+  const unconfirmed=pending.length?Math.min(...pending.map(row=>row.created_at)):null;
   // No event/SHA/date filter: old queued commits and scheduled probes still
   // consume actual GitHub capacity. Paginate each nonterminal status.
   for(const status of [...workerRunStatuses,...(unconfirmed!==null?['completed']:[])])for(let page=1;;page++){
@@ -76,10 +78,17 @@ export async function reconcileWorkerRuns(env:Env,account:Account,repositoryId:s
     const created=status==='completed'?'&created='+encodeURIComponent('>='+new Date(unconfirmed!*1000).toISOString()):'';
     const list=await read<{workflow_runs:GitHubRun[]}>('/repos/'+repository+'/actions/workflows/flow-worker.yml/runs?per_page=100&page='+page+'&status='+status+created);
     for(const run of list.workflow_runs){
+      // The completed inventory only resolves lost dispatch receipts. Avoid
+      // rereading workflow pins and rewriting every historical run per poll.
+      const identity=dispatchIdentity(run.display_title);
+      if(status==='completed'&&run.status==='completed'&&(!identity||!missing.has(identity.id)))continue;
       await observeWorkerRun(env,account,repositoryId,run);
       if(run.status!=='completed')runs.set(String(run.id),run);
     }
     if(list.workflow_runs.length<100)break;
+    // An incomplete historical search keeps the unknown slot reserved. It
+    // cannot invalidate a complete inventory of all nonterminal statuses.
+    if(status==='completed'&&page>=10)break;
     if(page>=10)conflict('Too many worker runs to verify capacity safely.');
   }
   const owners=(await runnerOwners(env,account.id)).filter(owner=>owner.repository_id===repositoryId&&owner.run_id&&!runs.has(owner.run_id));

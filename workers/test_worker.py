@@ -912,6 +912,30 @@ class FullCastMetadataContract(unittest.TestCase):
 
 
 class TransferOutcomes(unittest.TestCase):
+    def test_checkpoint_recovery_is_bounded_and_respects_stop_and_claim_fences(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            job={'id':'fixture','generation':5,'claimToken':'fixture','stage':'uploading'}
+            cancel=runner.threading.Event()
+            with patch.object(cancel,'wait',return_value=False) as delay:
+                with patch.object(worker,'api',side_effect=[runner.RemoteError(502),TimeoutError(),{'ok':True}]) as send:
+                    worker.checkpoint(job,'uploading',cancel=cancel,uploadedBytes=889192448)
+                    self.assertEqual(send.call_count,3)
+                    self.assertTrue(all(call==send.call_args_list[0] for call in send.call_args_list))
+                    self.assertEqual([call.args[0] for call in delay.call_args_list],[1,2])
+                for status,count in [(401,1),(409,1),(503,3)]:
+                    with patch.object(worker,'api',side_effect=runner.RemoteError(status)) as send:
+                        with self.assertRaises(runner.RemoteError):worker.checkpoint(job,'uploading',cancel=cancel,uploadedBytes=1)
+                        self.assertEqual(send.call_count,count)
+                with patch.object(worker,'api',side_effect=runner.RemoteError(502)) as send:
+                    with self.assertRaises(runner.RemoteError):worker.checkpoint(job,'uploaded',cancel=cancel,objectKey='file')
+                    send.assert_called_once()
+                    self.assertEqual(job['stage'],'uploading')
+                delay.return_value=True
+                with patch.object(worker,'api',side_effect=runner.RemoteError(502)) as send:
+                    with self.assertRaises(runner.StopWork):worker.checkpoint(job,'uploading',cancel=cancel,uploadedBytes=2)
+                    send.assert_called_once()
+
     def test_registered_processing_and_metadata_resumes_never_replay_earlier_checkpoints(self):
         for stage in ['registered','processing','completed']:
             with self.subTest(stage=stage),TemporaryDirectory() as root:
@@ -973,12 +997,19 @@ class TransferOutcomes(unittest.TestCase):
                 return receipt
             def put(grant,source,offset,length,cancel):
                 parts.append(offset);clock[0]=[0,.2,2.2,2.4,2.6][len(parts)-1];return 'confirmed-etag'
+            lost=[]
             def api(address,data):
-                if address.endswith('/checkpoint'):checkpoints.append(data)
+                if address.endswith('/checkpoint'):
+                    if data.get('uploadedBytes')==6 and not lost:
+                        lost.append(data.copy())
+                        raise runner.RemoteError(502)
+                    checkpoints.append(data)
                 return {'ok':True}
             with patch.object(worker,'panel',side_effect=panel),patch.object(worker,'download',return_value=path),patch.object(worker,'put_part',side_effect=put),patch.object(worker,'api',side_effect=api),patch.object(worker,'heartbeat'),patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),redirect_stdout(io.StringIO()):
                 self.assertEqual(worker.process(job),'completed')
             upload=[entry for entry in checkpoints if entry['stage']=='uploading']
+            self.assertEqual(lost,[upload[2]])
+            self.assertEqual(parts,[0,2,4,6,8])
             self.assertEqual([entry['uploadedBytes'] for entry in upload],[0,2,6,10])
             self.assertTrue(all('bytes' not in entry for entry in upload))
             self.assertEqual(next(entry for entry in checkpoints if entry['stage']=='downloaded')['bytes'],10)

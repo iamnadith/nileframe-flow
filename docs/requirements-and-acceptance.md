@@ -2,6 +2,14 @@
 
 This records the user's requested end state. Passing a local check is not a claim of live completion. The active goal remains open until the unfinished items below are verified.
 
+## Transfer recovery audit - 2026-12-25
+
+A live failure correlated a GitHub Actions checkpoint HTTP 502 with a pending, unregistered Panel upload at the same asset, work, upload and generation. The worker now retries same-stage progress counters at most twice under the existing claim. No storage PUT, registration, completion or stage transition is retried by this mechanism.
+
+An unresolved transfer dispatch continues to occupy capacity. Once a six-hour runner window has elapsed without a run ID, that uncertain intent no longer offsets new file demand on a successfully inspected account. The completed-run search only processes missing receipts. Inventory of active runs still fails closed when incomplete.
+
+Local checks passed 263 Python tests and 94 PostgreSQL-backed tests. The multipart fixture lost one progress response and sent each part once. Concurrent scheduling with a legacy reservation and one new file submitted one new runner, retained the reservation and reconciled a late receipt on the second history page. The failed production upload was inspected read-only and has not been replayed.
+
 ## Automatic metadata policy - 2026-12-25 user instruction
 
 Flow requests the first lookup automatically by default. After a settled lookup, only a user request may start a fresh provider search. The first-fetch preference does not disable synchronization of verified manual fetches or saved edits. Temporary failures before a result may retry within the same bounded request. Incomplete results do not schedule another search. Background reconciliation may use existing evidence without contacting providers.

@@ -2389,10 +2389,24 @@ class Worker:
     def binding(self, job):
         return {'claimToken': job['claimToken'], 'generation': job['generation']}
 
-    def checkpoint(self, job, stage, **values):
+    def checkpoint(self, job, stage, *, cancel=None, **values):
         if STAGES.index(stage) < STAGES.index(job['stage']):
             return
-        self.api('/jobs/' + job['id'] + '/checkpoint', {**self.binding(job), 'eventId': str(uuid.uuid4()), 'stage': stage, **values})
+        payload = {**self.binding(job), 'eventId': str(uuid.uuid4()), 'stage': stage, **values}
+        # Same-stage byte reports use GREATEST under a live generation and
+        # claim. Replay only the counter, never a storage PUT or stage change.
+        telemetry = cancel is not None and stage == job['stage'] and (
+            stage == 'uploading' and set(values) == {'uploadedBytes'} or
+            stage == 'downloading' and 'bytes' in values and set(values) <= {'bytes','totalBytes'})
+        for attempt in range(3):
+            if cancel is not None:self.check_stop(cancel)
+            try:
+                self.api('/jobs/' + job['id'] + '/checkpoint', payload)
+                break
+            except (RemoteError, OSError, http.client.IncompleteRead) as error:
+                if not telemetry or attempt == 2:raise
+                if isinstance(error,RemoteError) and error.status not in (408,429,500,502,503,504):raise
+                if cancel.wait(1 << attempt):raise StopWork() from None
         job['stage'] = stage
 
     def destination(self, job):
@@ -2455,7 +2469,7 @@ class Worker:
             def progress(done, total, _speed, unit):
                 self.check_stop(cancel)
                 if unit == 'bytes' and time.monotonic() - last_report[0] > 5:
-                    self.checkpoint(job, 'downloading', bytes=int(done), **({'totalBytes': int(total)} if total else {}))
+                    self.checkpoint(job, 'downloading', cancel=cancel, bytes=int(done), **({'totalBytes': int(total)} if total else {}))
                     last_report[0] = time.monotonic()
             try:
                 downloaded = run_download(settings, folder, cancel, progress)
@@ -2562,8 +2576,9 @@ class Worker:
                         parts.append({'partNumber': number, 'etag': etag})
                     confirmed_at=time.monotonic()
                     if last_upload_report is None or confirmed_at-last_upload_report>=2 or number==asset['parts']:
-                        self.checkpoint(job,'uploading',uploadedBytes=offset+length)
+                        self.checkpoint(job,'uploading',cancel=cancel,uploadedBytes=offset+length)
                         last_upload_report=confirmed_at
+                self.check_stop(cancel)
                 receipt = self.panel(job, 'uploads/' + upload_id + '/completion', {'source': parts})
             elif spec:
                 # A replacement runner advances the generation on the same

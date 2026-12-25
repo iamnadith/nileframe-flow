@@ -122,7 +122,10 @@ async function inspect(env:Env,a:Account,key:string){
     currentScopedTransfers:currentScopedCapable?owners.filter(owner=>owner.kind==='dispatch'&&owner.purpose==='transfer'&&['dispatched','observed'].includes(owner.state)
       &&owner.repository_id===a.repository_id&&owner.admission_sha===a.workflow_sha).length:0,
     drainingTransfers:owners.filter(owner=>owner.kind==='dispatch'&&owner.purpose==='transfer'&&owner.state!=='uncertain').length,
-    transfers:owners.filter(owner=>owner.kind==='dispatch'&&owner.purpose==='transfer').length};
+    // Keep the physical slot reserved indefinitely. After a full runner window
+    // an unacknowledged POST cannot be relied on to consume new file demand.
+    transfers:owners.filter(owner=>owner.kind==='dispatch'&&owner.purpose==='transfer'&&
+      !(owner.state==='uncertain'&&!owner.run_id&&owner.created_at!==undefined&&owner.created_at<=now()-6*3600)).length};
 }
 async function submit(env:Env,a:Account,key:string,purpose:Purpose,slot:number){
   const id=crypto.randomUUID();
