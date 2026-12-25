@@ -3,7 +3,7 @@ import { github,conflict,sourceId,type Account,type GitHubRepository,type GitHub
 import { now,random } from './security';
 import type { Env } from './types';
 import { HTTPException } from 'hono/http-exception';
-import {provision,workerVersion} from './github-provisioning';
+import {provision,desiredWorkerVersion} from './github-provisioning';
 import {reconcileRemoved} from './github-removal';
 import {GitHubAuthenticationError} from './github-token';
 import {metadataRetryLimit} from './metadata-policy';
@@ -149,7 +149,7 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
       try{
         if(account.enabled&&(account.state==='needs_sync'||account.state==='connected'||
           account.state==='provisioning'&&(account.sync_until===null||account.sync_until<now())||
-          account.state==='ready'&&account.worker_version!==workerVersion)){
+          account.state==='ready'&&account.worker_version!==desiredWorkerVersion(env))){
           await provision(env,account);
           account=(await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(account.id).first<PoolAccount>())!;
         }

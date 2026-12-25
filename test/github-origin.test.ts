@@ -1,0 +1,83 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile,readdir} from 'node:fs/promises';
+import {database,connect} from '../src/server/database';
+import {resolveWorker,assertWorkerEnrollment} from '../src/server/github-repository';
+import {provision,desiredWorkerVersion,workerWorkflow,workerVersion} from '../src/server/github-provisioning';
+import {now,seal} from '../src/server/security';
+import type {Env} from '../src/server/types';
+import type {Account} from '../src/server/github-oauth';
+
+test('worker origin migration follows immutable enrollment without adopting foreign repositories',async t=>{
+ assert.ok(process.env.TEST_DATABASE_URL);const url=new URL(process.env.TEST_DATABASE_URL),admin=connect(url.href),schema='origin_'+crypto.randomUUID().replaceAll('-','');
+ await admin`CREATE SCHEMA ${admin(schema)}`;url.searchParams.set('search_path',schema);const db=database(url.href,6),migrate=connect(url.href);
+ const original=globalThis.fetch;t.after(async()=>{globalThis.fetch=original;await db.close();await migrate.end();await admin`DROP SCHEMA ${admin(schema)} CASCADE`;await admin.end();});
+ await migrate`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
+ for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(n=>n.endsWith('.sql')).sort())await migrate.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
+ const env={DB:db,PUBLIC_ORIGIN:'https://new.example.test',ENCRYPTION_KEY:'d'.repeat(64)} as Env,old='https://old.example.test',pin='a'.repeat(40);
+ const marker={project:'nileframe-flow',version:1,flowOrigin:old,accountId:'origin'};
+ let headMarker:Record<string,unknown>|null={...marker},pinMarker:Record<string,unknown>|null={...marker},repoId=42,repoOwner=7,branch='main',tamper=false,trees=0,patches=0,invalidate:''|'expired'|'removed'='',success=false,head='b'.repeat(40);let files:Record<string,string>={};
+ await db.prepare("INSERT INTO accounts(id,login,token,repository,repository_id,github_id,visibility,state,max_workers,workflow_sha,worker_version,updated_at,capacity_protocol,runner_slots,branch) VALUES('origin','fixture',?,'fixture/renamed','42','7','public','ready',4,?,?,?,1,4,'main')")
+  .bind(await seal(env,'fixture-access','github:origin'),pin,workerVersion,now()).run();
+ await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol,runner_slots) VALUES('origin','42','main',?,?,1,4)").bind(pin,now()).run();
+ const account=async()=>{const a=await db.prepare("SELECT * FROM accounts WHERE id='origin'").first<Account>();assert.ok(a);return a;};
+ const reset=async()=>{headMarker={...marker};pinMarker={...marker};repoId=42;repoOwner=7;branch='main';tamper=false;invalidate='';success=false;head='b'.repeat(40);files={};trees=0;patches=0;await db.prepare("UPDATE accounts SET state='ready',sync_key=NULL,sync_until=NULL,workflow_sha=?,branch='main' WHERE id='origin'").bind(pin).run();await db.prepare("UPDATE worker_workflows SET expires_at=NULL WHERE account_id='origin'").run();};
+ globalThis.fetch=async(input,init)=>{const u=new URL(String(input)),method=init?.method??'GET';assert.equal(u.origin,'https://api.github.com');
+  if(u.pathname==='/repos/iamnadith/nileframe-flow')return Response.json({id:1504166396,owner:{id:999,login:'upstream'},private:false,fork:false});
+  if(u.pathname==='/repositories/42')return Response.json({id:repoId,owner:{id:repoOwner,login:'fixture'},full_name:'fixture/renamed',default_branch:branch,private:false,fork:true,source:{id:1504166396}});
+  if(success&&u.pathname.startsWith('/repos/fixture/renamed/contents/')&&u.searchParams.get('ref')===head&&head==='c'.repeat(40))return Response.json({content:Buffer.from(files[u.pathname.split('/contents/')[1]]).toString('base64')});
+  if(u.pathname==='/repos/fixture/renamed/contents/nileframe-flow-worker.json'){const m=u.searchParams.get('ref')===pin?pinMarker:headMarker;return m?Response.json({content:Buffer.from(JSON.stringify(m)).toString('base64')}):Response.json({},{status:404});}
+  if(u.pathname==='/repos/fixture/renamed/git/ref/heads/main')return Response.json({object:{sha:head}});
+  if(u.pathname.startsWith('/repos/fixture/renamed/git/commits/')&&method==='GET'){if(invalidate==='expired')await db.prepare("UPDATE accounts SET sync_until=0 WHERE id='origin'").run();if(invalidate==='removed')await db.prepare("UPDATE accounts SET state='removed' WHERE id='origin'").run();return Response.json({tree:{sha:'old-tree'}});}
+  if(u.pathname==='/repos/fixture/renamed/git/trees'){trees++;if(success){const body=JSON.parse(String(init?.body));files=Object.fromEntries(body.tree.map((x:{path:string;content:string})=>[x.path,x.content]));}return Response.json({sha:'new-tree'});}
+  if(u.pathname==='/repos/fixture/renamed/git/commits')return Response.json({sha:'c'.repeat(40)});
+  if(u.pathname==='/repos/fixture/renamed/git/refs/heads/main'){patches++;if(success){head='c'.repeat(40);headMarker=JSON.parse(files['nileframe-flow-worker.json']);return Response.json({});}if(tamper)headMarker={...marker,accountId:'foreign'};return Response.json({message:'fixture CAS conflict'},{status:409});}
+  if(u.pathname==='/repos/fixture/renamed/actions/workflows/flow-worker.yml')return Response.json({state:'disabled_manually'});
+  if(success&&u.pathname==='/repos/fixture/renamed/actions/permissions')return Response.json({enabled:true});
+  if(success&&u.pathname==='/repos/fixture/renamed/actions/workflows/flow-worker.yml/enable')return new Response(null,{status:204});
+  throw Error('Unexpected mock request '+method+' '+u.pathname);
+ };
+ await t.test('exact origin influences desired version but protocol export and literal workflow remain stable',async()=>{
+  const a=await account();assert.notEqual(desiredWorkerVersion(env),desiredWorkerVersion({...env,PUBLIC_ORIGIN:old}));assert.notEqual(desiredWorkerVersion(env),desiredWorkerVersion({...env,PUBLIC_ORIGIN:env.PUBLIC_ORIGIN+'/'}));assert.notEqual(workerWorkflow(env,a),workerWorkflow({...env,PUBLIC_ORIGIN:old},a));
+ });
+ await t.test('verified bound renamed repository can migrate origin without mutations',async()=>{assert.equal((await resolveWorker(env,await account())).id,42);assert.equal(trees,0);});
+ await t.test('missing immutable pin, history, changed owner/repo/branch, and unsafe origin reject',async()=>{
+  for(const variant of ['pin','history','owner','repo','branch','http','path','credentials','marker','pinned-marker','tampered']){
+   await reset();let e=env;
+   if(variant==='pin')await db.prepare("UPDATE accounts SET workflow_sha='' WHERE id='origin'").run();
+   if(variant==='history')await db.prepare("UPDATE worker_workflows SET expires_at=? WHERE account_id='origin'").bind(now()+60).run();
+   if(variant==='owner')repoOwner=8;if(variant==='repo')repoId=43;if(variant==='branch')branch='renamed';
+   if(variant==='http')e={...env,PUBLIC_ORIGIN:'http://new.example.test'};
+   if(variant==='path')e={...env,PUBLIC_ORIGIN:env.PUBLIC_ORIGIN+'/path'};
+   if(variant==='credentials')e={...env,PUBLIC_ORIGIN:'https://user@new.example.test'};
+   if(variant==='marker')headMarker=null;if(variant==='pinned-marker')pinMarker=null;if(variant==='tampered')pinMarker={...marker,accountId:'foreign'};
+   await assert.rejects(async()=>resolveWorker(e,await account()),(error:unknown)=>(error as {status?:number}).status===409,variant);
+  }
+ });
+ await t.test('unbound marker, removed account and changed current provenance fail closed',async()=>{
+  await reset();const a=await account();const repo={id:42,owner:{id:7,login:'fixture'},full_name:'fixture/renamed',default_branch:'main',private:false,fork:true,archived:false,disabled:false,source:{id:1504166396}};
+  await assert.rejects(()=>assertWorkerEnrollment(env,{...a,repository_id:null},undefined,repo));
+  await db.prepare("UPDATE accounts SET state='removed' WHERE id='origin'").run();await assert.rejects(()=>resolveWorker(env,a));
+ });
+ await t.test('same-origin enrollment remains compatible without a migration pin',async()=>{
+  await reset();headMarker={...marker,flowOrigin:env.PUBLIC_ORIGIN};delete headMarker.version;
+  await db.prepare("UPDATE accounts SET workflow_sha='' WHERE id='origin'").run();assert.equal((await resolveWorker(env,await account())).id,42);
+ });
+ await t.test('a changed marker at a CAS retry prevents another publication attempt',async()=>{
+  await reset();tamper=true;const a=await account();await assert.rejects(()=>provision(env,a));
+  assert.equal(trees,1);assert.equal(patches,1);
+  assert.equal(await db.prepare("SELECT expires_at FROM worker_workflows WHERE account_id='origin'").first('expires_at'),null);
+ });
+ await t.test('expired synchronization and account removal stop remote mutations',async()=>{
+  for(const variant of ['expired','removed'] as const){await reset();invalidate=variant;const a=await account();await assert.rejects(()=>provision(env,a));assert.equal(trees,0);assert.equal(patches,0);if(variant==='removed')assert.equal(await db.prepare("SELECT state FROM accounts WHERE id='origin'").first('state'),'removed');}
+ });
+
+ await t.test('successful migration publishes and verifies all files and retains prior admission grace',async()=>{
+  await reset();success=true;await provision(env,await account());
+  const current=await account();assert.equal(current.state,'ready');assert.equal(current.worker_version,desiredWorkerVersion(env));assert.equal(current.workflow_sha,'c'.repeat(40));
+  assert.equal(JSON.parse(files['nileframe-flow-worker.json']).flowOrigin,env.PUBLIC_ORIGIN);assert.equal(files['.github/workflows/flow-worker.yml'],workerWorkflow(env,current));
+  const history=(await db.prepare("SELECT sha,expires_at,runner_slots,capacity_protocol FROM worker_workflows WHERE account_id='origin' ORDER BY sha").all<{sha:string;expires_at:number|null;runner_slots:number;capacity_protocol:number}>()).results;
+  assert.equal(history.length,2);assert.ok(Number(history[0].expires_at)>=now()+21590);assert.equal(history[1].expires_at,null);assert.equal(history[1].runner_slots,4);assert.equal(history[1].capacity_protocol,1);
+ });
+
+});

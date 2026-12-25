@@ -2,7 +2,7 @@ import {HTTPException} from 'hono/http-exception';
 import {createHash} from 'node:crypto';
 import {workerSource} from './worker-source';
 import {github,type Account,type GitHubContent} from './github-oauth';
-import {synchronize} from './github-repository';
+import {synchronize,assertWorkerEnrollment} from './github-repository';
 import {now} from './security';
 import type {Env} from './types';
 import {capacityProtocol,knownWorkerRepositories} from './github-capacity';
@@ -84,40 +84,52 @@ jobs:
 // Include the actual workflow scheduling protocol, not only the Python worker.
 export const workerVersion=createHash('sha256').update(String(capacityProtocol)).update(workerSource)
   .update(workerWorkflow({PUBLIC_ORIGIN:'https://protocol.invalid'} as Env,{id:'protocol'} as Account)).digest('hex');
+export const desiredWorkerVersion=(env:Env)=>createHash('sha256').update(workerVersion).update('\n').update(env.PUBLIC_ORIGIN).digest('hex');
 export const provision=(env:Env,a:Account)=>synchronize(env,a,publish);
 async function publish(env:Env,account:Account,key:string){
   const repository=account.repository!;
   const budget=account.runner_slots??5;
+  async function remote<T>(path:string,method?:string,body?:unknown,allow404?:false):Promise<T>;
+  async function remote<T>(path:string,method:string,body:unknown,allow404:true):Promise<T|null>;
+  async function remote<T>(path:string,method='GET',body?:unknown,allow404=false):Promise<T|null>{
+    if(method!=='GET'&&!await env.DB.prepare(`SELECT id FROM accounts WHERE id=? AND state='provisioning' AND sync_key=? AND sync_until>?
+      AND repository_id=? AND branch=?`).bind(account.id,key,now(),account.repository_id!,account.branch).first())
+      throw new HTTPException(409,{message:'Worker synchronization expired before publication.'});
+    return allow404?github<T>(env,account,path,method,body,true):github<T>(env,account,path,method,body);
+  };
   if((await knownWorkerRepositories(env,account.id)).some(repositoryId=>repositoryId!==account.repository_id)){
     await env.DB.prepare('UPDATE accounts SET capacity_protocol=0 WHERE id=? AND sync_key=?').bind(account.id,key).run();
     account.capacity_protocol=0;
   }
   // Never enable unpublished admission rules. Disabling does not release any
   // queued/running owner; those reservations remain the pool's responsibility.
-  const previous=await github<{state:string}>(env,account,'/repos/'+repository+'/actions/workflows/flow-worker.yml','GET',undefined,true);
-  if(previous?.state==='active')await github(env,account,'/repos/'+repository+'/actions/workflows/flow-worker.yml/disable','PUT');
+  const initialHead=await remote<{object:{sha:string}}>('/repos/'+repository+'/git/ref/heads/'+account.branch);
+  await assertWorkerEnrollment(env,account,initialHead.object.sha);
+  const previous=await remote<{state:string}>('/repos/'+repository+'/actions/workflows/flow-worker.yml','GET',undefined,true);
+  if(previous?.state==='active')await remote('/repos/'+repository+'/actions/workflows/flow-worker.yml/disable','PUT');
   const files:Record<string,string>={'nileframe-flow-worker.json':JSON.stringify({project:'nileframe-flow',version:1,flowOrigin:env.PUBLIC_ORIGIN,accountId:account.id},null,2),[workflowPath]:workerWorkflow(env,account),'flow-worker.py':workerSource};
   for(let attempt=0;attempt<3;attempt++){
-    const ref=await github<{object:{sha:string}}>(env,account,'/repos/'+repository+'/git/ref/heads/'+account.branch);
-    const commit=await github<{tree:{sha:string}}>(env,account,'/repos/'+repository+'/git/commits/'+ref.object.sha);
-    const tree=await github<{sha:string}>(env,account,'/repos/'+repository+'/git/trees','POST',{base_tree:commit.tree.sha,tree:Object.entries(files).map(([path,content])=>({path,mode:'100644',type:'blob',content}))});
+    const ref=await remote<{object:{sha:string}}>('/repos/'+repository+'/git/ref/heads/'+account.branch);
+    await assertWorkerEnrollment(env,account,ref.object.sha);
+    const commit=await remote<{tree:{sha:string}}>('/repos/'+repository+'/git/commits/'+ref.object.sha);
+    const tree=await remote<{sha:string}>('/repos/'+repository+'/git/trees','POST',{base_tree:commit.tree.sha,tree:Object.entries(files).map(([path,content])=>({path,mode:'100644',type:'blob',content}))});
     if(tree.sha===commit.tree.sha)break;
-    const next=await github<{sha:string}>(env,account,'/repos/'+repository+'/git/commits','POST',{message:'Sync Nileframe Flow worker',tree:tree.sha,parents:[ref.object.sha]});
-    try{await github(env,account,'/repos/'+repository+'/git/refs/heads/'+account.branch,'PATCH',{sha:next.sha,force:false});break;}
+    const next=await remote<{sha:string}>('/repos/'+repository+'/git/commits','POST',{message:'Sync Nileframe Flow worker',tree:tree.sha,parents:[ref.object.sha]});
+    try{await remote('/repos/'+repository+'/git/refs/heads/'+account.branch,'PATCH',{sha:next.sha,force:false});break;}
     catch(error){if(attempt===2)throw error;}
   }
-  const permissions=await github<{enabled:boolean;allowed_actions:string}>(env,account,'/repos/'+repository+'/actions/permissions');
-  if(!permissions.enabled)await github(env,account,'/repos/'+repository+'/actions/permissions','PUT',{enabled:true,allowed_actions:permissions.allowed_actions});
+  const permissions=await remote<{enabled:boolean;allowed_actions:string}>('/repos/'+repository+'/actions/permissions');
+  if(!permissions.enabled)await remote('/repos/'+repository+'/actions/permissions','PUT',{enabled:true,allowed_actions:permissions.allowed_actions});
   let workflow:{state:string}|null|undefined;
   for(let attempt=0;attempt<5&&!workflow;attempt++){
     if(attempt)await new Promise(resolve=>setTimeout(resolve,attempt*750));
-    workflow=await github<{state:string}>(env,account,'/repos/'+repository+'/actions/workflows/flow-worker.yml','GET',undefined,true);
+    workflow=await remote<{state:string}>('/repos/'+repository+'/actions/workflows/flow-worker.yml','GET',undefined,true);
   }
   if(!workflow)throw new HTTPException(409,{message:'Waiting for GitHub to index the workflow. Retry sync shortly.'});
-  if(workflow.state==='active')await github(env,account,'/repos/'+repository+'/actions/workflows/flow-worker.yml/disable','PUT');
-  const pinned=await github<{object:{sha:string}}>(env,account,'/repos/'+repository+'/git/ref/heads/'+account.branch);
+  if(workflow.state==='active')await remote('/repos/'+repository+'/actions/workflows/flow-worker.yml/disable','PUT');
+  const pinned=await remote<{object:{sha:string}}>('/repos/'+repository+'/git/ref/heads/'+account.branch);
   for(const [path,content] of Object.entries(files)){
-    const verified=await github<GitHubContent>(env,account,'/repos/'+repository+'/contents/'+path+'?ref='+pinned.object.sha);
+    const verified=await remote<GitHubContent>('/repos/'+repository+'/contents/'+path+'?ref='+pinned.object.sha);
     const decoded=new TextDecoder().decode(Uint8Array.from(atob(verified.content.replaceAll('\n','')),c=>c.charCodeAt(0)));
     if(decoded!==content)throw new HTTPException(502,{message:'A worker source file did not verify. Dispatch is paused until synchronization succeeds.'});
   }
@@ -126,7 +138,7 @@ async function publish(env:Env,account:Account,key:string){
       UPDATE accounts SET workflow_sha=?,worker_version=?,state='ready',
         last_error=CASE WHEN capacity_protocol=1 THEN NULL ELSE 'Verifying runner ownership and admission budget before activation.' END,
         sync_key=NULL,sync_until=NULL,updated_at=?
-      WHERE id=? AND sync_key=? AND runner_slots=? RETURNING id,repository_id,branch,runner_slots
+      WHERE id=? AND sync_key=? AND runner_slots=? AND state='provisioning' AND sync_until>? AND repository_id=? AND branch=? RETURNING id,repository_id,branch,runner_slots
     ), retired AS (
       UPDATE worker_workflows h SET expires_at=coalesce(h.expires_at,?) FROM changed c
       WHERE h.account_id=c.id AND (h.repository_id<>c.repository_id OR h.branch<>c.branch OR h.sha<>?) RETURNING h.account_id
@@ -134,7 +146,7 @@ async function publish(env:Env,account:Account,key:string){
       SELECT id,repository_id,branch,?,?,NULL,1,runner_slots FROM changed
       ON CONFLICT(account_id,repository_id,branch,sha) DO UPDATE SET verified_at=excluded.verified_at,expires_at=NULL,capacity_protocol=1,runner_slots=excluded.runner_slots
       RETURNING account_id`)
-      .bind(pinned.object.sha,workerVersion,now(),account.id,key,budget,now()+21600,pinned.object.sha,pinned.object.sha,now()),
+      .bind(pinned.object.sha,desiredWorkerVersion(env),now(),account.id,key,budget,now(),account.repository_id!,account.branch,now()+21600,pinned.object.sha,pinned.object.sha,now()),
     // Old repository provenance must outlive authorization grace: its separate
     // GitHub concurrency groups can otherwise silently escape account capacity.
     env.DB.prepare(`DELETE FROM worker_workflows h USING accounts a WHERE h.account_id=a.id

@@ -52,18 +52,48 @@ export async function resolveWorker(env:Env,a:Account){
     }
     validate(a,repo,!owner);
   }
-  const marker=await github<GitHubContent>(env,a,'/repos/'+repo.full_name+'/contents/nileframe-flow-worker.json','GET',undefined,true);
-  if(marker){
-    const entry=JSON.parse(atob(marker.content.replaceAll('\n','')));
-    if(entry.project!=='nileframe-flow'||entry.flowOrigin!==env.PUBLIC_ORIGIN||entry.accountId!==a.id)
-      conflict('This fork belongs to another Flow installation.');
-  }else if(!a.repository_id&&repo.fork){
-    for(const path of ['flow-worker.py','.github/workflows/flow-worker.yml']){
-      if(await github(env,a,'/repos/'+repo.full_name+'/contents/'+path,'GET',undefined,true))
-        conflict('An existing worker file is not enrolled with Flow. No files were overwritten.');
-    }
-  }
+  await assertWorkerEnrollment(env,a,undefined,repo);
   return repo;
+}
+
+function enrollment(content:GitHubContent){
+  try{
+    const entry=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(content.content.replaceAll('\n','')),c=>c.charCodeAt(0))));
+    if(!entry||entry.project!=='nileframe-flow'||typeof entry.flowOrigin!=='string'||typeof entry.accountId!=='string')conflict('Invalid worker enrollment marker.');
+    return entry as {project:string;version:number;flowOrigin:string;accountId:string};
+  }catch{conflict('Invalid worker enrollment marker.');}
+}
+function canonicalHttps(value:string){try{const url=new URL(value);return url.protocol==='https:'&&url.origin===value&&!url.username&&!url.password;}catch{return false;}}
+
+// Domain changes may follow an existing enrollment, never adopt a foreign one.
+// Publication calls this again at each exact HEAD before a CAS write/retry.
+export async function assertWorkerEnrollment(env:Env,a:Account,ref?:string,resolved?:GitHubRepository){
+  const repo=resolved??await github<GitHubRepository>(env,a,'/repositories/'+a.repository_id);
+  if(!resolved)validate(a,repo,a.visibility==='public');
+  if(!resolved&&(repo.full_name!==a.repository||repo.default_branch!==a.branch))conflict('Worker repository or branch changed during synchronization.');
+  const suffix=ref?'?ref='+encodeURIComponent(ref):'';
+  const marker=await github<GitHubContent>(env,a,'/repos/'+repo.full_name+'/contents/nileframe-flow-worker.json'+suffix,'GET',undefined,true);
+  if(!marker){
+    if(a.workflow_sha)conflict('The enrolled worker marker is missing.');
+    if(!a.repository_id&&repo.fork)for(const path of ['flow-worker.py','.github/workflows/flow-worker.yml']){
+      if(await github(env,a,'/repos/'+repo.full_name+'/contents/'+path+suffix,'GET',undefined,true))conflict('An existing worker file is not enrolled with Flow. No files were overwritten.');
+    }
+    return;
+  }
+  const entry=enrollment(marker);
+  if(entry.accountId!==a.id)conflict('This fork belongs to another Flow installation.');
+  if(entry.flowOrigin===env.PUBLIC_ORIGIN)return;
+  if(entry.version!==1||!a.repository_id||String(repo.id)!==a.repository_id||repo.default_branch!==a.branch||!canonicalHttps(entry.flowOrigin)||!canonicalHttps(env.PUBLIC_ORIGIN)||!/^[a-f0-9]{40}$/i.test(a.workflow_sha??''))conflict('This fork belongs to another Flow installation.');
+  const current=await env.DB.prepare(`SELECT a.id FROM accounts a JOIN worker_workflows h ON h.account_id=a.id
+    AND h.repository_id=a.repository_id AND h.branch=a.branch AND h.sha=a.workflow_sha
+    WHERE a.id=? AND a.state<>'removed' AND a.repository_id=? AND a.github_id=? AND a.branch=? AND a.workflow_sha=?
+      AND h.verified_at>0 AND h.expires_at IS NULL AND h.capacity_protocol=1`)
+    .bind(a.id,a.repository_id,a.github_id,a.branch,a.workflow_sha).first();
+  if(!current)conflict('The previous worker enrollment has no current verified provenance.');
+  const pinned=await github<GitHubContent>(env,a,'/repos/'+repo.full_name+'/contents/nileframe-flow-worker.json?ref='+a.workflow_sha,'GET',undefined,true);
+  if(!pinned)conflict('The previous worker enrollment marker is missing.');
+  const prior=enrollment(pinned);
+  if(prior.project!==entry.project||prior.version!==entry.version||prior.accountId!==entry.accountId||prior.flowOrigin!==entry.flowOrigin)conflict('The worker enrollment changed after its verified source pin.');
 }
 
 export async function synchronize(env:Env,a:Account,publish:(env:Env,a:Account,key:string)=>Promise<unknown>){
@@ -79,7 +109,7 @@ export async function synchronize(env:Env,a:Account,publish:(env:Env,a:Account,k
     return await publish(env,{...saved,access:a.access},key);
   }catch(error){
     const message=error instanceof HTTPException?error.message:'GitHub synchronization failed. Check the OAuth configuration and retry.';
-    await env.DB.prepare('UPDATE accounts SET sync_key=NULL,sync_until=NULL,state=?,last_error=? WHERE id=? AND sync_key=?')
+    await env.DB.prepare('UPDATE accounts SET sync_key=NULL,sync_until=NULL,state=?,last_error=? WHERE id=? AND sync_key=? AND state<>\'removed\'')
       .bind(error instanceof GitHubAuthenticationError?'reconnect':'needs_sync',message,a.id,key).run();
     throw error;
   }

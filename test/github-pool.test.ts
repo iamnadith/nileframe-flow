@@ -4,7 +4,7 @@ import {readFile,readdir} from 'node:fs/promises';
 import {connect,database} from '../src/server/database';
 import {pool} from '../src/server/github-pool';
 import {replaceRetiredRunner} from '../src/server/runner-retirement';
-import {provision,workerVersion,workerWorkflow} from '../src/server/github-provisioning';
+import {provision,desiredWorkerVersion,workerWorkflow} from '../src/server/github-provisioning';
 import {removeAccount,reconcileRemoved,removedRuns} from '../src/server/github-removal';
 import {workerSource} from '../src/server/worker-source';
 import {digest,now,seal} from '../src/server/security';
@@ -93,7 +93,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     return new Response(null,{status:204});
   };
   for(let i=1;i<=2;i++)await db.prepare(`INSERT INTO accounts(id,login,token,repository,repository_id,github_id,visibility,state,max_workers,workflow_sha,worker_version,updated_at)
-    VALUES(?,?,?,?,?,?,'public','ready',?,'head',?,?)`).bind(String(i),'sample-'+i,await seal(env,'fixture-access','github:'+i),'sample-'+i+'/worker',String(i),String(i),i===1?2:5,workerVersion,now()).run();
+    VALUES(?,?,?,?,?,?,'public','ready',?,'head',?,?)`).bind(String(i),'sample-'+i,await seal(env,'fixture-access','github:'+i),'sample-'+i+'/worker',String(i),String(i),i===1?2:5,desiredWorkerVersion(env),now()).run();
   await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.example.test','subject','Sample','unused',?)").bind(now()+3600).run();
   await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Sample','https://panel.example.test','installation','admin')").run();
   async function reset(){
@@ -104,7 +104,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await db.prepare('UPDATE browse_runtime SET last_activity=0,active_until=0 WHERE id=1').run();
     for(let i=1;i<=2;i++){
       await db.prepare("UPDATE accounts SET repository='sample-'||id||'/worker',enabled=1,state='ready',capacity_protocol=1,capacity_checked_at=NULL,last_error=NULL,runs='[]',sync_key=NULL,sync_until=NULL,workflow_sha='head',worker_version=?,max_workers=CASE WHEN id='1' THEN 2 ELSE 5 END,runner_slots=CASE WHEN id='1' THEN 2 ELSE 5 END,token=? WHERE id=?")
-      .bind(workerVersion,await seal(env,'fixture-access','github:'+i),String(i)).run();
+      .bind(desiredWorkerVersion(env),await seal(env,'fixture-access','github:'+i),String(i)).run();
       await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol,runner_slots) VALUES(?,?,'main','head',?,1,?)")
         .bind(String(i),String(i),now(),i===1?2:5).run();
     }
@@ -195,7 +195,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await db.prepare("UPDATE accounts SET worker_version='outdated' WHERE id='2'").run();
     await pool(env,'auto');assert.equal(posts,3);assert.equal(provisions,2);
     assert.deepEqual(await db.prepare("SELECT state,worker_version,last_error FROM accounts WHERE id='1'").first(),
-      {state:'ready',worker_version:workerVersion,last_error:null});
+      {state:'ready',worker_version:desiredWorkerVersion(env),last_error:null});
   });
   await t.test('an abandoned provisioning lease recovers while an active synchronization is respected',async()=>{
     await reset();await transfer(1);await transfer(2);await transfer(3);
