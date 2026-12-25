@@ -74,7 +74,22 @@ export async function assertWorkerEnrollment(env:Env,a:Account,ref?:string,resol
   const suffix=ref?'?ref='+encodeURIComponent(ref):'';
   const marker=await github<GitHubContent>(env,a,'/repos/'+repo.full_name+'/contents/nileframe-flow-worker.json'+suffix,'GET',undefined,true);
   if(!marker){
-    if(a.workflow_sha)conflict('The enrolled worker marker is missing.');
+    if(a.workflow_sha){
+      if(!repo.fork||a.visibility!=='public'||String(repo.id)!==a.repository_id||repo.default_branch!==a.branch||
+        !/^[a-f0-9]{40}$/.test(a.workflow_sha))conflict('The enrolled worker marker is missing.');
+      const prior=await verifiedEnrollment(env,a,repo);
+      if(prior.version!==1||prior.accountId!==a.id||prior.flowOrigin!==env.PUBLIC_ORIGIN)conflict('The previous worker enrollment does not match this installation.');
+      const head=ref??(await github<{object:{sha:string}}>(env,a,'/repos/'+repo.full_name+'/git/ref/heads/'+a.branch)).object.sha;
+      if(!/^[a-f0-9]{40}$/.test(head))conflict('Cannot verify the worker branch.');
+      const comparison=await github<{status:string;merge_base_commit:{sha:string}}>(env,a,'/repos/'+source+'/compare/'+head+'...main?per_page=1');
+      if(!['identical','ahead'].includes(comparison.status)||comparison.merge_base_commit?.sha!==head)
+        conflict('The worker marker is missing and the branch contains independent changes.');
+      for(const path of ['flow-worker.py','.github/workflows/flow-worker.yml']){
+        if(await github(env,a,'/repos/'+repo.full_name+'/contents/'+path+'?ref='+head,'GET',undefined,true))
+          conflict('An existing worker file is not enrolled with Flow. No files were overwritten.');
+      }
+      return;
+    }
     if(!a.repository_id&&repo.fork)for(const path of ['flow-worker.py','.github/workflows/flow-worker.yml']){
       if(await github(env,a,'/repos/'+repo.full_name+'/contents/'+path+suffix,'GET',undefined,true))conflict('An existing worker file is not enrolled with Flow. No files were overwritten.');
     }
@@ -84,6 +99,11 @@ export async function assertWorkerEnrollment(env:Env,a:Account,ref?:string,resol
   if(entry.accountId!==a.id)conflict('This fork belongs to another Flow installation.');
   if(entry.flowOrigin===env.PUBLIC_ORIGIN)return;
   if(entry.version!==1||!a.repository_id||String(repo.id)!==a.repository_id||repo.default_branch!==a.branch||!canonicalHttps(entry.flowOrigin)||!canonicalHttps(env.PUBLIC_ORIGIN)||!/^[a-f0-9]{40}$/i.test(a.workflow_sha??''))conflict('This fork belongs to another Flow installation.');
+  const prior=await verifiedEnrollment(env,a,repo);
+  if(prior.project!==entry.project||prior.version!==entry.version||prior.accountId!==entry.accountId||prior.flowOrigin!==entry.flowOrigin)conflict('The worker enrollment changed after its verified source pin.');
+}
+
+async function verifiedEnrollment(env:Env,a:Account,repo:GitHubRepository){
   const current=await env.DB.prepare(`SELECT a.id FROM accounts a JOIN worker_workflows h ON h.account_id=a.id
     AND h.repository_id=a.repository_id AND h.branch=a.branch AND h.sha=a.workflow_sha
     WHERE a.id=? AND a.state<>'removed' AND a.repository_id=? AND a.github_id=? AND a.branch=? AND a.workflow_sha=?
@@ -92,8 +112,7 @@ export async function assertWorkerEnrollment(env:Env,a:Account,ref?:string,resol
   if(!current)conflict('The previous worker enrollment has no current verified provenance.');
   const pinned=await github<GitHubContent>(env,a,'/repos/'+repo.full_name+'/contents/nileframe-flow-worker.json?ref='+a.workflow_sha,'GET',undefined,true);
   if(!pinned)conflict('The previous worker enrollment marker is missing.');
-  const prior=enrollment(pinned);
-  if(prior.project!==entry.project||prior.version!==entry.version||prior.accountId!==entry.accountId||prior.flowOrigin!==entry.flowOrigin)conflict('The worker enrollment changed after its verified source pin.');
+  return enrollment(pinned);
 }
 
 export async function synchronize(env:Env,a:Account,publish:(env:Env,a:Account,key:string)=>Promise<unknown>){

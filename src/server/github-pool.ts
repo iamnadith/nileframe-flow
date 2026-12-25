@@ -48,6 +48,13 @@ async function inspect(env:Env,a:Account,key:string){
     await env.DB.prepare('UPDATE accounts SET repository=? WHERE id=? AND repository_id=?').bind(repo.full_name,a.id,a.repository_id).run();
     a.repository=repo.full_name;
   }
+  if(a.enabled&&a.state==='ready'&&a.workflow_sha){
+    const head=await github<{object:{sha:string}}>(env,a,'/repos/'+a.repository+'/git/ref/heads/'+a.branch);
+    if(head.object.sha!==a.workflow_sha){
+      await provision(env,a);
+      a=(await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(a.id).first<Account>())!;
+    }
+  }
   const previousRepositories=new Set((await knownWorkerRepositories(env,a.id)).filter(id=>id!==a.repository_id));
   if(previousRepositories.size){
     // Separate repositories have separate GitHub concurrency namespaces. Fence

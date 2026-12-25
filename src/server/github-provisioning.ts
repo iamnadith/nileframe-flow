@@ -124,6 +124,7 @@ async function publish(env:Env,account:Account,key:string){
   for(let attempt=0;attempt<5&&!workflow;attempt++){
     if(attempt)await new Promise(resolve=>setTimeout(resolve,attempt*750));
     workflow=await remote<{state:string}>('/repos/'+repository+'/actions/workflows/flow-worker.yml','GET',undefined,true);
+    if(workflow?.state==='deleted')workflow=null;
   }
   if(!workflow)throw new HTTPException(409,{message:'Waiting for GitHub to index the workflow. Retry sync shortly.'});
   if(workflow.state==='active')await remote('/repos/'+repository+'/actions/workflows/flow-worker.yml/disable','PUT');

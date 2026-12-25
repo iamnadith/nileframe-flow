@@ -16,6 +16,7 @@ test('worker origin migration follows immutable enrollment without adopting fore
  for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(n=>n.endsWith('.sql')).sort())await migrate.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
  const env={DB:db,PUBLIC_ORIGIN:'https://new.example.test',ENCRYPTION_KEY:'d'.repeat(64)} as Env,old='https://old.example.test',pin='a'.repeat(40);
  const marker={project:'nileframe-flow',version:1,flowOrigin:old,accountId:'origin'};
+ let upstream=false,occupied=false;
  let headMarker:Record<string,unknown>|null={...marker},pinMarker:Record<string,unknown>|null={...marker},repoId=42,repoOwner=7,branch='main',tamper=false,trees=0,patches=0,invalidate:''|'expired'|'removed'='',success=false,head='b'.repeat(40);let files:Record<string,string>={};
  await db.prepare("INSERT INTO accounts(id,login,token,repository,repository_id,github_id,visibility,state,max_workers,workflow_sha,worker_version,updated_at,capacity_protocol,runner_slots,branch) VALUES('origin','fixture',?,'fixture/renamed','42','7','public','ready',4,?,?,?,1,4,'main')")
   .bind(await seal(env,'fixture-access','github:origin'),pin,workerVersion,now()).run();
@@ -28,6 +29,8 @@ test('worker origin migration follows immutable enrollment without adopting fore
   if(success&&u.pathname.startsWith('/repos/fixture/renamed/contents/')&&u.searchParams.get('ref')===head&&head==='c'.repeat(40))return Response.json({content:Buffer.from(files[u.pathname.split('/contents/')[1]]).toString('base64')});
   if(u.pathname==='/repos/fixture/renamed/contents/nileframe-flow-worker.json'){const m=u.searchParams.get('ref')===pin?pinMarker:headMarker;return m?Response.json({content:Buffer.from(JSON.stringify(m)).toString('base64')}):Response.json({},{status:404});}
   if(u.pathname==='/repos/fixture/renamed/git/ref/heads/main')return Response.json({object:{sha:head}});
+  if(u.pathname==='/repos/iamnadith/nileframe-flow/compare/'+head+'...main')return Response.json({status:upstream?'ahead':'diverged',merge_base_commit:{sha:upstream?head:pin}});
+  if(u.pathname.startsWith('/repos/fixture/renamed/contents/')&&u.searchParams.get('ref')===head)return Response.json({},{status:occupied?200:404});
   if(u.pathname.startsWith('/repos/fixture/renamed/git/commits/')&&method==='GET'){if(invalidate==='expired')await db.prepare("UPDATE accounts SET sync_until=0 WHERE id='origin'").run();if(invalidate==='removed')await db.prepare("UPDATE accounts SET state='removed' WHERE id='origin'").run();return Response.json({tree:{sha:'old-tree'}});}
   if(u.pathname==='/repos/fixture/renamed/git/trees'){trees++;if(success){const body=JSON.parse(String(init?.body));files=Object.fromEntries(body.tree.map((x:{path:string;content:string})=>[x.path,x.content]));}return Response.json({sha:'new-tree'});}
   if(u.pathname==='/repos/fixture/renamed/git/commits')return Response.json({sha:'c'.repeat(40)});
@@ -58,6 +61,18 @@ test('worker origin migration follows immutable enrollment without adopting fore
   await reset();const a=await account();const repo={id:42,owner:{id:7,login:'fixture'},full_name:'fixture/renamed',default_branch:'main',private:false,fork:true,archived:false,disabled:false,source:{id:1504166396}};
   await assert.rejects(()=>assertWorkerEnrollment(env,{...a,repository_id:null},undefined,repo));
   await db.prepare("UPDATE accounts SET state='removed' WHERE id='origin'").run();await assert.rejects(()=>resolveWorker(env,a));
+ });
+ await t.test('reset fork recovers only from verified upstream history with vacant paths and prior ownership',async()=>{
+  await reset();headMarker=null;pinMarker={...marker,flowOrigin:env.PUBLIC_ORIGIN};
+  const a=await account();
+  await assert.rejects(()=>resolveWorker(env,a),/independent changes/);
+  upstream=true;occupied=true;
+  await assert.rejects(()=>resolveWorker(env,a),/existing worker file/);
+  occupied=false;success=true;
+  await provision(env,a);
+  assert.equal(patches,1);assert.equal((await account()).workflow_sha,'c'.repeat(40));
+  assert.equal(JSON.parse(files['nileframe-flow-worker.json']).accountId,a.id);
+  upstream=false;await reset();
  });
  await t.test('same-origin enrollment remains compatible without a migration pin',async()=>{
   await reset();headMarker={...marker,flowOrigin:env.PUBLIC_ORIGIN};delete headMarker.version;
