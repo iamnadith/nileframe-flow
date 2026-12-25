@@ -5,7 +5,7 @@ import {createRequire} from 'node:module';
 import {createServer as httpServer} from 'node:http';
 import {createServer as tcpServer} from 'node:net';
 import {once} from 'node:events';
-import {mkdir,readdir,readFile,writeFile,copyFile,cp,access,unlink,realpath,symlink} from 'node:fs/promises';
+import {mkdir,readdir,readFile,writeFile,copyFile,cp,access,unlink,realpath,symlink,rm} from 'node:fs/promises';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 
@@ -25,6 +25,7 @@ async function port(preferred=0){const probe=tcpServer().listen(preferred,'127.0
 // Use a real multi-connection PostgreSQL cluster for the HTTP audit.
 const pgBin=process.env.FLOW_PG_BIN||join(folder,'pg-tools/node_modules/@embedded-postgres/windows-x64/native/bin');
 const cluster=join(process.env.FLOW_AUDIT_CACHE||folder,'pg-'+randomUUID());
+const clusterOwner=randomUUID();
 let pgPort,pgPassword,started=false;
 async function pgTool(name,args){
   if(name==='pg_ctl'){
@@ -43,6 +44,7 @@ async function database(){
     await writeFile(passwordFile,pgPassword+'\n',{mode:0o600,flag:'wx'});
     try{await pgTool('initdb',['-D',cluster,'-U','sample','--auth=scram-sha-256','--pwfile='+passwordFile,'-E','UTF8','--locale=C','--no-sync']);}
     finally{await unlink(passwordFile);}
+    await writeFile(join(cluster,'.flow-audit-owner'),clusterOwner,{flag:'wx'});
     await pgTool('pg_ctl',['-D',cluster,'-o','-h 127.0.0.1 -p '+pgPort+' -c shared_buffers=16MB -c max_connections=40','-l',join(cluster,'audit.log'),'-w','start']);
     started=true;
   }
@@ -78,7 +80,19 @@ async function cleanup(){
   if(storage)await new Promise(resolve=>storage.close(resolve));
   for(const socket of sockets)await socket.stop();
   for(const db of databases)await db.close();
-  if(started)await pgTool('pg_ctl',['-D',cluster,'-m','fast','-w','stop']);
+  if(started){
+    await pgTool('pg_ctl',['-D',cluster,'-m','fast','-w','stop']);
+    if(!keep){
+      const parent=await realpath(dirname(cluster)),target=await realpath(cluster);
+      assert.ok(target.startsWith(parent+(process.platform==='win32'?'\\':'/')),'Disposable cluster must remain inside its configured audit cache.');
+      assert.equal(await readFile(join(target,'.flow-audit-owner'),'utf8'),clusterOwner);
+      let live=false;try{await access(join(target,'postmaster.pid'));live=true;}catch{}
+      assert.equal(live,false,'An active database must never be removed.');
+      const logs=join(folder,'retired-test-clusters');await mkdir(logs,{recursive:true});
+      await copyFile(join(target,'audit.log'),join(logs,clusterOwner+'.log'));
+      await rm(target,{recursive:true});
+    }
+  }
 }
 function formAction(html,values){const action=html.match(/name="(\$ACTION_ID_[^"]+)"/);assert.ok(action,'Expected a rendered native consent form');const form=new FormData();for(const [key,value] of Object.entries({...values,[action[1]]:''}))form.set(key,value);return form;}
 if(process.argv.includes('--test-build')){
@@ -91,6 +105,34 @@ if(process.argv.includes('--test-build')){
       assert.equal(code,0);
       assert.equal((await pg.db.query('SELECT * FROM flow_migrations')).rowCount,migrationCount);
     }
+  }finally{await cleanup();}
+}else if(process.argv.includes('--test-background-wake')){
+  try{
+    const pg=await database(),flowPort=await port(),origin='http://127.0.0.1:'+flowPort;
+    const migrated=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:pg.url}});
+    assert.equal(await migrated.done,0,migrated.auditLog);
+    const job=randomUUID(),task=randomUUID(),proof={provider:'javtrailers',referenceCode:'WAKE-001',sourceUrl:'https://javtrailers.com/video/startup00001',fetchedAt:new Date().toISOString()};
+    await pg.db.query("INSERT INTO flow_operator VALUES(1,'fixture','fixture-hash','fixture-salt')");
+    await pg.db.query("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.test','sample','Sample','unused',0)");
+    await pg.db.query("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Panel','https://panel.test',$1,'admin')",[randomUUID()]);
+    await pg.db.query("INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,status,stage,available_at,created_at,updated_at) VALUES($1,$2,$3,$1,'https://jable.tv/videos/startup-fixture/','highest','Source','WAKE-001','panel','queued','queued',0,0,0)",[job,randomUUID(),randomUUID()]);
+    await pg.db.query("INSERT INTO metadata_tasks(id,job_id,status,require_review,created_at) VALUES($1,$2,'review',1,0)",[task,job]);
+    await pg.db.query("INSERT INTO metadata_candidates(id,job_id,provider,reference_code,data,provenance,created_at) VALUES($1,$2,'javtrailers','WAKE-001',$3,$4,1)",[randomUUID(),job,JSON.stringify({patch:{referenceCode:'WAKE-001',title:'Verified startup title'},projectData:{presentation:{language:'en',formatVersion:7}}}),JSON.stringify({referenceCode:proof,title:proof})]);
+    const server=processRun('flow-startup',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,NODE_ENV:'production',DATABASE_URL:pg.url,PUBLIC_ORIGIN:origin,SETUP_KEY:secret(),ENCRYPTION_KEY:randomBytes(32).toString('hex'),ALLOW_LOOPBACK:'true',GITHUB_CLIENT_ID:'',GITHUB_CLIENT_SECRET:'',NILEFRAME_DASHBOARD_URL:''}});
+    const deadline=Date.now()+90000;let version=0;
+    while(Date.now()<deadline){
+      if(server.exitCode!==null&&server.exitCode!==undefined)throw Error(server.auditLog);
+      version=Number((await pg.db.query('SELECT metadata_version FROM jobs WHERE id=$1',[job])).rows[0].metadata_version);
+      if(version===1)break;
+      await new Promise(resolve=>setTimeout(resolve,500));
+    }
+    assert.equal(version,1,server.auditLog);
+    assert.equal((await pg.db.query('SELECT status FROM metadata_tasks WHERE id=$1',[task])).rows[0].status,'approved');
+    assert.equal((await pg.db.query('SELECT count(*)::int n FROM dispatches')).rows[0].n,0,'No configured accounts means no runner dispatch.');
+    console.log('PASS Compiled startup promoted exact saved metadata without any HTTP request, browser, or operator session.');
+    assert.equal((await fetch(origin+'/api/jobs')).status,401,'Background work must not weaken API login protection.');
+    assert.equal((await fetch(origin+'/api/health')).status,200);
+    console.log('PASS Runtime API remains protected and healthy after the startup wake.');
   }finally{await cleanup();}
 }else if(['--test-library-videos-ui','--test-reset-ui','--test-site-browser','--test-metadata-ui','--test-console-ui','--test-group-mappings-ui','--test-panel-access-ui','--test-browse-runner-ui','--test-auth-recovery-ui'].some(flag=>process.argv.includes(flag))){
   try{
@@ -400,11 +442,16 @@ if(process.argv.includes('--test-build')){
   const python=resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe');
   async function runWorker(){
     const file=join(root,'workers/flow-worker.py');
+    const downloadDirectory=join(process.env.FLOW_AUDIT_CACHE||folder,'sample-downloads');
+    await mkdir(downloadDirectory,{recursive:true});
+    const disk=await (await import('node:fs/promises')).statfs(downloadDirectory);
+    assert.ok(disk.bavail*disk.bsize>=1024**3,'The isolated worker requires 1 GiB free scratch space.');
     // This host's WMI can stall Python platform.uname during dependency import.
     // Supply OS fixture metadata only inside the isolated Windows sample run.
     const args=process.platform==='win32'?['-X','utf8','-c',
       "import os,platform,runpy,sys; platform._uname_cache=platform.uname_result('Windows','offline-test','','',os.environ.get('PROCESSOR_ARCHITECTURE','AMD64')); runpy.run_path(sys.argv.pop(1),run_name='__main__')",file,'--once']:['-X','utf8',file,'--once'];
-    const worker=processRun('download-worker',python,args,{cwd:root,env:{...process.env,FLOW_URL:flowOrigin,FLOW_WORKER_TOKEN:workerToken,FLOW_SAMPLE_MODE:'1',FLOW_DOWNLOAD_DIR:join(process.env.FLOW_AUDIT_CACHE||folder,'sample-downloads'),FLOW_MAX_SECONDS:'120'}});assert.equal(await worker.done,0,worker.auditLog);return worker.auditLog;
+    const worker=processRun('download-worker',python,args,{cwd:root,env:{...process.env,FLOW_URL:flowOrigin,FLOW_WORKER_TOKEN:workerToken,FLOW_SAMPLE_MODE:'1',FLOW_DOWNLOAD_DIR:downloadDirectory,FLOW_MAX_SECONDS:'120'}});
+    const code=await worker.done;await writeFile(join(folder,'latest-http-worker.log'),worker.auditLog);assert.equal(code,0,worker.auditLog);return worker.auditLog;
   }
   await scenario('Actual worker file transfer and authoritative registration',async()=>{
     await runWorker();const trace=await expect(await flowCall('/jobs/'+job.id),200);assert.ok(trace.job.media_id,JSON.stringify(trace));
