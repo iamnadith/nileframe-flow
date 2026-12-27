@@ -3136,15 +3136,30 @@ class Worker:
                 if stopped.status != 409:
                     raise
 
+def identity_request(url, token=None, data=None, *, expected_origin=None):
+    """Retry only transient identity-service failures; never replay authorization errors."""
+    for attempt in range(3):
+        try:
+            return json_request(url, token, data, expected_origin=expected_origin)
+        except (OSError, urllib.error.URLError, RemoteError) as error:
+            retryable = isinstance(error, (OSError, urllib.error.URLError)) or (
+                isinstance(error, RemoteError) and (error.status in {408, 429} or error.status >= 500)
+            )
+            if not retryable or attempt == 2:
+                raise
+            print('Runner identity request temporarily unavailable; retrying.', file=sys.stderr, flush=True)
+            time.sleep(1 << attempt)
+
+
 def runtime_token(origin, account_id):
     if os.environ.get('FLOW_WORKER_TOKEN'):
         return os.environ['FLOW_WORKER_TOKEN']
     audience = urllib.parse.quote(origin, safe='')
     _phase.set('requesting the GitHub runner identity')
-    oidc = json_request(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + audience,
-                        os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN'])['value']
+    oidc = identity_request(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + audience,
+                            os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN'])['value']
     _phase.set('exchanging the GitHub identity with Flow')
-    result = json_request(origin + '/api/worker/exchange', data={'accountId': account_id, 'assertion': oidc}, expected_origin=origin)
+    result = identity_request(origin + '/api/worker/exchange', data={'accountId': account_id, 'assertion': oidc}, expected_origin=origin)
     if result.get('scheduled'):
         raise SystemExit(0)
     return result['token']

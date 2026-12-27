@@ -1503,6 +1503,68 @@ class FiniteLifecycle(unittest.TestCase):
 class ProbeDiagnostics(unittest.TestCase):
     secret = 'NEVER_LOG_THIS_CREDENTIAL'
 
+    def test_identity_exchange_retries_only_transient_network_and_server_failures(self):
+        with TemporaryDirectory() as root:
+            environment = self.environment(root)
+            calls = []
+            def request(url, token=None, data=None, **kwargs):
+                calls.append((url, token, data, kwargs))
+                if 'github.example.test' in url:
+                    if sum('github.example.test' in item[0] for item in calls) == 1:
+                        raise TimeoutError('private timeout')
+                    return {'value': self.secret}
+                if sum('github.example.test' not in item[0] for item in calls) == 1:
+                    raise runner.RemoteError(503, 'private', self.secret)
+                return {'token': 'worker-session-token'}
+
+            with patch.dict(os.environ, environment, clear=True), patch.object(runner, 'json_request', side_effect=request), \
+                    patch.object(runner.time, 'sleep') as wait, redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(runner.runtime_token('https://flow.example.test', 'fixture-account'), 'worker-session-token')
+
+            self.assertEqual(len(calls), 4)
+            self.assertEqual([call.args[0] for call in wait.call_args_list], [1, 1])
+            exchange = [item for item in calls if 'github.example.test' not in item[0]]
+            self.assertEqual(exchange[0][2], exchange[1][2])
+            self.assertEqual(exchange[0][2]['assertion'], self.secret)
+            self.assertTrue(all(item[3].get('expected_origin') == 'https://flow.example.test' for item in exchange))
+            self.assertNotIn(self.secret, errors.getvalue())
+            self.assertNotIn('https://', errors.getvalue())
+
+    def test_identity_exchange_does_not_retry_authorization_failures(self):
+        with TemporaryDirectory() as root:
+            calls = []
+            def request(url, *_args, **_kwargs):
+                calls.append(url)
+                if 'github.example.test' in url:
+                    return {'value': self.secret}
+                raise runner.RemoteError(403, 'private', self.secret, flow=True)
+
+            with patch.dict(os.environ, self.environment(root), clear=True), patch.object(runner, 'json_request', side_effect=request), \
+                    patch.object(runner.time, 'sleep') as wait, redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(runner.RemoteError):
+                    runner.runtime_token('https://flow.example.test', 'fixture-account')
+
+            self.assertEqual(len(calls), 2)
+            wait.assert_not_called()
+            self.assertNotIn(self.secret, errors.getvalue())
+
+    def test_identity_exchange_retries_are_bounded(self):
+        with TemporaryDirectory() as root:
+            calls = []
+            def request(url, *_args, **_kwargs):
+                calls.append(url)
+                if 'github.example.test' in url:
+                    return {'value': self.secret}
+                raise TimeoutError('private timeout')
+
+            with patch.dict(os.environ, self.environment(root), clear=True), patch.object(runner, 'json_request', side_effect=request), \
+                    patch.object(runner.time, 'sleep') as wait:
+                with self.assertRaises(TimeoutError):
+                    runner.runtime_token('https://flow.example.test', 'fixture-account')
+
+            self.assertEqual(len(calls), 4)
+            self.assertEqual([call.args[0] for call in wait.call_args_list], [1, 2])
+
     def test_startup_read_recovers_from_transient_failures_without_replaying_mutations(self):
         with TemporaryDirectory() as root:
             worker=runner.Worker('https://flow.example.test',self.secret,root,max_seconds=300)
