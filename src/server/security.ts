@@ -4,6 +4,13 @@ import type { Env } from './types';
 export const now = () => Math.floor(Date.now()/1000);
 export const random = () => { const bytes = crypto.getRandomValues(new Uint8Array(32)); return btoa(String.fromCharCode(...bytes)).replaceAll('+','-').replaceAll('/','_').replaceAll('=',''); };
 export const digest = async (value: string) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value))),b=>b.toString(16).padStart(2,'0')).join('');
+export async function stableToken(env:Env,purpose:string,subject:string){
+  if(!/^[a-f0-9]{64}$/i.test(env.ENCRYPTION_KEY??''))throw new HTTPException(503,{message:'ENCRYPTION_KEY must contain exactly 64 hexadecimal characters on the server.'});
+  const secret=Uint8Array.from(env.ENCRYPTION_KEY.match(/../g)!,value=>parseInt(value,16));
+  const key=await crypto.subtle.importKey('raw',secret,{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const signature=new Uint8Array(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(purpose+'\0'+subject)));
+  return btoa(String.fromCharCode(...signature)).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+}
 const b64 = (value: Uint8Array) => btoa(String.fromCharCode(...value));
 const bytes = (value: string) => Uint8Array.from(atob(value),c=>c.charCodeAt(0));
 async function key(env: Env) {

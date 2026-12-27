@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { z } from 'zod';
-import { boundedJson, digest, now, random } from './security';
+import { boundedJson, digest, now, stableToken } from './security';
 import type { ContextEnv, Env } from './types';
 import {provision} from './github-provisioning';
 
@@ -77,7 +77,12 @@ export async function exchangeRunner(env:Env,raw:unknown){
     .bind(String(payload.run_id),now(),match.id,account.id,String(payload.run_id),account.repository_id,match.slot,String(payload.sha)).first<{id:string;purpose:'browse'|'transfer';runner_slots:number}>();
   if(!confirmed||!['queued','requested','waiting','pending','in_progress'].includes(run.status)||run.run_attempt!==1)
     throw new HTTPException(403,{message:'Only a current Flow dispatch can claim work.'});
-  const token=random();
+  // A runner may retry this POST after the server issued its response but the
+  // network lost it. Derive the same credential for this verified run and
+  // upsert only that exact account/run/purpose tuple, so the retry is safe.
+  const token=await stableToken(env,'nileframe-flow-worker-credential-v1',JSON.stringify([
+    env.PUBLIC_ORIGIN,account.id,account.repository_id,String(payload.run_id),run.run_attempt,confirmed.purpose
+  ]));
   const [,issued]=await env.DB.batch([
     env.DB.prepare('SELECT id FROM pool_lock WHERE id=1 FOR UPDATE'),
     env.DB.prepare(`WITH active AS (
@@ -89,7 +94,10 @@ export async function exchangeRunner(env:Env,raw:unknown){
       AND capacity_protocol=1 AND runner_slots>=? AND ? BETWEEN 1 AND runner_slots
       AND EXISTS(SELECT 1 FROM dispatches d WHERE d.id=? AND d.account_id=accounts.id AND d.state='observed' AND d.admission_sha=? AND d.runner_slots<=accounts.runner_slots)
       AND (workflow_sha=? OR EXISTS(SELECT 1 FROM worker_workflows h WHERE h.account_id=accounts.id AND h.sha=? AND h.repository_id=accounts.repository_id AND h.capacity_protocol=1 AND h.runner_slots<=accounts.runner_slots AND h.expires_at>?))
-      AND (SELECT count(*) FROM active WHERE account_id=?)<max_workers`)
+      AND (SELECT count(*) FROM active WHERE account_id=?)<max_workers
+    ON CONFLICT(hash) DO UPDATE SET expires_at=excluded.expires_at,last_seen=excluded.last_seen,last_activity=excluded.last_activity
+      WHERE worker_credentials.account_id=excluded.account_id AND worker_credentials.run_id=excluded.run_id
+        AND worker_credentials.purpose=excluded.purpose`)
       .bind(now(),String(payload.run_id),await digest(token),now()+21600,String(payload.run_id),confirmed.purpose,0,0,account.id,confirmed.runner_slots,match!.slot,confirmed.id,String(payload.sha),String(payload.sha),String(payload.sha),now(),account.id)
   ]);
   if(!issued.meta.changes)throw new HTTPException(409,{message:'Worker capacity changed.'});

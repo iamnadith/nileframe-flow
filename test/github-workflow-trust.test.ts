@@ -51,6 +51,11 @@ test('queued original runners retain bounded verified-commit trust after a sync'
     await reset();const result=await exchange();assert.ok('token' in result&&result.token);assert.equal(await db.prepare('SELECT workflow_sha FROM accounts WHERE id=?').bind(id).first('workflow_sha'),current);
     assert.equal(await db.prepare('SELECT run_id FROM dispatches WHERE id=?').bind(dispatch).first('run_id'),'100');
   });
+  await t.test('a retried exchange returns the same credential without creating a second row',async()=>{
+    await reset();const first=await exchange(),second=await exchange();assert.ok('token' in first&&'token' in second);
+    assert.equal(second.token,first.token);
+    assert.equal(await db.prepare('SELECT count(*)::int n FROM worker_credentials').first<number>('n'),1);
+  });
   await t.test('current verified pin works without historical allowance',async()=>{await reset();claims.sha=current;claims.workflow_sha=current;run.head_sha=current;await db.prepare('UPDATE dispatches SET admission_sha=?').bind(current).run();await db.prepare('DELETE FROM worker_workflows').run();assert.ok('token' in await exchange());});
   await t.test('a protocol fence raised during GitHub verification cannot issue credentials',async()=>{await reset();beforeRun=async()=>{await db.prepare('UPDATE accounts SET capacity_protocol=0 WHERE id=?').bind(id).run();};await denied();});
   await t.test('a reduced admission budget during verification cannot borrow the earlier budget',async()=>{await reset();beforeRun=async()=>{await db.prepare('UPDATE accounts SET runner_slots=4 WHERE id=?').bind(id).run();};await denied();});
