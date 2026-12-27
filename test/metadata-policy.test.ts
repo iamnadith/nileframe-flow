@@ -10,7 +10,7 @@ test('matching and review metadata never schedules another provider lookup',()=>
 });
 test('temporary provider failures have a finite delayed retry budget',()=>{
  assert.equal(metadataRetryLimit,3);
- for(const error of ['TimeoutError','URLError','Provider request failed (HTTP 503).','Provider request failed (HTTP 429).']){
+ for(const error of ['TimeoutError','URLError','Provider request failed (HTTP 503).','Provider request failed (HTTP 429).','source_timeout','source_http_503','source_connection_failed']){
   assert.equal(metadataRetryAt(1,false,false,[{error}],100),700);
   assert.equal(metadataRetryAt(2,false,false,[{error}],100),1900);
   assert.equal(metadataRetryAt(3,false,false,[{error}],100),0);

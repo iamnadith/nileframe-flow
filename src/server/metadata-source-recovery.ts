@@ -1,6 +1,31 @@
 import {metadataContentIdentity} from './metadata-content-identity';
 import {now} from './security';
 import type {Env} from './types';
+import {sourceMetadataUrlSql} from './metadata-source';
+
+// Repair the failed first lookup caused by the former JAV-only router. No
+// candidate, authored field, active claim, paused work or spent budget revives.
+// The old failure marker is consumed once; ordinary provider failures do not
+// enter this path. Claim capability fencing prevents older runners taking it.
+export async function resumeInitialSourceMetadata(env:Env){
+  const error=JSON.stringify([{provider:'source-identifier',error:'No unambiguous release identity could be established. Check the source and reference code.'}]);
+  return env.DB.prepare(`WITH recovered AS (
+    UPDATE metadata_tasks SET status='queued',error=NULL,next_retry_at=0,account_id=NULL,run_id=NULL
+    WHERE id IN (SELECT t.id FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
+      WHERE t.status='lookup_failed' AND t.provider_scope IS NULL AND t.error=?
+      AND t.attempts<3 AND t.claim_hash IS NULL AND t.lease_until IS NULL
+      AND j.panel_deleted_at=0 AND j.metadata_version=0
+      AND j.status NOT IN ('paused','pause_requested','cancelled','cancel_requested')
+      AND coalesce(j.metadata::jsonb->'patch','{}'::jsonb)='{}'::jsonb
+      AND NOT EXISTS(SELECT 1 FROM metadata_candidates c WHERE c.job_id=j.id)
+      AND NOT EXISTS(SELECT 1 FROM events e WHERE e.dedupe='source-routing-v1:'||t.id)
+      AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)
+      AND (${sourceMetadataUrlSql}) ORDER BY t.created_at,t.id LIMIT 50 FOR UPDATE OF t SKIP LOCKED)
+    RETURNING id,job_id,attempts
+  ) INSERT INTO events(job_id,kind,data,dedupe,created_at)
+    SELECT job_id,'metadata_source_routing_recovered',jsonb_build_object('taskId',id,'attempts',attempts,'previousError',?::text,'routingVersion',1)::text,
+      'source-routing-v1:'||id,? FROM recovered ON CONFLICT(dedupe) DO NOTHING`).bind(error,error,now()).run();
+}
 
 // Continue only a recent explicit request interrupted before candidate creation
 // on the old runner. Keep the same task, timestamp and spent attempt budget.

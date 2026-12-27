@@ -17,6 +17,7 @@ import {mappedGroups,assertGroupMapping} from './panel-groups';
 import {automaticFields,editorialPatch,metadataCandidate as candidate,metadataProvenance as provenance,verifiedCandidate,preserveVerifiedEnglish,mergeAutomaticMetadata,englishSupplement} from './metadata-auto-policy';
 export {editorialPatch} from './metadata-auto-policy';
 import {metadataRetryAt,metadataRetryLimit} from './metadata-policy';
+import {sourceMetadataUrlSql,supportsSourceMetadata} from './metadata-source';
 
 const normalized=normalizeReferenceCode;
 export const metadataRoutes=new Hono<ContextEnv>();
@@ -60,7 +61,7 @@ metadataRoutes.post('/jobs/:id/metadata/approve',async c=>{
   const appliedMetadata=JSON.stringify({requestId:crypto.randomUUID(),patch:input.patch,provenance:input.provenance,projectData:input.projectData});
   const applied=await c.env.DB.batch([
     c.env.DB.prepare('SELECT id FROM metadata_tasks WHERE job_id=? FOR UPDATE').bind(job.id),
-    c.env.DB.prepare("UPDATE jobs SET metadata=?,metadata_version=metadata_version+1,metadata_status='approved',status=CASE WHEN status='failed' AND error='panel_approval_required' THEN 'blocked' WHEN status IN ('completed','failed') THEN 'queued' ELSE status END,attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,updated_at=?,available_at=? WHERE id=? AND metadata_version=? AND reference_code=?")
+    c.env.DB.prepare("UPDATE jobs SET metadata=?,metadata_version=metadata_version+1,metadata_status='approved',status=CASE WHEN status='failed' AND error='panel_approval_required' THEN 'blocked' WHEN status IN ('completed','failed') AND media_id IS NOT NULL THEN 'queued' ELSE status END,attempts=CASE WHEN status IN ('completed','failed') AND media_id IS NOT NULL THEN 0 ELSE attempts END,updated_at=?,available_at=? WHERE id=? AND metadata_version=? AND reference_code=?")
     .bind(appliedMetadata,now(),now(),job.id,input.expectedVersion??job.metadata_version,job.reference_code),
     c.env.DB.prepare("UPDATE metadata_tasks SET require_review=0,status=CASE WHEN provider_scope IS NULL THEN 'approved' ELSE 'scoped_approved' END,claim_hash=NULL,lease_until=NULL WHERE job_id=? AND (require_review=1 OR status IN ('review','scoped_review')) AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=?)").bind(job.id,job.id,appliedMetadata)]);
   const changed=applied[1];
@@ -76,6 +77,7 @@ workerTasks.post('/metadata/claim',async c=>{
   const task=await c.env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN provider_scope IS NULL THEN 'running' ELSE 'scoped_running' END,claim_hash=?,account_id=?,lease_until=?,attempts=attempts+1,run_id=?
     WHERE id=(SELECT t.id FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE j.panel_deleted_at=0 AND t.attempts<${metadataRetryLimit} AND t.next_retry_at<=? AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested'))
       AND ((t.provider_scope IS DISTINCT FROM 'avdanyu' AND t.provider_scope IS DISTINCT FROM 'release-cohort') OR (t.require_review=0 AND j.status='completed' AND j.metadata_status IN ('synced','partial') AND j.metadata_version=j.metadata_synced_version AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed') AND j.metadata::jsonb->>'automatic'='true' AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)))
+      AND ${supportsSourceMetadata(c.req.header(metadataScopeHeader))?'true':`NOT (${sourceMetadataUrlSql})`}
       AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))} ORDER BY t.created_at LIMIT 1 FOR UPDATE OF t SKIP LOCKED) RETURNING *`)
     .bind(await digest(token),c.get('account'),now()+240,c.get('workerRun'),now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now())).first<{id:string;job_id:string;provider_scope:string|null;cohort_snapshot:string|null}>();
   if(!task)return c.json({task:null});
@@ -151,7 +153,7 @@ workerTasks.post('/metadata/:id/result',async c=>{
   const route=sourceReferenceCode(task.source_url);
   const identityConflict=accepted.some(cohortIdentityConflict)||!!route&&route!==normalized(task.reference_code);
   let reviewRequired=identityConflict;
-  let exact=!identityConflict&&(automatic||task.require_review===0)&&usable&&verifiedCandidate(usable.value,task.reference_code)?usable:null;
+  let exact=!identityConflict&&(automatic||task.require_review===0)&&usable&&verifiedCandidate(usable.value,task.reference_code,task.source_url)?usable:null;
   if(exact&&automatic){
     const merged=repair?mergeCohortRepair(exact.value,task.metadata):mergeAutomaticMetadata(exact.value,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'||task.provider_scope==='saved-text'||task.provider_scope==='avdanyu'});
     if(repair&&!merged)reviewRequired=true;
@@ -163,8 +165,8 @@ workerTasks.post('/metadata/:id/result',async c=>{
   if(exact){
     approvalIndex=statements.length;
     statements.push(c.env.DB.prepare(`UPDATE jobs SET metadata=?,metadata_version=metadata_version+1,metadata_status='approved',cohort_repair_audit=CASE WHEN ?=1 THEN coalesce(cohort_repair_audit,?) ELSE cohort_repair_audit END,
-      status=CASE WHEN status='failed' AND error='panel_approval_required' THEN 'blocked' WHEN status IN ('completed','failed') THEN 'queued' ELSE status END,
-      attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,updated_at=?,available_at=?
+      status=CASE WHEN status='failed' AND error='panel_approval_required' THEN 'blocked' WHEN status IN ('completed','failed') AND media_id IS NOT NULL THEN 'queued' ELSE status END,
+      attempts=CASE WHEN status IN ('completed','failed') AND media_id IS NOT NULL THEN 0 ELSE attempts END,updated_at=?,available_at=?
       WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) AND reference_code=? AND metadata_version=? AND metadata=?
       AND panel_deleted_at=0 AND status NOT IN ('cancelled','cancel_requested')
       AND (?<>1 OR avdanyu_lookup_hash IS NOT DISTINCT FROM ?)

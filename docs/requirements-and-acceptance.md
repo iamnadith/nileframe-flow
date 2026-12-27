@@ -286,3 +286,8 @@ The expanded active delivery scope is in `current-goal.md`. New local changes ad
 ### JOSPorn rendered-page correction - 2026-12-28
 
 The prior check stopped on the initial loading page. Waiting for ordinary rendered category navigation succeeds and produced 63 categories. A new standard Playwright adapter now supports slugged JOSPorn video URLs, category/feed pagination and source quality links; local source checks returned 29 first-page rows, 25 second-page rows, 25 rows for a selected category, and an HTTP200 video/mp4 HEAD response at 720p. Browser runtime preparation applies to confirmed work on reusable runners; empty probes skip it. HQPorner was separately checked with ordinary Chrome, main/www/mobile endpoints and the user's local reference API, all still denied or unrendered; its adapter remains unavailable. No full hosted transfer receipt is claimed from these source checks.
+
+
+### Exact failed-transfer/source-metadata follow-up - 2026-12-28
+
+See the matching dated section in `current-goal.md` for the four read-only production job states, local source-byte checks, implementation boundaries and remaining hosted-transfer gates. This release adds safe source diagnostics, source-page metadata verification and first-lookup recovery, preserves exhausted file retries, and passed 152 worker, 37 metadata-automation, 8 progress/identity and 6 source/retry tests plus the production build. The earlier console UI watcher-dialog timeout remains an open broader audit result. No complete hosted transfer is inferred from these local checks.

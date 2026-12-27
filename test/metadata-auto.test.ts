@@ -5,7 +5,7 @@ import {Hono} from 'hono';
 import {connect,database} from '../src/server/database';
 import {workerTasks,metadataRoutes} from '../src/server/tasks';
 import {reconcileAutomaticMetadata} from '../src/server/metadata-auto';
-import {resumeInterruptedRefreshes} from '../src/server/metadata-source-recovery';
+import {resumeInterruptedRefreshes,resumeInitialSourceMetadata} from '../src/server/metadata-source-recovery';
 import {mergeAutomaticMetadata,metadataCandidate,englishSupplement,verifiedCandidate,deferUnlinkedSupplementalCast} from '../src/server/metadata-auto-policy';
 import {applyManualPerformerName} from '../src/server/metadata-performer-name';
 import {digest,now} from '../src/server/security';
@@ -235,6 +235,49 @@ test('automatic metadata promotion uses current exact verified candidates with i
     assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE id=?').bind(f.taskId).first('status'),'scoped_approved');
     const current=await api.request('/jobs/'+f.id+'/metadata',{},env);assert.equal((await current.json()).task.status,'approved');
     assert.deepEqual(await reconcileAutomaticMetadata(env),{reviewed:0,approved:0});
+  });
+  await t.test('wrong-router initial failures recover once and only source-capable workers can claim them',async()=>{
+    const f=await fixture(),error=JSON.stringify([{provider:'source-identifier',error:'No unambiguous release identity could be established. Check the source and reference code.'}]);
+    await db.prepare("UPDATE jobs SET source_url='https://rexporn.pro/watch/123',reference_code='',media_id=NULL,status='failed',stage='downloading',attempts=5,error='source_download_failed' WHERE id=?").bind(f.id).run();
+    await db.prepare("UPDATE metadata_tasks SET status='lookup_failed',error=?,attempts=1,claim_hash=NULL,lease_until=NULL WHERE id=?").bind(error,f.taskId).run();
+    await resumeInitialSourceMetadata(env);await resumeInitialSourceMetadata(env);
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE id=?').bind(f.taskId).first('status'),'queued');
+    assert.equal(await db.prepare('SELECT attempts FROM metadata_tasks WHERE id=?').bind(f.taskId).first('attempts'),1);
+    assert.equal(await db.prepare("SELECT count(*)::int AS n FROM events WHERE job_id=? AND kind='metadata_source_routing_recovered'").bind(f.id).first('n'),1);
+    const claim=async(capability:string)=>{const response=await api.request('/metadata/claim',{method:'POST',headers:{'Content-Type':'application/json','X-Flow-Metadata-Scopes':capability},body:'{}'},env);assert.equal(response.status,200);return response.json();};
+    assert.equal((await claim('jav321,saved-text')).task,null);
+    assert.equal((await claim('jav321,saved-text,source-page')).task.jobId,f.id);
+    assert.equal(await db.prepare('SELECT attempts FROM jobs WHERE id=?').bind(f.id).first('attempts'),5);
+    await db.prepare("UPDATE metadata_tasks SET status='lookup_failed',error=?,claim_hash=NULL,lease_until=NULL WHERE id=?").bind(error,f.taskId).run();
+    await resumeInitialSourceMetadata(env);
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE id=?').bind(f.taskId).first('status'),'lookup_failed','Recovery is once per original task even if an old error reappears.');
+    for(const guard of ['paused','cancelled','deleted','budget','optout']){
+      const skipped=await fixture();
+      await db.prepare("UPDATE jobs SET source_url='https://rexporn.pro/watch/125',reference_code='' WHERE id=?").bind(skipped.id).run();
+      await db.prepare("UPDATE metadata_tasks SET status='lookup_failed',error=?,attempts=1,claim_hash=NULL,lease_until=NULL WHERE id=?").bind(error,skipped.taskId).run();
+      if(guard==='paused'||guard==='cancelled')await db.prepare('UPDATE jobs SET status=? WHERE id=?').bind(guard,skipped.id).run();
+      if(guard==='deleted')await db.prepare('UPDATE jobs SET panel_deleted_at=1 WHERE id=?').bind(skipped.id).run();
+      if(guard==='budget')await db.prepare('UPDATE metadata_tasks SET attempts=3 WHERE id=?').bind(skipped.taskId).run();
+      if(guard==='optout')await db.prepare('UPDATE metadata_preferences SET auto_fetch_new=0 WHERE id=1').run();
+      await resumeInitialSourceMetadata(env);
+      assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE id=?').bind(skipped.taskId).first('status'),'lookup_failed',guard);
+    }
+    const authored=await fixture({patch:{title:'Manual title'}});
+    await db.prepare("UPDATE jobs SET source_url='https://rexporn.pro/watch/124' WHERE id=?").bind(authored.id).run();
+    await db.prepare("UPDATE metadata_tasks SET status='lookup_failed',error=?,attempts=1,claim_hash=NULL,lease_until=NULL WHERE id=?").bind(error,authored.taskId).run();
+    await resumeInitialSourceMetadata(env);
+    assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE id=?').bind(authored.taskId).first('status'),'lookup_failed');
+  });
+  await t.test('reference-less source metadata approves exact fields without retrying a failed download',async()=>{
+    const f=await fixture(),sourceUrl='https://www.fullporn.to/videos/123/example-title/';
+    await db.prepare("UPDATE jobs SET reference_code='',source_url=?,status='failed',stage='downloading',attempts=5,error='source_download_failed',media_id=NULL WHERE id=?").bind(sourceUrl,f.id).run();
+    const sourceProof={provider:'source-fullporn',referenceCode:'',sourceUrl,fetchedAt:new Date().toISOString()};
+    const value={provider:'source-fullporn',referenceCode:'',patch:{title:'Exact source title',performers:['First credit','Second credit']},provenance:{title:sourceProof,performers:sourceProof},projectData:{sourceIdentity:{provider:'source-fullporn',sourceUrl}}};
+    const response=await result(f,[value]);assert.equal(response.autoApproved,true);
+    const stored=await db.prepare('SELECT status,attempts,error,metadata,reference_code,media_id FROM jobs WHERE id=?').bind(f.id).first<{status:string;attempts:number;error:string;metadata:string;reference_code:string;media_id:string|null}>();
+    assert.ok(stored);assert.equal(stored.status,'failed');assert.equal(stored.attempts,5);assert.equal(stored.error,'source_download_failed');
+    assert.equal(stored.reference_code,'');assert.equal(stored.media_id,null);assert.deepEqual(JSON.parse(stored.metadata).patch.performers,['First credit','Second credit']);
+    assert.equal(await db.prepare("SELECT count(*)::int AS n FROM library_movies WHERE reference_code=''").first('n'),0);
   });
   await t.test('expanded provider warnings do not reject a matching verified result',async()=>{
     const f=await fixture(),errors=Array.from({length:11},(_,i)=>({provider:'provider-'+i,error:'Provider request failed (HTTP 403).'}));

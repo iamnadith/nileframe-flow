@@ -1816,6 +1816,71 @@ class CustomSourceAdapterContract(unittest.TestCase):
         from bs4 import BeautifulSoup
         return BeautifulSoup(markup, 'html.parser')
 
+    def test_source_failures_are_classified_without_leaking_signed_urls(self):
+        cases=[(ValueError('Provider default download control is unavailable'),'source_control_missing'),
+               (ValueError('Provider video transfer ended before completion'),'download_incomplete'),
+               (TimeoutError('https://cdn.example/file?secret=hidden'),'source_timeout'),
+               (ValueError('https://cdn.example/file?secret=hidden'),'source_download_failed'),
+               (urllib.error.HTTPError('https://cdn.example/?secret=hidden',403,'Forbidden',{},None),'source_http_403')]
+        for error,expected in cases:
+            self.assertEqual(runner.custom_download_failure(error),expected)
+
+    def test_source_display_font_decoding_is_explicit_not_a_name_guess(self):
+        self.assertEqual(runner.custom_display_text('Yhzv Enl','Tahoma_ROT13'),'Lumi Ray')
+        self.assertEqual(runner.custom_display_text('Yhzv Enl','Tahoma'),'Yhzv Enl')
+        self.assertEqual(runner.custom_display_text('Person One','Tahoma'),'Person One')
+
+    def test_source_metadata_uses_credited_detail_cast_not_recommended_videos(self):
+        soup=self.soup('''<h1>Actual video title</h1><div class="block-details">
+          <span class="description">An independent synopsis.</span>
+          <a href="/models/person-one/">Person One</a><a href="/models/person-two/">Person Two</a>
+          <a href="/models/person-one/">Person One</a><a href="/categories/drama/">Drama</a>
+          <a href="/categories/4k/">4K</a></div>
+          <section><a href="/models/unrelated/">Recommended Person</a></section>''')
+        url='https://www.fullporn.to/videos/123/example-title/'
+        value=runner.custom_source_metadata('FullPorn',url,detail_soup=soup)
+        self.assertEqual(value['referenceCode'],'')
+        self.assertEqual(value['patch']['performers'],['Person One','Person Two'])
+        self.assertEqual(value['patch']['semanticDescription'],'An independent synopsis.')
+        self.assertEqual(value['patch']['tags'],['Drama'])
+        self.assertEqual(value['projectData']['sourceIdentity']['sourceUrl'],url)
+        self.assertTrue(all(proof['sourceUrl']==url for proof in value['provenance'].values()))
+
+    def test_source_lookup_does_not_require_or_invent_a_jav_release(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            task={'id':'task','claimToken':'claim','sourceUrl':'https://rexporn.pro/watch/123','referenceCode':'','metadataVersion':0}
+            value={'provider':'source-rexporn','referenceCode':'','patch':{'title':'Actual title'},'provenance':{'title':{'referenceCode':''}},'projectData':{}}
+            sent=[]
+            worker.api=lambda path,data:sent.append((path,data))
+            with patch.object(runner,'custom_source_metadata',return_value=value),patch.object(runner,'public_html',side_effect=AssertionError('JAV lookup must not run')):
+                worker._lookup_metadata(task)
+            self.assertEqual(sent[0][0],'/metadata/task/result')
+            self.assertEqual(sent[0][1]['candidates'][0]['referenceCode'],'')
+            self.assertEqual(sent[0][1]['errors'],[])
+
+    def test_custom_download_preserves_control_plane_failures_and_stop(self):
+        import threading
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            worker.deadline=runner.time.monotonic()+500
+            worker.checkpoint=lambda *_args,**_kwargs:None
+            job={'id':'fixture','source_url':'https://rexporn.pro/watch/123','quality':'provider-default'}
+            error=runner.RemoteError(503,'database_connection_interrupted','Retry')
+            with patch.object(runner,'download_custom_media_source',side_effect=error),self.assertRaises(runner.RemoteError) as caught:
+                worker.download(job,Path(root),threading.Event())
+            self.assertIs(caught.exception,error)
+            with patch.object(runner,'download_custom_media_source',side_effect=runner.StopWork()),self.assertRaises(runner.StopWork):
+                worker.download(job,Path(root),threading.Event())
+            def stream_failure(*_args,**kwargs):
+                kwargs['on_resolved']()
+                raise urllib.error.HTTPError('https://cdn.example/?secret=hidden',403,'Forbidden',{},None)
+            with patch.object(runner,'download_custom_media_source',side_effect=stream_failure),self.assertRaises(runner.RemoteError) as caught:
+                worker.download(job,Path(root),threading.Event())
+            self.assertEqual(caught.exception.code,'source_http_403')
+            self.assertEqual(caught.exception.operation,'download_source')
+            self.assertNotIn('secret',str(caught.exception))
+
     def test_page_and_media_allowlists_reject_lookalike_hosts_and_ambiguous_paths(self):
         valid = {
             'JOSPorn': 'https://josporn.club/videos/123/',

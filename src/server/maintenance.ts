@@ -7,6 +7,7 @@ import {now} from './security';
 import type {Env} from './types';
 import {blockUnavailableConnections} from './connection-recovery';
 import {metadataRetryLimit} from './metadata-policy';
+import {resumeInitialSourceMetadata} from './metadata-source-recovery';
 
 export async function maintain(env: Env) {
   const scheduled=await env.DB.prepare('UPDATE pool_lock SET maintained_at=? WHERE id=1 AND maintained_at<=? RETURNING id').bind(now(),now()-30).first();
@@ -14,6 +15,7 @@ export async function maintain(env: Env) {
   await blockUnavailableConnections(env);
   // Only seed first lookups. Saved evidence can still be reconciled locally.
   await queueMissingInitialMetadata(env);
+  await resumeInitialSourceMetadata(env);
   await reconcileAutomaticMetadata(env,5);
   await recoverMetadataLanguageFlags(env,5);
   await recoverMetadataCastCredits(env,5);

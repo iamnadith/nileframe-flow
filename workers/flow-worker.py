@@ -5,6 +5,7 @@ No source-site credentials, signed URLs or access tokens are logged.
 """
 from __future__ import annotations
 import base64
+import codecs
 from contextvars import ContextVar
 import hashlib
 import http.client
@@ -2917,6 +2918,10 @@ def _playwright_provider_default(provider, page_url, *, cancel_check=None, deadl
             response = page.goto(page_url, wait_until='domcontentloaded', timeout=timeout)
             if response is None or not 200 <= response.status < 300:
                 raise ValueError('Provider detail page was not available')
+            try:
+                page.locator(config['button']).first.wait_for(state='visible', timeout=timeout)
+            except Exception:
+                pass
             title_text = page.title().casefold()
             try:
                 page_text = page.locator('body').inner_text(timeout=min(1000, timeout)).casefold()[:20000]
@@ -3001,6 +3006,122 @@ def _custom_detail(provider, page_url, *, cancel_check=None, deadline=None):
     return _custom_fetch_html(provider, page_url, kind='detail', cancel_check=cancel_check, deadline=deadline)
 
 
+def _custom_metadata_detail(provider, page_url, *, deadline=None):
+    soup = _custom_detail(provider, page_url, deadline=deadline)
+    # Some providers render credited labels with their ordinary page scripts.
+    # Read the rendered labels instead of persisting their encoded placeholders
+    # or guessing names from a URL. Restrict navigation to the same source.
+    pending = [node.get_text(' ', strip=True) for node in soup.select('#info_v .rtt')]
+    if not pending:
+        return soup
+    if not custom_playwright_available():
+        raise ValueError('Provider default download is not enabled on this runner')
+    from bs4 import BeautifulSoup
+    from playwright.sync_api import sync_playwright
+    config = CUSTOM_SOURCE_SITES[provider]
+    timeout = 12000 if deadline is None else min(12000, max(1, int((deadline-time.monotonic())*1000)))
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, timeout=timeout)
+        try:
+            context = browser.new_context()
+            def route(request):
+                parts = urllib.parse.urlsplit(request.request.url)
+                if (parts.scheme == 'https' and parts.hostname in config['hosts'] | config['script_hosts']
+                        and parts.port in (None,443) and not parts.username and not parts.password
+                        and request.request.resource_type not in {'media','image','font'}):
+                    request.continue_()
+                else:
+                    request.abort()
+            context.route('**/*', route)
+            page = context.new_page()
+            response = page.goto(page_url, wait_until='domcontentloaded', timeout=timeout)
+            if response is None or not 200 <= response.status < 300:
+                raise ValueError('Provider detail page was not available')
+            page.wait_for_function("() => { const rows=[...document.querySelectorAll('#info_v .rtt')]; return rows.length>0 && rows.every(row=>getComputedStyle(row).fontFamily==='Tahoma_ROT13'); }", timeout=timeout)
+            fonts = page.locator('#info_v .rtt').evaluate_all('(rows)=>rows.map(row=>getComputedStyle(row).fontFamily)')
+            custom_source_url(provider,page.url,kind='detail')
+            if page.url.rstrip('/') != page_url.rstrip('/'):
+                raise ValueError('Provider metadata page changed identity')
+            rendered = BeautifulSoup(page.content(),'html.parser')
+            labels = rendered.select('#info_v .rtt')
+            if len(labels)!=len(fonts): raise ValueError('Provider metadata labels changed')
+            for label,font in zip(labels,fonts):
+                for part in list(label.find_all(string=True)):
+                    part.replace_with(custom_display_text(str(part),font))
+            return rendered
+        finally:
+            browser.close()
+
+
+def custom_display_text(value,font):
+    # Decode only the explicit public display font used on these source labels.
+    return codecs.decode(value,'rot_13') if font=='Tahoma_ROT13' else value
+
+
+def custom_source_metadata(provider, page_url, *, detail_soup=None, deadline=None):
+    page_url = custom_source_url(provider,page_url,kind='detail')
+    soup = detail_soup if detail_soup is not None else _custom_metadata_detail(provider,page_url,deadline=deadline)
+    name = 'source-' + provider.lower()
+    proof = {'provider':name,'referenceCode':'','sourceUrl':page_url,
+             'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
+    patch, project = {}, {'sourceIdentity':{'provider':name,'sourceUrl':page_url}}
+    def text(value, limit):
+        return bounded_text(re.sub(r'\s+',' ',str(value or '')).strip(),limit)
+    def node_text(node):
+        return (node.get('content') or node.get_text(' ',strip=True)) if node else ''
+    def values(value):
+        items = value if isinstance(value,list) else [value] if value else []
+        return [item.get('name','') if isinstance(item,dict) else item for item in items]
+    def unique(items,limit=80):
+        found = {}
+        for item in items:
+            if not isinstance(item,str): continue
+            item=text(item,limit)
+            if item: found.setdefault(unicodedata.normalize('NFKC',item).casefold(),item)
+        return list(found.values())
+    records=[]
+    for node in soup.select('script[type="application/ld+json"]')[:16]:
+        try:
+            value=json.loads(node.string or node.get_text())
+            records.extend(value if isinstance(value,list) else value.get('@graph',[value]) if isinstance(value,dict) else [])
+        except (ValueError,TypeError): pass
+    record=next((row for row in records if isinstance(row,dict) and
+                 any(kind in {'Movie','VideoObject'} for kind in values(row.get('@type'))) and
+                 (not row.get('url') or row.get('url')==page_url)),{})
+    title=text(record.get('name') or node_text(soup.select_one('h1')) or
+               node_text(soup.select_one('meta[property="og:title"]')),255)
+    if title: patch['title']=title
+    description=text(record.get('description') or node_text(soup.select_one('[itemprop="description"]')) or
+                     node_text(soup.select_one('.block-details .description')),1000)
+    if description and description.casefold()!=title.casefold(): patch['semanticDescription']=description
+    cast=values(record.get('actor'))+values(record.get('actors'))
+    tags=values(record.get('genre'))
+    if provider=='FullPorn':
+        cast += [node.get_text(' ',strip=True) for node in soup.select('.block-details a[href*="/models/"]')]
+        tags += [node.get_text(' ',strip=True) for node in soup.select('.block-details a[href*="/categories/"]')]
+    elif provider=='RexPorn':
+        cast += [node.get_text(' ',strip=True) for node in soup.select('#info_v a[href*="/pornstar/"]') if not node.find_parent(class_='rtt')]
+        # Rendered labels retain the marker, so accept them only when this
+        # collector actually requested the ordinary rendered page.
+        if detail_soup is None:
+            cast += [node.get_text(' ',strip=True) for node in soup.select('#info_v .rtt a[href*="/pornstar/"]')]
+        tags += [node.get_text(' ',strip=True).lstrip('#') for node in soup.select('#info_v a[href*="/videos/"]')]
+    studio_values=values(record.get('productionCompany'))
+    if provider=='FullPorn': studio_values += [node.get_text(' ',strip=True) for node in soup.select('.block-details a[href*="/sites/"]')]
+    if provider=='RexPorn' and detail_soup is None: studio_values += [node.get_text(' ',strip=True) for node in soup.select('#info_v a[href*="/channel/"]')]
+    cast=unique(cast)
+    if cast and len(cast)<=128: patch['performers']=cast
+    tags=unique(tags)
+    tags=[tag for tag in tags if not non_content_tag_reason(tag)]
+    if tags: patch['tags']=tags[:24]
+    studios=unique(studio_values,255)
+    if len(studios)==1: patch['studio']=studios[0]
+    if not title: raise ValueError('Provider metadata page did not expose a video title')
+    project['missingFields']=[key for key in ['semanticDescription','performers','tags','studio'] if key not in patch]
+    return {'provider':name,'referenceCode':'','patch':patch,
+            'provenance':{field:dict(proof) for field in patch},'projectData':project}
+
+
 def _jos_quality_sources(soup, page_url):
     sources = {}
     for script in soup.select('script'):
@@ -3060,10 +3181,37 @@ def resolve_custom_media_source(provider, page_url, quality, *, cancel_check=Non
     return {'url': source_url, 'quality': selected, 'referer': page_url, 'provider': provider}
 
 
-def download_custom_media_source(provider, page_url, quality, folder, cancel, progress, *, deadline=None):
+def custom_download_failure(error):
+    known = {
+        'Provider default download is not enabled on this runner': 'source_browser_missing',
+        'The standard Playwright browser runtime is not installed': 'source_browser_missing',
+        'Provider detail page was not available': 'source_page_unavailable',
+        'Provider access challenge; automatic download is disabled': 'source_access_challenge',
+        'Provider default download control is unavailable': 'source_control_missing',
+        'Provider default download did not expose a direct media request': 'source_link_missing',
+        'Provider detail page did not expose a direct MP4 source': 'source_link_missing',
+        'Requested provider quality is not available on the current detail page': 'source_quality_unavailable',
+        'Provider access challenge; automatic browsing is disabled': 'source_access_challenge',
+        'Provider video exceeds available runner storage': 'source_storage_insufficient',
+        'Provider response was not a video stream': 'source_not_video',
+        'Provider video transfer ended before completion': 'download_incomplete',
+    }
+    if isinstance(error, urllib.error.HTTPError):
+        return 'source_http_' + str(error.code) if error.code in {403,404,410,429,500,502,503,504} else 'source_http_failed'
+    if type(error).__name__ in {'TimeoutError','TimeoutExpired'}:
+        return 'source_timeout'
+    if isinstance(error,urllib.error.URLError):
+        return 'source_connection_failed'
+    wrapped = re.fullmatch(r'Provider request failed \(HTTP (403|404|410|429|500|502|503|504)\)\.',str(error))
+    if wrapped: return 'source_http_'+wrapped.group(1)
+    return known.get(str(error),'source_download_failed')
+
+
+def download_custom_media_source(provider, page_url, quality, folder, cancel, progress, *, deadline=None, on_resolved=None):
     """Stream one validated public source to a private temporary file with cancellation."""
     resolved = resolve_custom_media_source(provider, page_url, quality, cancel_check=cancel.is_set, deadline=deadline)
     source_url = resolved['url']
+    if on_resolved is not None: on_resolved()
     if provider in {'JoysPorn', 'RexPorn','JOSPorn'}:
         custom_source_url(provider, source_url, kind='media')
     else:
@@ -3335,7 +3483,7 @@ class Worker:
             if timeout <= 0:
                 raise TimeoutError('Control API recovery deadline expired')
         try:
-            return json_request(self.origin + '/api/worker' + path, self.token, data, headers={'X-Flow-Metadata-Scopes':'jav321,saved-text,avdanyu,release-cohort'},expected_origin=self.origin, timeout=timeout)
+            return json_request(self.origin + '/api/worker' + path, self.token, data, headers={'X-Flow-Metadata-Scopes':'jav321,saved-text,avdanyu,release-cohort,source-page'},expected_origin=self.origin, timeout=timeout)
         except RemoteError as error:
             error.operation=error.operation or operation
             raise
@@ -3453,15 +3601,19 @@ class Worker:
                     output.write(chunk)
         elif custom_provider:
             provider = custom_provider
+            operation = ['resolve_source']
             try:
                 path = download_custom_media_source(provider, job['source_url'], job['quality'], folder, cancel,
-                                                    progress, deadline=self.deadline - 30)
+                                                    progress, deadline=self.deadline - 30,
+                                                    on_resolved=lambda: operation.__setitem__(0,'download_source'))
             except StopWork:
                 raise
-            except (ValueError, OSError, TimeoutError, urllib.error.URLError):
-                raise RemoteError(502, 'source_download_failed',
-                                  'The selected source could not be resolved or downloaded from its public page.',
-                                  operation='resolve_source') from None
+            except Exception as error:
+                if isinstance(error, RemoteError):
+                    raise
+                reason = custom_download_failure(error)
+                raise RemoteError(502, reason, 'The selected source could not be resolved or downloaded.',
+                                  operation=operation[0]) from None
         else:
             from uav_downloader.web.queue import run_download, validate_job
             try:
@@ -3616,7 +3768,7 @@ class Worker:
             outcome='blocked' if blocked else 'retry' if error.status>=500 or error.status==429 else 'failed'
             code='dashboard_authorization_required' if dashboard_blocked else 'panel_approval_required' if blocked else error.code
             self.release(job,outcome,code)
-            safe_code=code if code in {'dashboard_authorization_required','panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete','source_settings_invalid','source_resolution_failed','source_download_failed','unsafe_download_destination'} else 'request_failed'
+            safe_code=code if code in {'dashboard_authorization_required','panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete','source_settings_invalid','source_resolution_failed','source_download_failed','source_browser_missing','source_page_unavailable','source_access_challenge','source_control_missing','source_link_missing','source_storage_insufficient','source_not_video','source_timeout','source_connection_failed','source_quality_unavailable','source_http_403','source_http_404','source_http_410','source_http_429','source_http_500','source_http_502','source_http_503','source_http_504','source_http_failed','unsafe_download_destination'} else 'request_failed'
             asset=job['asset_id'] if re.fullmatch(r'[0-9a-fA-F-]{36}',str(job.get('asset_id') or '')) else 'unknown'
             stage=job.get('stage') if job.get('stage') in STAGES else 'unknown'
             operation=error.operation if error.operation in {'claim_transfer','sync_metadata','checkpoint','destination','heartbeat','release','panel_upload_status','panel_create_upload','panel_upload_part_grant','panel_complete_upload','panel_registration','validate_source','resolve_source'} else 'transfer'
@@ -3719,6 +3871,22 @@ class Worker:
         task = dict(task)
         scope=task.get('lookupProviders')
         if scope is not None and scope not in (['jav321'],['saved-text'],['avdanyu'],['release-cohort']):raise ValueError('Unsupported metadata lookup scope')
+        source_provider = custom_provider_for_url(task.get('sourceUrl','')) if scope is None else None
+        if source_provider:
+            try:
+                value = custom_source_metadata(source_provider,task['sourceUrl'],deadline=_metadata_deadline.get())
+                value['referenceCode'] = task.get('referenceCode','')
+                for proof in value['provenance'].values(): proof['referenceCode'] = value['referenceCode']
+                payload = {'claimToken':task['claimToken'],'candidates':[value],'errors':[]}
+            except StopWork:
+                raise
+            except RemoteError:
+                raise
+            except Exception as error:
+                payload = {'claimToken':task['claimToken'],'candidates':[],
+                           'errors':[{'provider':'source-'+source_provider.lower(),'error':custom_download_failure(error)}]}
+            self.api('/metadata/'+task['id']+'/result',payload)
+            return
         repair=scope==['release-cohort']
         target=_release_target(task['referenceCode'],task.get('contentIdentity')) if repair else task.get('contentIdentity')
         if task.get('sourceUrl') and scope is None:

@@ -64,7 +64,7 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
     if(task.provider_scope==='avdanyu'&&value.success&&value.data.projectData.contentId!==contentIdentity?.contentId){await settleStale();continue;}
     if(value.success&&task.provider_scope)value={...value,data:englishSupplement(value.data)};
     if(value.success)value={...value,data:automaticFields(value.data)};
-    if(!value.success||task.provider_scope==='avdanyu'&&value.data.provider!=='avdanyu'||!verifiedCandidate(value.data,task.reference_code)||value.data.patch.referenceCode&&normalizeReferenceCode(value.data.patch.referenceCode)!==normalizeReferenceCode(task.reference_code))continue;
+    if(!value.success||task.provider_scope==='avdanyu'&&value.data.provider!=='avdanyu'||!verifiedCandidate(value.data,task.reference_code,task.source_url)||value.data.patch.referenceCode&&normalizeReferenceCode(value.data.patch.referenceCode)!==normalizeReferenceCode(task.reference_code))continue;
     const merged=repair?mergeCohortRepair(value.data,task.metadata):mergeAutomaticMetadata(value.data,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'||task.provider_scope==='saved-text'||task.provider_scope==='avdanyu'});
     if(!merged){if(repair)await settleStale(true);continue;}
     const requestId=crypto.randomUUID(),metadata=JSON.stringify({requestId,automatic:true,patch:merged.patch,provenance:merged.provenance,projectData:merged.projectData});
@@ -73,8 +73,8 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
       env.DB.prepare('SELECT id FROM jobs WHERE id=? FOR UPDATE').bind(task.job_id),
       env.DB.prepare('SELECT id FROM metadata_candidates WHERE id=? FOR UPDATE').bind(row.id),
       env.DB.prepare(`UPDATE jobs SET metadata=?,metadata_version=metadata_version+1,metadata_status='approved',cohort_repair_audit=CASE WHEN ?=1 THEN coalesce(cohort_repair_audit,?) ELSE cohort_repair_audit END,
-        status=CASE WHEN status='failed' AND error='panel_approval_required' THEN 'blocked' WHEN status IN ('completed','failed') THEN 'queued' ELSE status END,
-        attempts=CASE WHEN status IN ('completed','failed') THEN 0 ELSE attempts END,updated_at=?,available_at=?
+        status=CASE WHEN status='failed' AND error='panel_approval_required' THEN 'blocked' WHEN status IN ('completed','failed') AND media_id IS NOT NULL THEN 'queued' ELSE status END,
+        attempts=CASE WHEN status IN ('completed','failed') AND media_id IS NOT NULL THEN 0 ELSE attempts END,updated_at=?,available_at=?
         WHERE id=? AND metadata_version=? AND metadata=? AND reference_code=? AND panel_deleted_at=0 AND status NOT IN ('cancelled','cancel_requested')
         AND (?<>1 OR avdanyu_lookup_hash IS NOT DISTINCT FROM ?)
         AND (?<>1 OR (cohort_lookup_hash IS NOT DISTINCT FROM ? AND asset_id=? AND upload_id=? AND media_id IS NOT DISTINCT FROM ? AND generation=? AND EXISTS(SELECT 1 FROM metadata_tasks WHERE id=? AND cohort_snapshot=? AND require_review=0)))

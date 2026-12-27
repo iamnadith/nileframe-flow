@@ -197,6 +197,8 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
     assert.deepEqual(transferProgress(fixture),{label:'Uploading',detail:'200 B / 1000 B - 20%',value:20});
     assert.equal(transferProgress({...fixture,uploaded_bytes:1000}).label,'Confirming upload');
     assert.equal(transferProgress({...fixture,stage:'processing'}).value,null);
+    assert.equal(transferProgress({...fixture,status:'failed',stage:'downloading',bytes:0,total_bytes:null}).label,'Download failed');
+    assert.equal(transferProgress({...fixture,status:'failed',stage:'downloading'}).value,null);
     assert.equal(transferProgress({...fixture,stage:'completed'}).label,'Media processed');
     assert.equal(transferProgress({...fixture,status:'completed',stage:'completed'}).label,'Media ready');
   });

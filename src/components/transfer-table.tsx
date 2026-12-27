@@ -26,6 +26,7 @@ export function Status({value}:{value:string}){
 }
 export function transferProgress(job:Pick<Job,'status'|'stage'|'bytes'|'uploaded_bytes'|'total_bytes'|'segments_done'|'segments_total'>&{error?:string|null}):{label:string;detail:string;value:number|null}{
   const total=job.total_bytes,downloaded=Math.max(0,job.bytes||0),uploaded=Math.max(0,job.uploaded_bytes||0);
+  if(job.status==='failed'&&['queued','downloading'].includes(job.stage))return {label:'Download failed',detail:'The source did not finish downloading. Retry is required.',value:null};
   if(job.error==='processing_failed')return {label:'Transfer complete',detail:'Registered - processing failed in Media Panel',value:null};
   if(job.status==='completed')return {label:'Media ready',detail:'Registered and processed',value:null};
   if(job.stage==='completed')return {label:'Media processed',detail:job.error?'Metadata synchronization needs attention':'Final metadata synchronization pending',value:null};
@@ -49,10 +50,14 @@ export function TransferProgress({job}:{job:Job}){
   return <div className="flex min-w-40 max-w-64 flex-col gap-1.5" aria-label="Transfer progress"><span className="flex items-center gap-1.5 text-xs font-medium"><Icon className="size-3.5 shrink-0 text-muted-foreground"/>{progress.label}</span>{progress.value!==null&&<Progress value={progress.value} aria-label={progress.label+' progress'} aria-valuenow={progress.value} aria-valuetext={progress.detail}/>}<span className="text-xs tabular-nums text-muted-foreground">{progress.detail}</span></div>;
 }
 
+function sourceFailureText(code?:string|null){
+  const labels:Record<string,string>={source_download_failed:'Source download failed',source_browser_missing:'Worker browser runtime is missing',source_page_unavailable:'Source page is unavailable',source_access_challenge:'Source requires browser access verification',source_control_missing:'Source download control did not load',source_link_missing:'Source did not return a download link',source_storage_insufficient:'Worker storage is insufficient',source_not_video:'Source returned a non-video response',source_timeout:'Source request timed out',source_connection_failed:'Worker could not connect to the source',source_quality_unavailable:'Selected quality is no longer available',source_http_500:'Source server failed (500)',source_http_502:'Source gateway failed (502)',source_http_503:'Source is temporarily unavailable (503)',source_http_504:'Source gateway timed out (504)',source_http_failed:'Source video request failed',source_http_403:'Source denied the video request (403)',source_http_404:'Source video was not found (404)',source_http_410:'Source video is no longer available (410)',source_http_429:'Source rate limit reached (429)'};
+  return code?labels[code]:undefined;
+}
 function FollowupAttention({job}:{job:Job}){
   if(!hasTransferAttention(job))return null;
   const reconnect=job.error==='dashboard_authorization_required';
-  return <p className="mt-1 max-w-64 break-words text-xs text-destructive">{reconnect?'Dashboard connection needs sign-in':job.error==='processing_failed'?'Media Panel processing failed':job.error==='panel_approval_required'?'Panel access needs confirmation':job.error||'Follow-up needs attention'} ? {reconnect?<Link className="underline" href="/?view=connections" onClick={event=>{if(!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey&&event.button===0){event.preventDefault();history.pushState(null,'','/?view=connections');window.dispatchEvent(new Event('flow-navigation'));}}}>Reconnect Dashboard</Link>:'Open Trace for recovery'}</p>;
+  return <p className="mt-1 max-w-64 break-words text-xs text-destructive">{reconnect?'Dashboard connection needs sign-in':job.error==='processing_failed'?'Media Panel processing failed':job.error==='panel_approval_required'?'Panel access needs confirmation':sourceFailureText(job.error)||job.error||'Follow-up needs attention'} · {reconnect?<Link className="underline" href="/?view=connections" onClick={event=>{if(!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey&&event.button===0){event.preventDefault();history.pushState(null,'','/?view=connections');window.dispatchEvent(new Event('flow-navigation'));}}}>Reconnect Dashboard</Link>:'Open Trace for recovery'}</p>;
 }
 export function TransferTable({jobs,onTrace,onChange,title,extra}:{jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void;title:string;extra?:ReactNode}){
   const [pending,setPending]=useState<Record<string,boolean>>({});

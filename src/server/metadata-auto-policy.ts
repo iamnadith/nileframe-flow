@@ -1,4 +1,5 @@
 import {z} from 'zod';
+import {sourceMetadataProvider,verifiedSourceMetadata} from './metadata-source';
 import {normalizeReferenceCode} from '../lib/reference-code';
 import {customGroupAssignmentsInput} from './panel-groups';
 import {nonContentTagReason} from '../lib/metadata-tags';
@@ -8,7 +9,7 @@ const list=z.array(z.string().trim().min(1).max(80)).max(24);
 const performers=z.array(z.string().trim().min(1).max(80)).max(128);
 export const editorialPatch=z.object({title:z.string().trim().min(1).max(255).optional(),referenceCode:z.string().trim().max(255).optional(),caption:z.string().max(1000).optional(),semanticDescription:z.string().max(1000).optional(),tags:list.optional(),categories:list.optional(),studio:z.string().max(255).optional(),performers:performers.optional(),contentType:list.optional(),hidden:z.boolean().optional(),excludeFromFeeds:z.boolean().optional(),customGroups:customGroupAssignmentsInput.optional()}).strict();
 export const metadataProvenance=z.record(z.string().max(100),z.object({provider:z.string().max(100),referenceCode:z.string().max(255),sourceUrl:z.string().url().max(2048).optional(),fetchedAt:z.string().datetime()}));
-export const metadataCandidate=z.object({provider:z.string().min(1).max(100),referenceCode:z.string().min(1).max(255),patch:editorialPatch,provenance:metadataProvenance,projectData:z.record(z.string().max(100),z.unknown()).default({})});
+export const metadataCandidate=z.object({provider:z.string().min(1).max(100),referenceCode:z.string().max(255),patch:editorialPatch,provenance:metadataProvenance,projectData:z.record(z.string().max(100),z.unknown()).default({})}).refine(value=>!!value.referenceCode.trim()||sourceMetadataProvider(value.provider),{message:'Catalogue metadata requires a release code.'});
 export type MetadataCandidate=z.infer<typeof metadataCandidate>;
 const normalized=normalizeReferenceCode;
 function sourceBackedNativeCast(value:MetadataCandidate,referenceCode:string,providers:Record<string,string[]>){
@@ -54,7 +55,8 @@ export function automaticFields(value:MetadataCandidate):MetadataCandidate{
   const patch={...value.patch};delete patch.tags;
   return {...value,patch};
 }
-export function verifiedCandidate(value:z.infer<typeof metadataCandidate>,referenceCode:string){
+export function verifiedCandidate(value:z.infer<typeof metadataCandidate>,referenceCode:string,sourceUrl?:string){
+  if(sourceMetadataProvider(value.provider))return value.referenceCode===referenceCode&&verifiedSourceMetadata(value,sourceUrl);
   const provider=value.provider.trim().toLowerCase();
   const providers:Record<string,string[]>={avdanyu:['avdanyuwiki.com','www.avdanyuwiki.com'],jav321:['jav321.com','www.jav321.com','jp.jav321.com'],avchecker:['av-checker.com','www.av-checker.com'],javdatabase:['javdatabase.com','www.javdatabase.com'],javmost:['javmost.ws','www.javmost.ws','javmost.com','www.javmost.com'],javguru:['jav.guru','www.jav.guru'],javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
   const distributors:Record<string,string[]>={fc2:['adult.contents.fc2.com'],'10musume':['www.10musume.com'],pacopacomama:['www.pacopacomama.com']};
