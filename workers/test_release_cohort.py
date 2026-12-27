@@ -36,6 +36,17 @@ def libre(cid=CID):
 
 
 class ReleaseCohort(unittest.TestCase):
+    def test_single_letter_release_keeps_exact_distributor_proof_across_refreshes(self):
+        item=libre('fixture00001')
+        code='C-3005'
+        item['referenceCode']=item['patch']['referenceCode']=code
+        proof=item['provenance']['referenceCode']
+        proof.update(referenceCode=code,sourceUrl='https://www.libredmm.com/api/v1/movies/'+code)
+        identity={**proof,'contentId':'fixture00001','productUrl':item['projectData']['preferredProduct']['sourceUrl']}
+        self.assertEqual(w.release_cohort(code,[item],identity,require_fresh_anchor=True)['evidence']['status'],'verified')
+        with self.assertRaises(ValueError):
+            w._release_target('C-3006',identity)
+
     def test_saved_dsam_collision_held_without_selected_product(self):
         # Compact facts from the saved DSAM-030 graph, not source-title heuristics.
         result=w.english_metadata(CODE,[anchor(),source()])

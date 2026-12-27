@@ -515,7 +515,7 @@ def _avdanyu_https_url(value, hosts):
 
 def _avdanyu_verified_content_id(code, identity):
     """Consume an already verified provider identity; never infer CID from code."""
-    if not re.fullmatch(r'[A-Z]{2,12}-[0-9]{2,8}', code):
+    if not re.fullmatch(r'(?:C-[0-9]{4}|[A-Z]{2,12}-[0-9]{2,8})', code):
         raise ValueError('Invalid reference code')
     if not isinstance(identity, dict) or identity.get('provider') not in {'libredmm', 'r18dev'} or str(identity.get('referenceCode','')).upper() != code:
         raise ValueError('Unverified release identity')
