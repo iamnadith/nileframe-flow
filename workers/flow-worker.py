@@ -1743,6 +1743,26 @@ def complete_cast(candidates, entities, ambiguous_names):
     return cast,bool(ambiguous) or profile_conflict
 
 
+def cast_has_possible_name_collision(cast):
+    """Flag likely alias/order duplicates without merging or suppressing credits."""
+    def name_key(value):return re.sub(r'\s+','',unicodedata.normalize('NFKC',value)).casefold()
+    direct_names={};parenthetical_aliases={};two_token_names={}
+    for index,person in enumerate(cast):
+        for value in [person.get('name'),*person.get('aliases',[])]:
+            if not isinstance(value,str) or not value.strip():continue
+            direct_names.setdefault(name_key(value),set()).add(index)
+            match=re.fullmatch(r'(.+?)\s*\(([^()]+)\)',unicodedata.normalize('NFKC',value).strip())
+            if match and match[2].strip():parenthetical_aliases.setdefault(name_key(match[2]),set()).add(index)
+            parts=unicodedata.normalize('NFKC',value).strip().split()
+            if len(parts)==2:
+                two_token_names.setdefault(tuple(part.casefold() for part in parts),set()).add(index)
+    if any(any(index not in owners for index in direct_names.get(key,set())) for key,owners in parenthetical_aliases.items()):return True
+    for key,owners in two_token_names.items():
+        reverse=tuple(reversed(key))
+        if reverse!=key and any(index not in owners for index in two_token_names.get(reverse,set())):return True
+    return False
+
+
 def clean_cast_title(title, cast):
     """Remove full credited names; never infer first names or translate text."""
     if not isinstance(title,str):return '',[]
@@ -2142,6 +2162,9 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
             entities[identity]={**entity,'name':name,'nameProvenance':proof,'identityEvidence':'profile',
                                 'aliases':list(dict.fromkeys([*entity.get('aliases',[]),entity['name'],entity.get('originalName',''),*lookup.get('aliases',[])]))[:80]}
     cast,cast_ambiguous=complete_cast(candidates,entities,ambiguous_profiles)
+    possible_name_collision=cast_has_possible_name_collision(cast)
+    if possible_name_collision:
+        notes.append('Some credited names have a possible alias or name-order collision. Their credits remain separate until exact identity review.')
     if any(person.get('identityVerified') for person in cast):
         unmatched=[person for person in cast if not person.get('identityVerified')]
         if unmatched:
@@ -2153,7 +2176,7 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
             notes.append('Some exact-release credits have no verified cross-site performer identity; their source-backed names remain included pending identity review.')
     if cast:
         extras['cast']=cast
-        extras['castSummary']={'count':len(cast),'englishNames':sum(person['englishAvailable'] for person in cast),'needsIdentityReview':cast_ambiguous or bool(extras.get('unresolvedCastCredits')) or bool(extras.get('unidentifiedCastCredits'))}
+        extras['castSummary']={'count':len(cast),'englishNames':sum(person['englishAvailable'] for person in cast),'needsIdentityReview':cast_ambiguous or possible_name_collision or bool(extras.get('unresolvedCastCredits')) or bool(extras.get('unidentifiedCastCredits'))}
         if len(cast)<=128 and not cast_ambiguous:
             patch['performers']=[person['name'] for person in cast]
             contributor=max((candidate for candidate in candidates if candidate.get('provenance',{}).get('performers')),key=lambda item:len(item.get('patch',{}).get('performers',[])),default=None)
@@ -2432,8 +2455,673 @@ def checked_url(value, allow_loopback=False):
     return parsed
 
 
+CUSTOM_SOURCE_SITES = {
+    'JOSPorn': {'hosts': {'josporn.club', 'www.josporn.club'}, 'root': 'https://josporn.club/',
+                'detail': re.compile(r'^/videos/[0-9]+/?$'), 'button': None, 'script_hosts': set(),
+                'encodings': {'utf-8'}},
+    'JoysPorn': {'hosts': {'joysporn.com', 'www.joysporn.com'}, 'root': 'https://joysporn.com/',
+                 'detail': re.compile(r'^/view/[0-9]+/?$'), 'button': '#dlink',
+                 'script_hosts': {'static.cloudflareinsights.com'}, 'encodings': {'utf-8', 'windows-1251', 'cp1251'}},
+    'RexPorn': {'hosts': {'rexporn.pro', 'www.rexporn.pro'}, 'root': 'https://rexporn.pro/',
+                'detail': re.compile(r'^/watch/[0-9]+/?$'), 'button': '#download',
+                'script_hosts': {'ssl.p.jwpcdn.com'}, 'encodings': {'utf-8', 'windows-1251', 'cp1251'}},
+    'FullPorn': {'hosts': {'www.fullporn.to'}, 'root': 'https://www.fullporn.to/',
+                 'detail': re.compile(r'^/videos/[0-9]+/[a-z0-9-]+/?$'), 'button': None, 'script_hosts': set(),
+                 'encodings': {'utf-8'}},
+}
+_CUSTOM_REQUEST_LOCK = threading.Lock()
+_CUSTOM_REQUEST_LAST = {}
+_CUSTOM_REQUEST_GAP = 0.35
+
+
+def _custom_path(value):
+    """Decode once for checks and reject ambiguous or traversal-bearing paths."""
+    parts = urllib.parse.urlsplit(value)
+    raw = parts.path or '/'
+    if re.search(r'%(?:2f|5c|2e)', raw, re.I) or '\\' in raw or any(ord(char) < 32 for char in raw):
+        raise ValueError('Invalid source path')
+    decoded = urllib.parse.unquote(raw, errors='strict')
+    if ('\\' in decoded or any(segment in {'.', '..'} for segment in decoded.split('/'))
+            or re.search(r'%(?:2f|5c|2e)', decoded, re.I)):
+        raise ValueError('Invalid source path')
+    return parts, decoded
+
+
+def custom_source_url(provider, value, *, kind='detail'):
+    """Validate an exact public page or media URL without widening the UAV allowlist."""
+    config = CUSTOM_SOURCE_SITES.get(provider)
+    if not config or not isinstance(value, str) or len(value) > 4096:
+        raise ValueError('Unsupported source provider or URL')
+    parts, path = _custom_path(value)
+    if (parts.scheme != 'https' or parts.username or parts.password or parts.fragment
+            or parts.port not in (None, 443)
+            or (kind != 'media' and (parts.hostname or '').lower() not in config['hosts'])):
+        raise ValueError('Source URL is outside the provider allowlist')
+    if kind == 'detail':
+        if parts.query or not config['detail'].fullmatch(path):
+            raise ValueError('Invalid provider video URL')
+    elif kind == 'listing':
+        valid = False
+        if provider == 'JOSPorn':
+            valid = path == '/'
+        elif provider == 'JoysPorn':
+            valid = bool(re.fullmatch(r'/(?:|ilisting\.html|cat/[0-9]+(?:/page/[0-9]+)?|(?:latest|most-popular|top-rated)(?:/page/[0-9]+)?|search(?:/page/[0-9]+)?|page/[0-9]+)/?', path))
+        elif provider == 'RexPorn':
+            valid = bool(re.fullmatch(r'/(?:|(?:most-popular|top-rated)(?:/page-[0-9]+\.html)?|page-[0-9]+\.html|videos/search(?:/page-[0-9]+\.html)?|[a-z0-9-]+(?:/page-[0-9]+\.html)?)/?', path))
+        elif provider == 'FullPorn':
+            valid = bool(re.fullmatch(r'/(?:|latest-updates(?:/[0-9]+)?|most-popular(?:/[0-9]+)?|top-rated(?:/[0-9]+)?|categories/[a-z0-9-]+(?:/[0-9]+)?|search(?:/[0-9]+|/page/[0-9]+)?)/?', path))
+        if not valid:
+            raise ValueError('Invalid provider listing URL')
+    elif kind == 'media':
+        host = (parts.hostname or '').lower()
+        allowed_media = ((host == 'vstor.top' or host.endswith('.vstor.top'))
+                         if provider in {'JoysPorn', 'RexPorn'} else host == 'www.fullporn.to' if provider == 'FullPorn' else False)
+        if (parts.scheme != 'https' or parts.username or parts.password or parts.port not in (None, 443)
+                or parts.fragment or not allowed_media or not path.startswith('/')
+                or not re.search(r'\.mp4(?:/|$)', path, re.I)):
+            raise ValueError('Source media URL is outside the provider allowlist')
+    else:
+        raise ValueError('Invalid source URL kind')
+    if parts.query and len(parts.query) > 2048:
+        raise ValueError('Source URL query is too long')
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ''))
+
+
+def custom_provider_for_url(value):
+    """Return the exact custom provider for a validated video-detail URL."""
+    for provider in ('JOSPorn', 'JoysPorn', 'RexPorn', 'FullPorn'):
+        try:
+            custom_source_url(provider, value, kind='detail')
+            return provider
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _custom_cancelled(cancel_check, deadline):
+    return bool(cancel_check and cancel_check()) or deadline is not None and time.monotonic() >= deadline
+
+
+def _custom_fetch_html(provider, url, *, kind='listing', form=None, cancel_check=None, deadline=None):
+    config = CUSTOM_SOURCE_SITES.get(provider)
+    if not config:
+        raise ValueError('Unsupported source provider')
+    address = custom_source_url(provider, url, kind=kind)
+    if _custom_cancelled(cancel_check, deadline):
+        raise StopWork()
+    parts = urllib.parse.urlsplit(address)
+    hosts = set(config['hosts'])
+    timeout = 12
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+    if timeout <= 0:
+        raise StopWork()
+    # A modest per-host gap prevents a fast sequence of category/page requests
+    # from turning into an accidental scrape burst.
+    with _CUSTOM_REQUEST_LOCK:
+        prior = _CUSTOM_REQUEST_LAST.get(parts.hostname, 0)
+        delay = prior + _CUSTOM_REQUEST_GAP - time.monotonic()
+        if delay > 0:
+            end = time.monotonic() + delay
+            while time.monotonic() < end:
+                if _custom_cancelled(cancel_check, deadline):
+                    raise StopWork()
+                time.sleep(min(.05, end - time.monotonic()))
+        if _custom_cancelled(cancel_check, deadline):
+            raise StopWork()
+        remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        if remaining <= 0:
+            raise StopWork()
+        soup = public_html(address, allowed_hosts=hosts, timeout=max(.2, remaining), form=form)
+        _CUSTOM_REQUEST_LAST[parts.hostname] = time.monotonic()
+    if _custom_cancelled(cancel_check, deadline):
+        raise StopWork()
+    encoding = (getattr(soup, 'original_encoding', None) or 'utf-8').lower().replace('_', '-')
+    if encoding not in config['encodings']:
+        raise ValueError('Provider page uses an unsupported text encoding')
+    title = soup.select_one('title')
+    title_text = title.get_text(' ', strip=True).casefold() if title else ''
+    page_text = soup.get_text(' ', strip=True)[:20000].casefold()
+    if ('just a moment' in title_text or 'cf-chl-' in str(soup)[:100000].casefold()
+            or ('cloudflare' in page_text and ('challenge' in page_text or 'checking your browser' in page_text))):
+        raise ValueError('Provider access challenge; automatic browsing is disabled')
+    if '\ufffd' in (title.get_text(' ', strip=True) if title else ''):
+        raise ValueError('Provider page text could not be decoded safely')
+    return soup
+
+
+def _custom_categories(provider, *, cancel_check=None, deadline=None):
+    if provider == 'JOSPorn':
+        url = 'https://josporn.club/'
+    elif provider == 'JoysPorn':
+        url = 'https://joysporn.com/ilisting.html'
+    elif provider == 'RexPorn':
+        url = 'https://rexporn.pro/'
+    elif provider == 'FullPorn':
+        url = 'https://www.fullporn.to/categories/'
+    else:
+        raise ValueError('Unsupported source provider')
+    soup = _custom_fetch_html(provider, url, kind='listing', cancel_check=cancel_check, deadline=deadline)
+    found = {}
+    if provider == 'JOSPorn':
+        raise ValueError('Provider access challenge; automatic browsing is disabled')
+    if provider == 'JoysPorn':
+        anchors = soup.select('a[href]')
+        pattern = re.compile(r'^/cat/([0-9]+)/?$')
+    elif provider == 'RexPorn':
+        anchors = soup.select('.leftsidec a[href]')
+        pattern = re.compile(r'^/([a-z0-9-]+)/?$')
+    else:
+        anchors = soup.select('a[href]')
+        pattern = re.compile(r'^/categories/([a-z0-9-]+)/?$')
+    base = CUSTOM_SOURCE_SITES[provider]['root']
+    for anchor in anchors:
+        href = anchor.get('href') or ''
+        try:
+            absolute = urllib.parse.urljoin(base, href)
+            _, path = _custom_path(absolute)
+            match = pattern.fullmatch(path)
+            if not match:
+                continue
+            custom_source_url(provider, absolute, kind='listing')
+        except (TypeError, ValueError):
+            continue
+        label = bounded_text(anchor.get_text(' ', strip=True), 100).strip()
+        if not label:
+            continue
+        slug = match.group(1).casefold()
+        identity = 'category:' + slug
+        found[identity] = {'id': identity, 'name': label, 'url': absolute}
+    return sorted(found.values(), key=lambda item: (item['name'].casefold(), item['id']))
+
+
+def _custom_base(provider, category, query, category_url=None):
+    root = CUSTOM_SOURCE_SITES[provider]['root']
+    form = None
+    if category.startswith('category:'):
+        if not category_url:
+            raise ValueError('A verified category URL is required')
+        return custom_source_url(provider, category_url, kind='listing'), None
+    if query:
+        if provider == 'JoysPorn':
+            return root, {'story': query, 'do': 'search', 'subaction': 'search'}
+        if provider == 'RexPorn':
+            return root + 'videos/search/?query=' + urllib.parse.quote(query, safe=''), None
+        if provider == 'FullPorn':
+            return root + 'search/?q=' + urllib.parse.quote(query, safe=''), None
+        raise ValueError('Search is unavailable for this source')
+    feeds = {
+        'JoysPorn': {'feed:latest': root, 'feed:popular': root + 'most-popular/', 'feed:top-rated': root + 'top-rated/'},
+        'RexPorn': {'feed:latest': root, 'feed:popular': root + 'most-popular', 'feed:top-rated': root + 'top-rated'},
+        'FullPorn': {'feed:latest': root, 'feed:popular': root + 'most-popular/', 'feed:top-rated': root + 'top-rated/'},
+    }
+    if category not in feeds.get(provider, {}):
+        raise ValueError('Unknown source category')
+    return feeds[provider][category], form
+
+
+def _custom_page_url(provider, base, page):
+    if page == 1:
+        return base
+    parts, path = _custom_path(base)
+    if provider == 'JoysPorn':
+        base_path = path.rstrip('/')
+        if base_path == '':
+            base_path = '/latest'
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, base_path + '/page/' + str(page) + '/', '', ''))
+    if provider == 'RexPorn':
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path.rstrip('/') + '/page-' + str(page) + '.html', parts.query, ''))
+    if provider == 'FullPorn':
+        if path == '/':
+            base_path = '/latest-updates'
+        else:
+            base_path = path.rstrip('/')
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, base_path + '/' + str(page) + '/', parts.query, ''))
+    raise ValueError('Provider pagination is unavailable')
+
+
+def _custom_video_rows(provider, soup, base_url):
+    if provider == 'JoysPorn':
+        pattern = re.compile(r'^/view/[0-9]+/?$')
+        image_hosts = {'joysporn.com', 'www.joysporn.com', 'img.joysporn.com'}
+    elif provider == 'RexPorn':
+        pattern = re.compile(r'^/watch/[0-9]+/?$')
+        image_hosts = {'rexporn.pro', 'www.rexporn.pro'}
+    elif provider == 'FullPorn':
+        pattern = re.compile(r'^/videos/[0-9]+/[a-z0-9-]+/?$')
+        image_hosts = {'www.fullporn.to', 'img.fullporn.to'}
+    else:
+        raise ValueError('Unsupported source provider')
+    result = {}
+    for anchor in soup.select('a[href]'):
+        href = anchor.get('href') or ''
+        try:
+            absolute = urllib.parse.urljoin(base_url, href)
+            _, path = _custom_path(absolute)
+            if not pattern.fullmatch(path):
+                continue
+            absolute = custom_source_url(provider, absolute, kind='detail')
+        except (TypeError, ValueError):
+            continue
+        image = anchor.select_one('img')
+        if image is None:
+            continue
+        card = anchor
+        for parent in anchor.parents:
+            if getattr(parent, 'name', None) in {'article', 'div', 'li'}:
+                card = parent
+                if parent.get('class'):
+                    break
+        title = (anchor.get('title') or image.get('alt') or '')
+        if not title:
+            title_node = card.select_one('.ftitle, h2, h3')
+            title = title_node.get_text(' ', strip=True) if title_node else anchor.get_text(' ', strip=True)
+        title = bounded_text(title, 200).strip()
+        if not title:
+            continue
+        thumbnail = image.get('data-src') or image.get('data-original') or image.get('src') or ''
+        try:
+            thumbnail = urllib.parse.urljoin(base_url, thumbnail)
+            parsed_thumbnail, _ = _custom_path(thumbnail)
+            if (parsed_thumbnail.scheme != 'https' or parsed_thumbnail.username or parsed_thumbnail.password
+                    or parsed_thumbnail.port not in (None, 443) or parsed_thumbnail.hostname not in image_hosts):
+                thumbnail = ''
+        except (TypeError, ValueError):
+            thumbnail = ''
+        card_text = card.get_text(' ', strip=True)
+        duration_match = re.search(r'(?<!\d)(?:(\d{1,2}):)?([0-5]?\d):([0-5]\d)(?!\d)', card_text)
+        duration = ':'.join(part for part in duration_match.groups() if part is not None) if duration_match else ''
+        date_node = card.select_one('time[datetime]')
+        published = parse_date(date_node.get('datetime')) if date_node else None
+        key = absolute
+        result[key] = {'url': absolute, 'title': title, 'thumbnail': thumbnail,
+                       'duration': bounded_text(duration, 64), 'referenceCode': infer_reference_code(absolute, title),
+                       'publishedAt': published}
+    return list(result.values())
+
+
+def _custom_has_next(provider, soup, base, page):
+    next_page = page + 1
+    for anchor in soup.select('a[href]'):
+        href = anchor.get('href') or ''
+        text = anchor.get_text(' ', strip=True).casefold()
+        try:
+            absolute = urllib.parse.urljoin(base, href)
+            _, path = _custom_path(absolute)
+        except (TypeError, ValueError):
+            continue
+        if provider == 'JoysPorn':
+            match = re.search(r'/page/([0-9]+)/?$', path)
+        elif provider == 'RexPorn':
+            match = re.search(r'/page-([0-9]+)\.html$', path)
+        elif provider == 'FullPorn':
+            match = re.search(r'/([0-9]+)/?$', path)
+        else:
+            match = None
+        if match and int(match.group(1)) == next_page:
+            try:
+                custom_source_url(provider, absolute, kind='listing')
+                return True
+            except ValueError:
+                pass
+        if ('next' in (anchor.get('rel') or []) or text in {'next', 'next »', '» next', '›'}):
+            try:
+                custom_source_url(provider, absolute, kind='listing')
+                return True
+            except ValueError:
+                pass
+    return False
+
+
+def _full_quality_sources(provider, page_url, soup):
+    if provider != 'FullPorn':
+        return []
+    sources = {}
+    for node in soup.select('video source[src]'):
+        label = node.get('label') or node.get('data-label') or ''
+        match = re.fullmatch(r'\s*(\d{3,4})p\s*', str(label), re.I)
+        if not match or (node.get('type') or '').lower() not in {'video/mp4', 'application/mp4'}:
+            continue
+        absolute = urllib.parse.urljoin(page_url, node.get('src', ''))
+        try:
+            absolute = custom_source_url('FullPorn', absolute, kind='media')
+        except (TypeError, ValueError):
+            continue
+        quality = match.group(1)
+        sources.setdefault(quality, absolute)
+    return sources
+
+
+def _is_vstor_url(value):
+    try:
+        parsed, path = _custom_path(value)
+        host = (parsed.hostname or '').lower()
+        return (parsed.scheme == 'https' and not parsed.username and not parsed.password
+                and parsed.port in (None, 443) and not parsed.fragment
+                and (host == 'vstor.top' or host.endswith('.vstor.top'))
+                and bool(re.search(r'\.mp4(?:/|$)', path, re.I)))
+    except (TypeError, ValueError):
+        return False
+
+
+def custom_playwright_available():
+    """Opt in only when a runner image has explicitly provisioned Playwright."""
+    if os.environ.get('FLOW_CUSTOM_PLAYWRIGHT_ENABLED') != '1':
+        return False
+    try:
+        from playwright.sync_api import sync_playwright  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _playwright_provider_default(provider, page_url, *, cancel_check=None, deadline=None):
+    config = CUSTOM_SOURCE_SITES.get(provider)
+    if provider not in {'JoysPorn', 'RexPorn'} or not config or not config['button']:
+        raise ValueError('Provider default download is unavailable')
+    if not custom_playwright_available():
+        raise ValueError('Provider default download is not enabled on this runner')
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        raise ValueError('The standard Playwright browser runtime is not installed') from None
+    if _custom_cancelled(cancel_check, deadline):
+        raise StopWork()
+    timeout = 12000
+    if deadline is not None:
+        timeout = min(timeout, max(1, int((deadline - time.monotonic()) * 1000)))
+    direct = []
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, timeout=timeout)
+        try:
+            context = browser.new_context(accept_downloads=False)
+
+            def filter_request(route):
+                request = route.request
+                try:
+                    parsed = urllib.parse.urlsplit(request.url)
+                    host = (parsed.hostname or '').lower()
+                    if _is_vstor_url(request.url):
+                        if not direct:
+                            direct.append(custom_source_url(provider, request.url, kind='media'))
+                        route.abort()
+                        return
+                    if (parsed.scheme == 'https' and parsed.port in (None, 443)
+                            and (host in config['hosts'] or host in config['script_hosts'])
+                            and request.resource_type != 'media'):
+                        route.continue_()
+                        return
+                except (TypeError, ValueError):
+                    pass
+                route.abort()
+
+            context.route('**/*', filter_request)
+            page = context.new_page()
+            response = page.goto(page_url, wait_until='domcontentloaded', timeout=timeout)
+            if response is None or not 200 <= response.status < 300:
+                raise ValueError('Provider detail page was not available')
+            title_text = page.title().casefold()
+            try:
+                page_text = page.locator('body').inner_text(timeout=min(1000, timeout)).casefold()[:20000]
+            except Exception:
+                page_text = ''
+            if ('just a moment' in title_text or 'cf-chl-' in page.content()[:100000].casefold()
+                    or ('cloudflare' in page_text and ('challenge' in page_text or 'checking your browser' in page_text))):
+                raise ValueError('Provider access challenge; automatic download is disabled')
+            if _custom_cancelled(cancel_check, deadline):
+                raise StopWork()
+            button = page.locator(config['button']).first
+            if not button.count() or not button.is_visible():
+                raise ValueError('Provider default download control is unavailable')
+            button.click(timeout=min(5000, timeout))
+            wait_until = time.monotonic() + min(8, max(.1, timeout / 1000))
+            if deadline is not None:
+                wait_until = min(wait_until, deadline)
+            while not direct and time.monotonic() < wait_until:
+                if _custom_cancelled(cancel_check, deadline):
+                    raise StopWork()
+                page.wait_for_timeout(100)
+            if not direct:
+                raise ValueError('Provider default download did not expose a direct media request')
+        finally:
+            browser.close()
+    return direct[0]
+
+
+def _probe_custom_media(source_url, referer, *, timeout=8, cancel_check=None, deadline=None):
+    source_url = custom_source_url('JoysPorn', source_url, kind='media')
+    if _custom_cancelled(cancel_check, deadline):
+        raise StopWork()
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+    if timeout <= 0:
+        raise StopWork()
+    request = urllib.request.Request(source_url, method='HEAD', headers={
+        'User-Agent': 'NileframeFlow/0.1 (public video transfer)', 'Referer': referer,
+    })
+
+    class StrictMediaRedirect(urllib.request.HTTPRedirectHandler):
+        max_redirections = 3
+        max_repeats = 3
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not _is_vstor_url(newurl):
+                raise ValueError('Provider source redirected outside the media allowlist')
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    try:
+        response = urllib.request.build_opener(StrictMediaRedirect()).open(request, timeout=timeout)
+        with response:
+            final_url = custom_source_url('JoysPorn', response.geturl(), kind='media')
+            content_type = (response.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            if content_type not in {'video/mp4', 'application/octet-stream'}:
+                raise ValueError('Provider response was not a video stream')
+            if _custom_cancelled(cancel_check, deadline):
+                raise StopWork()
+            return {'url': final_url, 'contentType': content_type, 'contentLength': response.headers.get('Content-Length')}
+    except urllib.error.HTTPError as error:
+        raise ValueError('Provider source request failed with HTTP ' + str(error.code)) from None
+
+
+def _custom_detail(provider, page_url, *, cancel_check=None, deadline=None):
+    return _custom_fetch_html(provider, page_url, kind='detail', cancel_check=cancel_check, deadline=deadline)
+
+
+def custom_quality(provider, page_url, *, cancel_check=None, deadline=None, detail_soup=None):
+    """Resolve truthful quality options without returning signed media URLs."""
+    page_url = custom_source_url(provider, page_url, kind='detail')
+    if provider == 'FullPorn':
+        soup = detail_soup or _custom_detail(provider, page_url, cancel_check=cancel_check, deadline=deadline)
+        sources = _full_quality_sources(provider, page_url, soup)
+        options = sorted(sources, key=int, reverse=True)
+        return {'status': 'available' if options else 'unavailable', 'options': options}
+    if provider in {'JoysPorn', 'RexPorn'}:
+        if not custom_playwright_available():
+            return {'status': 'unavailable', 'options': []}
+        source_url = _playwright_provider_default(provider, page_url, cancel_check=cancel_check, deadline=deadline)
+        _probe_custom_media(source_url, page_url, cancel_check=cancel_check, deadline=deadline)
+        return {'status': 'available', 'options': ['provider-default']}
+    # JOSPorn is intentionally unsupported when the public endpoint returns a
+    # challenge. No browser challenge-solving or hidden-token path is used.
+    soup = _custom_detail(provider, page_url, cancel_check=cancel_check, deadline=deadline)
+    if soup.select_one('title') and 'just a moment' in soup.select_one('title').get_text(' ', strip=True).casefold():
+        raise ValueError('Provider access challenge; automatic browsing is disabled')
+    return {'status': 'unavailable', 'options': []}
+
+
+def resolve_custom_media_source(provider, page_url, quality, *, cancel_check=None, deadline=None):
+    """Resolve one source for a transfer; the ephemeral URL must not be persisted."""
+    page_url = custom_source_url(provider, page_url, kind='detail')
+    if provider in {'JoysPorn', 'RexPorn'}:
+        if quality != 'provider-default':
+            raise ValueError('This provider exposes only its visible default download quality')
+        source_url = _playwright_provider_default(provider, page_url, cancel_check=cancel_check, deadline=deadline)
+        custom_source_url(provider, source_url, kind='media')
+        return {'url': source_url, 'quality': quality, 'referer': page_url, 'provider': provider}
+    soup = _custom_detail(provider, page_url, cancel_check=cancel_check, deadline=deadline)
+    sources = _full_quality_sources(provider, page_url, soup)
+    if not sources:
+        raise ValueError('Provider detail page did not expose a direct MP4 source')
+    available = sorted(sources, key=int)
+    if quality == 'highest':
+        selected = available[-1]
+    elif quality == 'lowest':
+        selected = available[0]
+    elif isinstance(quality, str) and re.fullmatch(r'\d{3,4}', quality) and quality in sources:
+        selected = quality
+    else:
+        raise ValueError('Requested provider quality is not available on the current detail page')
+    source_url = custom_source_url(provider, sources[selected], kind='media')
+    return {'url': source_url, 'quality': selected, 'referer': page_url, 'provider': provider}
+
+
+def download_custom_media_source(provider, page_url, quality, folder, cancel, progress, *, deadline=None):
+    """Stream one validated public source to a private temporary file with cancellation."""
+    resolved = resolve_custom_media_source(provider, page_url, quality, cancel_check=cancel.is_set, deadline=deadline)
+    source_url = resolved['url']
+    if provider in {'JoysPorn', 'RexPorn'}:
+        custom_source_url(provider, source_url, kind='media')
+    else:
+        parts = urllib.parse.urlsplit(source_url)
+        if parts.scheme != 'https' or parts.hostname != 'www.fullporn.to' or parts.port not in (None, 443) or parts.username or parts.password or parts.fragment:
+            raise ValueError('Provider media URL is outside the source allowlist')
+    request = urllib.request.Request(source_url, headers={
+        'User-Agent': 'NileframeFlow/0.1 (public video transfer)', 'Referer': resolved['referer'],
+    })
+
+    class StrictSourceRedirect(urllib.request.HTTPRedirectHandler):
+        max_redirections = 3
+        max_repeats = 3
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if provider in {'JoysPorn', 'RexPorn'}:
+                if not _is_vstor_url(newurl):
+                    raise ValueError('Provider source redirected outside the media allowlist')
+            else:
+                parts = urllib.parse.urlsplit(newurl)
+                if parts.scheme != 'https' or parts.hostname != 'www.fullporn.to' or parts.port not in (None, 443) or parts.username or parts.password or parts.fragment:
+                    raise ValueError('Provider source redirected outside the media allowlist')
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    destination = folder / ('source-' + (resolved['quality'] if resolved['quality'] else 'default') + '.mp4')
+    temporary = destination.with_suffix(destination.suffix + '.partial')
+    timeout = 30 if deadline is None else min(30, deadline - time.monotonic())
+    if timeout <= 0 or cancel.is_set():
+        raise StopWork()
+    try:
+        with urllib.request.build_opener(StrictSourceRedirect()).open(request, timeout=timeout) as response:
+            final_url = response.geturl()
+            if provider in {'JoysPorn', 'RexPorn'} and not _is_vstor_url(final_url):
+                raise ValueError('Provider source redirected outside the media allowlist')
+            if provider == 'FullPorn':
+                parts = urllib.parse.urlsplit(final_url)
+                if parts.scheme != 'https' or parts.hostname != 'www.fullporn.to' or parts.port not in (None, 443) or parts.username or parts.password or parts.fragment:
+                    raise ValueError('Provider source redirected outside the media allowlist')
+            content_type = (response.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            if content_type not in {'video/mp4', 'application/octet-stream'}:
+                raise ValueError('Provider response was not a video stream')
+            total = int(response.headers.get('Content-Length') or 0)
+            free_bytes = shutil.disk_usage(folder).free
+            if total < 0 or total > free_bytes:
+                raise ValueError('Provider video exceeds available runner storage')
+            with temporary.open('wb') as output:
+                done = 0
+                while True:
+                    if _custom_cancelled(cancel.is_set, deadline):
+                        raise StopWork()
+                    sock = getattr(getattr(getattr(response, 'fp', None), 'raw', None), '_sock', None)
+                    if sock is not None:
+                        remaining = 30 if deadline is None else max(.1, min(30, deadline - time.monotonic()))
+                        sock.settimeout(remaining)
+                    piece = getattr(response, 'read1', response.read)(1024 * 1024)
+                    if not piece:
+                        break
+                    if done + len(piece) > free_bytes:
+                        raise ValueError('Provider video exceeds available runner storage')
+                    output.write(piece)
+                    done += len(piece)
+                    progress(done, total, 0, 'bytes')
+                output.flush()
+                os.fsync(output.fileno())
+            if done <= 0 or total and done != total:
+                raise ValueError('Provider video transfer ended before completion')
+        os.replace(temporary, destination)
+        return destination
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def custom_browse_listing(task, *, cancel_check=None, deadline=None):
+    provider = task['provider']
+    category = task.get('category', 'feed:latest')
+    if category == 'latest':
+        category = 'feed:latest'
+    page, offset = task.get('page', 1), task.get('offset', 0)
+    query = str(task.get('query') or '').strip()
+    if type(page) is not int or not 1 <= page <= 10000 or type(offset) is not int or not 0 <= offset <= 100000 or len(query) > 120:
+        raise ValueError('Invalid browse request')
+    if category == '__categories__':
+        if query or page != 1 or offset:
+            raise ValueError('Invalid category discovery request')
+        return {'categories': _custom_categories(provider, cancel_check=cancel_check, deadline=deadline),
+                'items': [], 'hasNext': False, 'nextOffset': None}
+    if category == '__quality__':
+        page_url = custom_source_url(provider, query, kind='detail')
+        detail = _custom_detail(provider, page_url, cancel_check=cancel_check, deadline=deadline)
+        title_node = detail.select_one('h1') or detail.select_one('meta[property="og:title"]') or detail.select_one('title')
+        title = (title_node.get('content') if title_node and title_node.name == 'meta' else title_node.get_text(' ', strip=True) if title_node else '')
+        title = bounded_text(title, 200).strip()
+        item = {'url': page_url, 'title': title or 'Video detail', 'thumbnail': '', 'duration': '', 'referenceCode': infer_reference_code(page_url, title),
+            'quality': custom_quality(provider, page_url, cancel_check=cancel_check, deadline=deadline, detail_soup=detail)}
+        return {'items': [item], 'hasNext': False, 'nextOffset': None}
+    category_url = query if category.startswith('category:') else None
+    search_query = '' if category_url else query
+    base, form = _custom_base(provider, category, search_query, category_url)
+    if page > 1 and (form or search_query and provider in {'RexPorn', 'FullPorn'}):
+        first = _custom_fetch_html(provider, base, kind='listing', form=form, cancel_check=cancel_check, deadline=deadline)
+        target = None
+        wanted = str(page)
+        for anchor in first.select('a[href]'):
+            label = anchor.get_text(' ', strip=True)
+            is_next = page == 2 and ('next' in (anchor.get('rel') or []) or label.casefold() in {'next', 'next »', '» next', '›'})
+            if label == wanted or is_next:
+                candidate = urllib.parse.urljoin(base, anchor.get('href') or '')
+                try:
+                    target = custom_source_url(provider, candidate, kind='listing')
+                    break
+                except ValueError:
+                    continue
+        if not target:
+            raise ValueError('Provider search pagination continuation is unavailable')
+        url, form = target, None
+    else:
+        url = _custom_page_url(provider, base, page)
+    soup = _custom_fetch_html(provider, url, kind='listing', form=form, cancel_check=cancel_check, deadline=deadline)
+    rows = _custom_video_rows(provider, soup, url)
+    has_source_next = _custom_has_next(provider, soup, base, page)
+    items, next_offset = [], None
+    for index in range(offset, len(rows)):
+        if _custom_cancelled(cancel_check, deadline):
+            raise StopWork()
+        row = rows[index]
+        item = {key: row[key] for key in ('url', 'title', 'thumbnail', 'duration', 'referenceCode')}
+        item['quality'] = {'status': 'not_checked', 'options': []}
+        if row.get('publishedAt') is not None:
+            item['publishedAt'] = row['publishedAt']
+        candidate = {'claimToken': task.get('claimToken', ''), 'items': [*items, item],
+                     'hasNext': True, 'nextOffset': index + 1}
+        if len(items) >= 100 or len(json.dumps(candidate).encode('utf-8')) > 250000:
+            next_offset = index
+            break
+        items.append(item)
+    return {'items': items, 'hasNext': bool(has_source_next or next_offset is not None), 'nextOffset': next_offset}
+
+
 def browse_listing(task, *, cancel_check=None, deadline=None):
     """Read one source page without creating a download or contacting a destination."""
+    if task.get('provider') in CUSTOM_SOURCE_SITES:
+        return custom_browse_listing(task, cancel_check=cancel_check, deadline=deadline)
     from uav_downloader.apps.watch_categories import SITES, find_target, iter_targets
     provider = task['provider']
     if provider not in SITES:
@@ -2650,6 +3338,23 @@ class Worker:
             return existing[0]
         self.checkpoint(job, 'downloading')
         parsed = checked_url(job['source_url'], self.allow_loopback)
+        custom_provider = custom_provider_for_url(job['source_url'])
+        last_report = [float('-inf')]
+        report_lock = threading.Lock()
+        def progress(done, total, _speed, unit):
+            self.check_stop(cancel)
+            if unit == 'segments' and total and 0 <= done <= total <= 2147483647:
+                counters = {'segmentsDone': int(done), 'segmentsTotal': int(total)}
+            elif unit == 'bytes':
+                counters = {'bytes': int(done), **({'totalBytes': int(total)} if total else {})}
+            else:
+                return
+            with report_lock:
+                if time.monotonic() - last_report[0] < 5 and done != total:
+                    return
+                last_report[0] = time.monotonic()
+            self.checkpoint(job, 'downloading', cancel=cancel, **counters)
+
         if self.allow_loopback and parsed.hostname in {'localhost', '127.0.0.1', '::1'}:
             # Isolated sample mode uses a generated local video; production
             # downloads always invoke the installed UAV adapter below.
@@ -2658,25 +3363,23 @@ class Worker:
                 while chunk := source.read(1024 * 1024):
                     self.check_stop(cancel)
                     output.write(chunk)
+        elif custom_provider:
+            provider = custom_provider
+            try:
+                path = download_custom_media_source(provider, job['source_url'], job['quality'], folder, cancel,
+                                                    progress, deadline=self.deadline - 30)
+            except StopWork:
+                raise
+            except (ValueError, OSError, TimeoutError, urllib.error.URLError):
+                raise RemoteError(502, 'source_download_failed',
+                                  'The selected source could not be resolved or downloaded from its public page.',
+                                  operation='resolve_source') from None
         else:
             from uav_downloader.web.queue import run_download, validate_job
             try:
                 settings = validate_job({'url': job['source_url'], 'resolution': job['quality'], 'max_workers': 4})
             except ValueError:
                 raise RemoteError(400, 'source_settings_invalid', 'The source URL or download settings were rejected by the maintained adapter.', operation='validate_source') from None
-            last_report = [float('-inf')]
-            report_lock = threading.Lock()
-            def progress(done, total, _speed, unit):
-                self.check_stop(cancel)
-                if unit=='segments' and total and 0<=done<=total<=2147483647:
-                    counters={'segmentsDone':int(done),'segmentsTotal':int(total)}
-                elif unit=='bytes':
-                    counters={'bytes':int(done),**({'totalBytes':int(total)} if total else {})}
-                else:return
-                with report_lock:
-                    if time.monotonic()-last_report[0]<5 and done!=total:return
-                    last_report[0] = time.monotonic()
-                self.checkpoint(job, 'downloading', cancel=cancel, **counters)
             try:
                 downloaded = run_download(settings, folder, cancel, progress)
             except ValueError as error:
@@ -3084,24 +3787,55 @@ class Worker:
 
     def scan(self, scan):
         try:
-            from uav_downloader.apps.watch_categories import SITES, find_target, iter_targets
             provider = scan['provider']
-            browser = SITES[provider]['browser']
-            if scan['category'] == 'latest':
-                preferred = 'feed:latest' if provider in {'JableTV', 'MissAV', 'SupJav'} else 'sort:latest-upload' if provider == 'Hanime1' else None
-                target = find_target(provider, preferred) if preferred else None
-                target = target or next(iter(iter_targets(provider)))
+            custom = provider in CUSTOM_SOURCE_SITES
+            browser = None
+            category = scan.get('category', 'latest')
+            category_url = scan.get('categoryUrl')
+            if custom:
+                if category == 'latest':
+                    category = 'feed:latest'
+                if category.startswith('category:') and not category_url:
+                    category_url = next((item['url'] for item in _custom_categories(
+                        provider, cancel_check=self.stop.is_set, deadline=self.deadline - 60
+                    ) if item['id'] == category), None)
+                if category.startswith('category:') and not category_url:
+                    raise ValueError('Watcher category is no longer available at the source')
             else:
-                target = find_target(provider, scan['category'])
-            if not target:
-                raise ValueError('Unknown watcher category')
+                from uav_downloader.apps.watch_categories import SITES, find_target, iter_targets
+                browser = SITES[provider]['browser']
+                if category == 'latest':
+                    preferred = 'feed:latest' if provider in {'JableTV', 'MissAV', 'SupJav'} else 'sort:latest-upload' if provider == 'Hanime1' else None
+                    target = find_target(provider, preferred) if preferred else None
+                    target = target or next(iter(iter_targets(provider)))
+                else:
+                    target = find_target(provider, category)
+                if not target:
+                    raise ValueError('Unknown watcher category')
             fingerprints = set()
             for page in range(1, 11):
                 if self.stop.is_set() or time.monotonic() > self.deadline - 60:
                     raise StopWork()
-                base = target['url']
-                url = (base + ('&' if '?' in base else '?') + 'sort_by=post_date&from=' + str(page)) if provider == 'JableTV' else browser.page_url(base, page) if page > 1 else base
-                rows = browser.fetch_page(url)
+                if custom:
+                    rows, offset, has_next = [], 0, False
+                    while True:
+                        result = custom_browse_listing({
+                            'provider': provider, 'category': category,
+                            'query': category_url or '', 'page': page, 'offset': offset,
+                        }, cancel_check=self.stop.is_set, deadline=self.deadline - 60)
+                        rows.extend(result['items'])
+                        has_next = result['hasNext']
+                        next_offset = result['nextOffset']
+                        if next_offset is None:
+                            break
+                        if next_offset <= offset:
+                            raise ValueError('Watcher pagination did not advance')
+                        offset = next_offset
+                else:
+                    base = target['url']
+                    url = (base + ('&' if '?' in base else '?') + 'sort_by=post_date&from=' + str(page)) if provider == 'JableTV' else browser.page_url(base, page) if page > 1 else base
+                    rows = browser.fetch_page(url)
+                    has_next = getattr(rows, 'has_next', True)
                 fingerprint = tuple(sorted(row.get('url', '') for row in rows))
                 if not rows or fingerprint in fingerprints:
                     break
@@ -3116,7 +3850,11 @@ class Worker:
                         items = []
                         last_report = time.monotonic()
                     try:
-                        published = published_date(row, browser)
+                        if custom:
+                            value = row.get('publishedAt')
+                            published = value if type(value) is int else parse_date(value)
+                        else:
+                            published = published_date(row, browser)
                     except Exception:
                         published = None
                     if published is not None and published < scan['baseline']:
@@ -3124,7 +3862,7 @@ class Worker:
                     items.append({'url': row['url'], 'title': (row.get('title') or row['url'])[:200],
                                   'referenceCode': infer_reference_code(row['url'], row.get('title') or ''), 'publishedAt': published})
                 self.api('/scans/' + scan['id'] + '/result', {'claimToken': scan['claimToken'], 'items': items, 'complete': False})
-                if historical == len(rows) or getattr(rows, 'has_next', True) is False:
+                if historical == len(rows) or has_next is False:
                     break
             self.api('/scans/' + scan['id'] + '/result', {'claimToken': scan['claimToken'], 'items': [], 'complete': True})
         except Exception as error:
@@ -3180,9 +3918,14 @@ def main():
             worker.browse_idle_until = state['idleUntil']
         if probe:
             ready = state['hasWork']
+            # Flow owns the due-work decision for both transfer and browse
+            # runners; browse quality tasks for JoysPorn/RexPorn need the same
+            # Chromium runtime as their later transfer tasks.
+            browser_required = bool(ready and state.get('browserRequired') is True)
             if os.environ.get('GITHUB_OUTPUT'):
                 with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
                     output.write('has_work=' + str(ready).lower() + '\n')
+                    output.write('browser_required=' + str(browser_required).lower() + '\n')
             print('Queued work is available.' if ready else 'No work is due.', flush=True)
             return
         for name in ('SIGINT', 'SIGTERM'):

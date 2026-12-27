@@ -319,7 +319,21 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
         assert.ok(account.reservationCount>=1);
         assert.ok(account.reservations.some(row=>row.id===reservationId&&row.state==='uncertain'&&row.repository_id==='42'&&row.slot===5&&row.purpose==='transfer'&&row.run_id===null));
         assert.equal(JSON.stringify(account.reservations).includes('fixture-token'),false);
+          const retiredId=crypto.randomUUID(),retiredAt=now(),evidence={complete:true,workflowPath:'.github/workflows/flow-worker.yml',
+            repositories:[{repositoryId:'42',checkedAt:retiredAt,statusCounts:{queued:0,in_progress:0,completed:0}}]};
+          await db.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at,repository_id,slot,capacity_protocol,kind,purpose,
+            absence_count,absence_first_at,absence_last_at,absence_last_evidence,retired_at,retirement_reason)
+            VALUES(?,?,'completed',?,?,?,5,0,'dispatch','transfer',2,?,?,?::jsonb,?,'confirmed_absent_after_two_complete_inventories')`)
+            .bind(retiredId,accountId,retiredAt-3600,retiredAt,'42',retiredAt-1800,retiredAt-900,JSON.stringify(evidence),retiredAt).run();
+          const retiredList=await expect(await call('/github/accounts'),200);
+          const retiredAccount=(retiredList.accounts as {id:string;retiredReservationCount:number;retiredReservations:{id:string;
+            retirement_reason:string;retirement_evidence:typeof evidence}[]}[]).find(entry=>entry.id===accountId);
+          assert.ok(retiredAccount);assert.ok(retiredAccount.retiredReservationCount>=1);
+          const diagnostic=retiredAccount.retiredReservations.find(row=>row.id===retiredId);
+          assert.equal(diagnostic?.retirement_reason,'confirmed_absent_after_two_complete_inventories');
+          assert.deepEqual(diagnostic?.retirement_evidence,evidence);
         await db.prepare('DELETE FROM dispatches WHERE id=?').bind(reservationId).run();
+          await db.prepare('DELETE FROM dispatches WHERE id=?').bind(retiredId).run();
       });
       for(let i=0;i<5;i++)await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/test-'+i+'/',panelId:'panel',title:'Fixture '+i}),201);
       await expect(await call('/github/auto',{}),200);
@@ -570,7 +584,15 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/worker/claim',{workerId:'wrong-role'},browseToken),403);
     await expect(await call('/worker/metadata/claim',{},browseToken),403);
     const catalog=await expect(await call('/browse/catalog'),200);
-    assert.equal(catalog.sites.length,5);
+    assert.equal(catalog.sites.length,10);
+    assert.equal(catalog.sites.find((site:{id:string})=>site.id==='JoysPorn')?.available,true);
+    assert.equal(catalog.sites.find((site:{id:string})=>site.id==='FullPorn')?.qualityMode,'variants');
+    assert.ok(catalog.sites.find((site:{id:string})=>site.id==='FullPorn')?.groups.some((group:{targets:{id:string}[]})=>group.targets.some(target=>target.id==='feed:top-rated')));
+    assert.equal(catalog.sites.find((site:{id:string})=>site.id==='JOSPorn')?.available,false);
+    assert.equal(catalog.sites.find((site:{id:string})=>site.id==='HQPorner')?.available,false);
+    await expect(await call('/browse/pages',{provider:'JOSPorn',category:'feed:latest',page:1}),503);
+    await expect(await call('/browse/pages',{provider:'HQPorner',category:'feed:latest',page:1}),503);
+    await expect(await call('/watchers',{name:'Unavailable fixture',provider:'JOSPorn',category:'feed:latest',panelId:'panel'}),400);
     assert.equal(catalog.workerReady,false);
     await expect(await call('/browse/pages',value),409);
     await db.prepare("UPDATE accounts SET enabled=1,state='ready',repository_id='listing-fixture' WHERE id='account'").run();
@@ -583,6 +605,63 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal(await db.prepare('SELECT last_activity FROM browse_runtime WHERE id=1').first('last_activity'),beforePoll);
     const warm=await expect(await call('/worker/work-state',undefined,browseToken),200);
     assert.equal(warm.hasWork,true);assert.equal(warm.purpose,'browse');assert.equal(warm.idleSeconds,3600);
+
+    const categories=(await expect(await call('/browse/categories',{provider:'JoysPorn'}),200)).page;
+    assert.equal(categories.category,'__categories__');
+    assert.equal((await expect(await call('/worker/work-state',undefined,browseToken),200)).browserRequired,false);
+    const categoryTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
+    assert.equal(categoryTask.id,categories.id);assert.equal(categoryTask.provider,'JoysPorn');
+    await expect(await call('/worker/browse/'+categories.id+'/result',{claimToken:categoryTask.claimToken,items:[],categories:[
+      {id:'category:sample',name:'Sample category',url:'https://joysporn.com/cat/sample/'},
+    ],hasNext:false,nextOffset:null},browseToken),200);
+    const categoryPage=(await expect(await call('/browse/pages',{provider:'JoysPorn',category:'category:sample',page:1,offset:0,query:''}),200)).page;
+    const categoryWatcher=await expect(await call('/watchers',{name:'Joys sample category',provider:'JoysPorn',category:'category:sample',panelId:'panel',intervalMinutes:360}),201);
+    assert.equal(categoryWatcher.enabled,false);
+    await expect(await call('/watchers',{name:'Unknown Joys category',provider:'JoysPorn',category:'category:missing',panelId:'panel'}),400);
+    await db.prepare('DELETE FROM watchers WHERE id=?').bind(categoryWatcher.id).run();
+    const listingTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
+    assert.equal(listingTask.id,categoryPage.id);assert.equal(listingTask.query,'https://joysporn.com/cat/sample/');
+    const joyVideo={url:'https://joysporn.com/view/90001/',title:'Joys fixture video'};
+    await expect(await call('/worker/browse/'+categoryPage.id+'/result',{claimToken:listingTask.claimToken,items:[joyVideo],hasNext:false,nextOffset:null},browseToken),200);
+    const joyReady=(await expect(await call('/browse/pages/'+categoryPage.id),200)).page;
+    const joyItem=joyReady.items[0];
+    await expect(await call('/browse/transfers',{panelId:'panel',quality:'highest',items:[{pageId:categoryPage.id,videoId:joyItem.id,quality:'1080'}]}),409);
+    const qualityPage=(await expect(await call('/browse/quality',{pageId:categoryPage.id,videoId:joyItem.id}),200)).page;
+    assert.equal(qualityPage.items.length,1,'A queued quality check must retain the selected video while the runner starts.');
+    assert.equal(qualityPage.items[0].id,joyItem.id);
+    assert.equal(qualityPage.items[0].url,joyItem.url);
+    assert.equal((await expect(await call('/worker/work-state',undefined,browseToken),200)).browserRequired,true);
+    const qualityTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
+    assert.equal(qualityTask.id,qualityPage.id);assert.equal(qualityTask.category,'__quality__');assert.equal(qualityTask.query,joyVideo.url);
+    await expect(await call('/worker/browse/'+qualityPage.id+'/result',{claimToken:qualityTask.claimToken,items:[{
+      ...joyVideo,quality:{status:'unavailable',options:[]},
+    }],hasNext:false,nextOffset:null},browseToken),200);
+    const qualityReady=(await expect(await call('/browse/pages/'+qualityPage.id),200)).page;
+    assert.deepEqual(qualityReady.items[0].quality,{status:'unavailable',options:[]});
+    await expect(await call('/browse/transfers',{panelId:'panel',quality:'highest',items:[{pageId:categoryPage.id,videoId:joyItem.id,quality:'1080'}]}),409);
+    const joyTransfer=(await expect(await call('/browse/transfers',{panelId:'panel',quality:'highest',items:[{pageId:categoryPage.id,videoId:joyItem.id,quality:'provider-default'}]}),201)).jobs;
+    assert.equal(joyTransfer.length,1);assert.equal(joyTransfer[0].quality,'provider-default');
+    assert.equal((await expect(await call('/worker/work-state',undefined,workerToken),200)).browserRequired,true);
+    await db.prepare("UPDATE jobs SET status='completed',stage='completed' WHERE id=?").bind(joyTransfer[0].id).run();
+    const fullPage=(await expect(await call('/browse/pages',{provider:'FullPorn',category:'feed:latest',page:1,offset:0,query:''}),200)).page;
+    const fullTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
+    const fullVideo={url:'https://fullporn.to/videos/90002/full-fixture/',title:'FullPorn fixture video'};
+    await expect(await call('/worker/browse/'+fullPage.id+'/result',{claimToken:fullTask.claimToken,items:[fullVideo],hasNext:false,nextOffset:null},browseToken),200);
+    const fullReady=(await expect(await call('/browse/pages/'+fullPage.id),200)).page,fullItem=fullReady.items[0];
+    await expect(await call('/browse/transfers',{panelId:'panel',quality:'highest',items:[{pageId:fullPage.id,videoId:fullItem.id,quality:'2160'}]}),409);
+    const fullQuality=(await expect(await call('/browse/quality',{pageId:fullPage.id,videoId:fullItem.id}),200)).page;
+    assert.equal(fullQuality.items[0].id,fullItem.id);
+    assert.equal(fullQuality.items[0].url,fullItem.url);
+    const fullQualityTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
+    assert.equal(fullQualityTask.id,fullQuality.id);assert.equal(fullQualityTask.query,fullVideo.url);
+    await expect(await call('/worker/browse/'+fullQuality.id+'/result',{claimToken:fullQualityTask.claimToken,items:[
+      {...fullVideo,quality:{status:'available',options:['480','720','2160']}},
+    ],hasNext:false,nextOffset:null},browseToken),200);
+    const fullTransfer=(await expect(await call('/browse/transfers',{panelId:'panel',quality:'highest',items:[{pageId:fullPage.id,videoId:fullItem.id,quality:'2160'}]}),201)).jobs;
+    assert.equal(fullTransfer[0].quality,'2160');
+    await db.prepare("UPDATE jobs SET status='completed',stage='completed' WHERE id=?").bind(fullTransfer[0].id).run();
+    await db.prepare("DELETE FROM source_pages WHERE provider='JoysPorn'").run();
+    await db.prepare("DELETE FROM source_pages WHERE provider='FullPorn'").run();
 
     await expect(await call('/browse/pages',{...value,category:'not-real'}),400);
     const requests=await Promise.all(Array.from({length:8},()=>call('/browse/pages',value)));
@@ -600,18 +679,20 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/worker/browse/'+task.id+'/result',{claimToken:task.claimToken,items:[{url:'https://missav.ai/foreign/',title:'Wrong site'}],hasNext:false},browseToken),400);
     await expect(await result('z'.repeat(43)),409);
     await expect(await result(),200);
-    const ready=(await expect(await call('/browse/pages/'+page.id),200)).page;
+    const ready=(await expect(await call('/browse/pages/'+page.id),200)).page as {items:Array<{id:string;url:string;thumbnail:string}>;nextOffset:number|null};
     assert.equal(ready.items.length,2);assert.equal(ready.items[1].thumbnail,'');assert.equal(ready.nextOffset,2);
     assert.equal(ready.items[0].id,await digest(items[0].url));
     assert.equal((await expect(await call('/browse/pages',value),200)).page.status,'ready');
     assert.equal((await expect(await call('/worker/browse/claim',{},browseToken),200)).task,null);
-    const selection={panelId:'panel',quality:'720',items:ready.items.map((item:any)=>({pageId:page.id,videoId:item.id}))};
+    const selection={panelId:'panel',quality:'720',items:ready.items.map(item=>({pageId:page.id,videoId:item.id}))};
     await expect(await call('/browse/transfers',{...selection,panelId:'unselected'}),409);
     await expect(await call('/browse/transfers',{...selection,items:[selection.items[0],{pageId:page.id,videoId:'0'.repeat(64)}]}),409);
     assert.equal(await db.prepare('SELECT count(*) AS n FROM jobs WHERE title LIKE ?').bind('Browse fixture%').first('n'),0);
     const [one,two]=await Promise.all([call('/browse/transfers',selection),call('/browse/transfers',selection)]);
-    const first=await expect(one,201),second=await expect(two,201);
+    const first=await expect(one,201) as {jobs:Array<{id:string;quality:string;asset_id:string;upload_id:string}>};
+    const second=await expect(two,201) as {jobs:Array<{id:string}>};
     assert.equal(first.jobs.length,2);
+    assert.deepEqual(first.jobs.map(job=>job.quality),['720','720']);
     assert.notEqual(first.jobs[0].asset_id,first.jobs[1].asset_id);
     assert.notEqual(first.jobs[0].upload_id,first.jobs[1].upload_id);
     assert.deepEqual(first.jobs.map((job:any)=>job.id).sort(),second.jobs.map((job:any)=>job.id).sort());

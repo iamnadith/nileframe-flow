@@ -68,7 +68,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     if(path[2]==='/actions/workflows/flow-worker.yml/runs'){
       const matching=runs.filter(run=>(run.repository_id??run.account)===repositoryId&&!run.hidden&&(!url.searchParams.has('event')||run.event===url.searchParams.get('event'))
         &&(!url.searchParams.has('status')||run.status===url.searchParams.get('status')));
-      const page=Number(url.searchParams.get('page')||1);return Response.json({workflow_runs:matching.slice((page-1)*100,page*100)});
+      const page=Number(url.searchParams.get('page')||1);return Response.json({total_count:matching.length,workflow_runs:matching.slice((page-1)*100,page*100)});
     }
     if(path[2].startsWith('/actions/runs/')){
       if(path[2].endsWith('/cancel')){
@@ -566,13 +566,74 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await pool(env,'manual','1');assert.equal(posts,1);
     assert.equal(await db.prepare("SELECT count(*)::int n FROM dispatches WHERE state<>'completed' AND account_id='1'").first('n'),2);
   });
-  async function legacyReservation(account='1',extra:{sha?:string;budget?:number;slot?:number}={}){
+  async function legacyReservation(account='1',extra:{sha?:string;budget?:number;slot?:number;repositoryId?:string|null}={}){
     const id=crypto.randomUUID(),created=now()-172800;
+    const repositoryId=extra.repositoryId===undefined?account:extra.repositoryId;
     await db.prepare(`INSERT INTO dispatches(id,account_id,state,purpose,created_at,updated_at,repository_id,slot,capacity_protocol,admission_sha,runner_slots)
       VALUES(?,?,'uncertain','transfer',?,?,?,?,?,?,?)`)
-      .bind(id,account,created,created,account,extra.slot??null,extra.sha?1:0,extra.sha??null,extra.budget??null).run();
+      .bind(id,account,created,created,repositoryId,extra.slot??null,extra.sha?1:0,extra.sha??null,extra.budget??null).run();
     return id;
   }
+  await t.test('an unresolved reservation is released only after two complete inventories separated by the grace period',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    const id=await legacyReservation();await transfer(1);
+    await pool(env,'inspect','1');
+    const first=await db.prepare('SELECT state,absence_count,absence_first_at,absence_last_at,retired_at FROM dispatches WHERE id=?').bind(id).first<{
+      state:string;absence_count:number;absence_first_at:number|null;absence_last_at:number|null;retired_at:number|null;
+    }>();
+    assert.equal(first?.state,'uncertain');assert.equal(first?.absence_count,1);
+    assert.ok(first?.absence_first_at&&first.absence_last_at);assert.equal(first?.retired_at,null);
+    await db.prepare('UPDATE dispatches SET absence_first_at=?,absence_last_at=? WHERE id=?').bind(now()-30*60,now()-30*60,id).run();
+    await pool(env,'inspect','1');
+    const retired=await db.prepare('SELECT state,absence_count,absence_first_at,absence_last_at,retired_at,retirement_reason,absence_first_evidence,absence_last_evidence FROM dispatches WHERE id=?').bind(id).first<{
+      state:string;absence_count:number;absence_first_at:number;absence_last_at:number;retired_at:number;retirement_reason:string;
+      absence_first_evidence:{complete:boolean;workflowPath:string;repositories:{repositoryId:string;statusCounts:Record<string,number>}[]};
+      absence_last_evidence:{complete:boolean;checkedAt:number};
+    }>();
+    assert.equal(retired?.state,'completed');assert.equal(retired?.absence_count,2);
+    assert.equal(retired?.retirement_reason,'confirmed_absent_after_two_complete_inventories');
+    assert.ok(retired?.retired_at&&retired.absence_first_at<retired.absence_last_at);
+    assert.equal(retired?.absence_first_evidence.complete,true);
+    assert.equal(retired?.absence_first_evidence.workflowPath,'.github/workflows/flow-worker.yml');
+    assert.deepEqual(retired?.absence_first_evidence.repositories.map(row=>row.repositoryId),['1']);
+    assert.equal(retired?.absence_last_evidence.complete,true);
+    assert.deepEqual(await db.prepare("SELECT status,stage FROM jobs WHERE id='job-1'").first(),{status:'queued',stage:'queued'});
+  });
+  await t.test('a late completed run receipt clears absence evidence and wins over retirement',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    const id=await legacyReservation();await pool(env,'inspect','1');
+    await db.prepare('UPDATE dispatches SET absence_first_at=?,absence_last_at=? WHERE id=?').bind(now()-30*60,now()-30*60,id).run();
+    const late=addRun({display_title:'Flow '+id+' slot 1',status:'completed'});
+    await pool(env,'inspect','1');
+    const row=await db.prepare('SELECT state,run_id,absence_count,absence_first_at,absence_last_at,retired_at,retirement_reason FROM dispatches WHERE id=?').bind(id).first();
+    assert.deepEqual(row,{state:'completed',run_id:String(late.id),absence_count:0,absence_first_at:null,absence_last_at:null,retired_at:null,retirement_reason:null});
+  });
+  await t.test('GitHub workflow run paths with a branch suffix still match the exact worker workflow',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    const id=await legacyReservation();
+    const run=addRun({display_title:'Flow '+id+' slot 1',path:'.github/workflows/flow-worker.yml@main'});
+    await pool(env,'inspect','1');
+    const row=await db.prepare('SELECT state,run_id,absence_count FROM dispatches WHERE id=?').bind(id).first();
+    assert.deepEqual(row,{state:'observed',run_id:String(run.id),absence_count:0});
+  });
+  await t.test('an incomplete capped GitHub run inventory cannot retire an unresolved reservation',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    const id=await legacyReservation();for(let index=0;index<1001;index++)addRun({status:'completed'});
+    await assert.rejects(pool(env,'inspect','1'),/Too many worker runs to verify capacity safely/);
+    const row=await db.prepare('SELECT state,absence_count,retired_at FROM dispatches WHERE id=?').bind(id).first();
+    assert.deepEqual(row,{state:'uncertain',absence_count:0,retired_at:null});
+  });
+  await t.test('a null-repository legacy reservation requires complete evidence from current and prior repositories',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at) VALUES('1','3','main','previous-source',?)").bind(now()).run();
+    const id=await legacyReservation('1',{repositoryId:null});
+    await pool(env,'inspect','1');
+    const row=await db.prepare('SELECT absence_count,absence_first_evidence FROM dispatches WHERE id=?').bind(id).first<{
+      absence_count:number;absence_first_evidence:{repositories:{repositoryId:string}[]};
+    }>();
+    assert.equal(row?.absence_count,1);
+    assert.deepEqual(row?.absence_first_evidence.repositories.map(repository=>repository.repositoryId),['1','3']);
+  });
   async function recoverBudget(){
     // A second inventory is allowed; elapsed time never releases a reservation.
     for(let pass=0;pass<3;pass++){

@@ -1,7 +1,7 @@
 'use client';
 
 import {useEffect,useRef,useState,type FormEvent} from 'react';
-import {ArrowDownToLine,ArrowLeft,ArrowRight,ArrowUpRight,CheckCheck,Clock3,Film,Globe2,Layers3,LoaderCircle,Play,RefreshCw,Search,Workflow,X} from 'lucide-react';
+import {ArrowDownToLine,ArrowLeft,ArrowRight,ArrowUpRight,CheckCheck,ChevronDown,Clock3,Film,Globe2,Layers3,LoaderCircle,Play,RefreshCw,Search,Workflow,X} from 'lucide-react';
 import {toast} from 'sonner';
 import {api,useResource,type Job,type Panel} from '@/lib/api';
 import {cn} from '@/lib/utils';
@@ -19,16 +19,20 @@ import {Skeleton} from './ui/skeleton';
 import {Tabs,TabsContent,TabsList,TabsTrigger} from './ui/tabs';
 import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from './ui/table';
 
-type SourceSite={id:string;name:string;groups:{id:string;name:string;targets:{id:string;name:string}[]}[]};
+type SourceSite={id:string;name:string;type:'jav'|'other';available:boolean;availabilityReason?:string;dynamicCategories:boolean;qualityMode:'variants'|'provider-default'|'none';watchable:boolean;groups:{id:string;name:string;targets:{id:string;name:string}[]}[]};
 type Criteria={provider:string;category:string;page:number;offset:number;query:string};
-type SourceVideo={id:string;url:string;title:string;thumbnail:string;duration:string;referenceCode:string};
-type SourcePage=Criteria&{id:string;status:'queued'|'running'|'ready'|'failed';items:SourceVideo[];hasNext:boolean;nextOffset:number|null;error:string|null;updatedAt:number};
-type Selection={pageId:string;videoId:string;title:string;provider:string};
-type Quality='highest'|'1080'|'720'|'480'|'360'|'lowest';
+type SourceVideo={id:string;url:string;title:string;thumbnail:string;duration:string;referenceCode:string;quality?:{status:'not_checked'|'available'|'unavailable';options:string[]}};
+type SourceCategory={id:string;name:string;url:string};
+type SourcePage=Criteria&{id:string;status:'queued'|'running'|'ready'|'failed';items:SourceVideo[];categories?:SourceCategory[];hasNext:boolean;nextOffset:number|null;error:string|null;updatedAt:number};
+type Quality='highest'|'2160'|'1080'|'720'|'480'|'360'|'lowest'|'provider-default';
+type Selection={pageId:string;videoId:string;url:string;title:string;provider:string;quality?:Quality};
+type QualityCheck={taskId?:string;status:'queued'|'running'|'available'|'unavailable'|'failed';options:string[];checkedAt?:number;error?:string};
 type BrowseRunner={state:'offline'|'starting'|'running';idleSeconds:number;lastActivityAt?:number|null;lastSeenAt?:number|null;idleUntil?:number|null;runUrl?:string;canStart:boolean;message?:string};
-const qualities:{value:Quality;label:string}[]=[{value:'highest',label:'Best available'},{value:'1080',label:'1080p'},{value:'720',label:'720p'},{value:'480',label:'480p'},{value:'360',label:'360p'},{value:'lowest',label:'Smallest available'}];
+const qualities:{value:Quality;label:string}[]=[{value:'highest',label:'Best available'},{value:'2160',label:'2160p'},{value:'1080',label:'1080p'},{value:'720',label:'720p'},{value:'480',label:'480p'},{value:'360',label:'360p'},{value:'lowest',label:'Smallest available'}];
+const qualityName=(value:Quality)=>value==='highest'?'Best available':value==='lowest'?'Smallest available':value==='provider-default'?'Site default':value+'p';
 const selectionLimit=50;
 const listingKey=(value:Criteria)=>JSON.stringify([value.provider,value.category,value.page,value.offset,value.query]);
+const qualityKey=(value:Pick<Selection,'provider'|'url'>)=>JSON.stringify([value.provider,value.url]);
 
 function BrowsingWorker(){
   const runner=useResource<BrowseRunner>('/browse/runner',true,10000);
@@ -105,20 +109,29 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
   const [task,setTask]=useState<SourcePage|null>(null);
   const [history,setHistory]=useState<Criteria[]>([]);
   const [pending,setPending]=useState(false);
+  const [dynamicCategories,setDynamicCategories]=useState<Record<string,SourceCategory[]>>({});
+  const [categoryStates,setCategoryStates]=useState<Record<string,{status:'loading'|'ready'|'failed';error?:string}>>({});
   const [loadError,setLoadError]=useState('');
   const [transferError,setTransferError]=useState('');
   const [selected,setSelected]=useState<Record<string,Selection>>({});
   const [panelId,setPanelId]=useState(panels[0]?.id??'');
   const [quality,setQuality]=useState<Quality>('highest');
+  const [qualityCache,setQualityCache]=useState<Record<string,QualityCheck>>({});
+  const [selectedExpanded,setSelectedExpanded]=useState(false);
   const [transferring,setTransferring]=useState(false);
   const controller=useRef<AbortController|null>(null);
+  const categoryRequests=useRef(new Map<string,AbortController>());
+  const qualityRequests=useRef(new Map<string,AbortController>());
   const timer=useRef<ReturnType<typeof setTimeout>|null>(null);
   const sequence=useRef(0);
   const initialPanel=useRef(!!panels[0]);
   useEffect(()=>{
     if(!initialPanel.current&&panels.length){initialPanel.current=true;setPanelId(panels[0].id);}
   },[panels]);
-  useEffect(()=>()=>{sequence.current++;controller.current?.abort();if(timer.current)clearTimeout(timer.current);},[]);
+  useEffect(()=>()=>{sequence.current++;controller.current?.abort();if(timer.current)clearTimeout(timer.current);
+    for(const request of categoryRequests.current.values())request.abort();
+    for(const request of qualityRequests.current.values())request.abort();
+  },[]);
 
   const key=listingKey(criteria);
   const site=catalog.data?.sites.find(value=>value.id===criteria.provider);
@@ -126,11 +139,31 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
   const visible=current?.items??[];
   const request=task&&listingKey(task)===key?task:null;
   const selections=Object.values(selected);
+  const visibleCategories=dynamicCategories[criteria.provider]??[];
   const selectedOnPage=visible.filter(video=>!!selected[video.id]).length;
   const allOnPage=visible.length>0&&selectedOnPage===visible.length;
   const selectedSources=new Set(selections.map(value=>value.provider)).size;
   const validPanel=panels.some(panel=>panel.id===panelId);
-  const queryLabel=criteria.query?'Search results for "'+criteria.query+'"':criteria.category==='latest'?'Latest videos':site?.groups.flatMap(group=>group.targets).find(target=>target.id===criteria.category)?.name??'Category videos';
+  const queryLabel=criteria.query?'Search results for "'+criteria.query+'"':criteria.category==='latest'?'Latest videos':site?.groups.flatMap(group=>group.targets).find(target=>target.id===criteria.category)?.name??visibleCategories.find(item=>item.id===criteria.category)?.name??'Category videos';
+  const effectiveQuality=(value:Selection)=>{
+    const selectedSite=catalog.data?.sites.find(item=>item.id===value.provider);
+    return value.quality??(selectedSite?.qualityMode==='provider-default'?'provider-default':quality);
+  };
+  const qualityNeedsReview=selections.some(value=>{
+    const selectedSite=catalog.data?.sites.find(item=>item.id===value.provider),chosen=effectiveQuality(value);
+    if(!selectedSite?.dynamicCategories||!/^\d{3,4}$/.test(chosen))return false;
+    const check=qualityCache[qualityKey(value)];
+    return check?.status!=='available'||!check.options.includes(chosen)||!check.checkedAt||Date.now()-check.checkedAt>600000;
+  });
+  function itemQualityOptions(value:Selection){
+    const selectedSite=catalog.data?.sites.find(item=>item.id===value.provider);
+    if(!selectedSite?.dynamicCategories)return qualities;
+    if(selectedSite.qualityMode==='provider-default')return [{value:'provider-default' as const,label:'Site default'}];
+    const check=qualityCache[qualityKey(value)];
+    if(check?.status==='available'&&check.options.some(option=>/^\d{3,4}$/.test(option)))
+      return [{value:'highest' as const,label:'Best available'},...check.options.filter(option=>/^\d{3,4}$/.test(option)).map(option=>({value:option as Quality,label:option+'p'})),{value:'lowest' as const,label:'Smallest available'}];
+    return [{value:'highest' as const,label:'Best available'}];
+  }
 
   async function load(next:Criteria,refresh=false){
     const version=++sequence.current;
@@ -161,9 +194,67 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
       accept(result.page);
     }catch(error){if(active()){setLoadError(error instanceof Error?error.message:'The site could not be loaded.');setPending(false);}}
   }
+  async function loadCategories(provider:string,refresh=false){
+    const selectedSite=catalog.data?.sites.find(value=>value.id===provider);
+    if(!selectedSite?.dynamicCategories||!selectedSite.available)return;
+    if(!refresh&&categoryStates[provider]?.status==='ready'&&dynamicCategories[provider]?.length)return;
+    if(categoryRequests.current.has(provider))return;
+    const activeController=new AbortController();categoryRequests.current.set(provider,activeController);
+    setCategoryStates(previous=>({...previous,[provider]:{status:'loading'}}));
+    const active=()=>!activeController.signal.aborted&&categoryRequests.current.get(provider)===activeController;
+    try{
+      const result=await api<{page:SourcePage}>('/browse/categories',{provider,refresh},'POST',activeController.signal);
+      let page=result.page;
+      if(page.provider!==provider||page.category!=='__categories__')throw new Error('The category response did not match the selected site.');
+      for(let attempt=0;attempt<80&&active()&&(page.status==='queued'||page.status==='running');attempt++){
+        setCategoryStates(previous=>({...previous,[provider]:{status:'loading'}}));
+        await new Promise(resolve=>setTimeout(resolve,1500));
+        if(!active())return;
+        page=(await api<{page:SourcePage}>('/browse/pages/'+encodeURIComponent(page.id),undefined,'GET',activeController.signal)).page;
+        if(page.provider!==provider||page.category!=='__categories__')throw new Error('The category response did not match the selected site.');
+      }
+      if(!active())return;
+      if(page.status!=='ready'||!page.categories?.length)throw new Error(page.error||'The site did not return categories. Retry the category list.');
+      setDynamicCategories(previous=>({...previous,[provider]:page.categories??[]}));
+      setCategoryStates(previous=>({...previous,[provider]:{status:'ready'}}));
+    }catch(error){
+      if(active())setCategoryStates(previous=>({...previous,[provider]:{status:'failed',error:error instanceof Error?error.message:'The category list could not be loaded.'}}));
+    }finally{if(categoryRequests.current.get(provider)===activeController)categoryRequests.current.delete(provider);}
+  }
+  async function checkQuality(value:Selection){
+    const key=qualityKey(value);
+    if(qualityRequests.current.has(key))return;
+    const activeController=new AbortController();qualityRequests.current.set(key,activeController);
+    const active=()=>!activeController.signal.aborted&&qualityRequests.current.get(key)===activeController;
+    setQualityCache(previous=>({...previous,[key]:{status:'queued',options:[]}}));
+    try{
+      let page=(await api<{page:SourcePage}>('/browse/quality',{pageId:value.pageId,videoId:value.videoId},'POST',activeController.signal)).page;
+      const valid=(candidate:SourcePage)=>candidate.provider===value.provider&&candidate.category==='__quality__'&&candidate.items.length===1&&candidate.items[0].id===value.videoId&&candidate.items[0].url===value.url;
+      if(!valid(page))throw new Error('The quality response did not match the selected video.');
+      for(let attempt=0;attempt<80&&active()&&(page.status==='queued'||page.status==='running');attempt++){
+        setQualityCache(previous=>({...previous,[key]:{taskId:page.id,status:page.status as 'queued'|'running',options:[]}}));
+        await new Promise(resolve=>setTimeout(resolve,1500));
+        if(!active())return;
+        page=(await api<{page:SourcePage}>('/browse/pages/'+encodeURIComponent(page.id),undefined,'GET',activeController.signal)).page;
+        if(!valid(page))throw new Error('The quality response did not match the selected video.');
+      }
+      if(!active())return;
+      if(page.status!=='ready')throw new Error(page.error||'The source quality check failed. Retry it.');
+      const result=page.items[0].quality;
+      if(!result||result.status==='not_checked')throw new Error('The source did not confirm its available qualities. Retry it.');
+      setQualityCache(previous=>({...previous,[key]:{taskId:page.id,status:result.status==='available'?'available':'unavailable',options:result.options,checkedAt:Date.now()}}));
+    }catch(error){
+      if(active())setQualityCache(previous=>({...previous,[key]:{status:'failed',options:[],error:error instanceof Error?error.message:'The quality check failed.'}}));
+    }finally{if(qualityRequests.current.get(key)===activeController)qualityRequests.current.delete(key);}
+  }
   function chooseSite(provider:string){
     setDraft('');setHistory([]);
-    void load({provider,category:'latest',query:'',page:1,offset:0});
+    const selectedSite=catalog.data?.sites.find(value=>value.id===provider);
+    if(!selectedSite?.available)return;
+    const targets=selectedSite.groups.flatMap(group=>group.targets);
+    const category=targets.find(target=>target.id==='latest')?.id??targets.find(target=>target.id==='feed:latest')?.id??targets[0]?.id??'latest';
+    void load({provider,category,query:'',page:1,offset:0});
+    void loadCategories(provider);
   }
   function chooseCategory(category:string){
     setDraft('');setHistory([]);
@@ -178,7 +269,7 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
     if(checked&&selections.length>=selectionLimit){toast.info('Select up to 50 videos in one transfer.');return;}
     setSelected(previous=>{
       const next={...previous};
-      if(checked)next[video.id]={pageId:current.id,videoId:video.id,title:video.title,provider:criteria.provider};
+      if(checked)next[video.id]={...next[video.id],pageId:next[video.id]?.pageId??current.id,videoId:video.id,url:video.url,title:video.title,provider:criteria.provider};
       else delete next[video.id];
       return next;
     });
@@ -191,7 +282,7 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
     setSelected(previous=>{
       const next={...previous};
       for(const video of visible){
-        if(checked)next[video.id]={pageId:current.id,videoId:video.id,title:video.title,provider:criteria.provider};
+        if(checked)next[video.id]={pageId:next[video.id]?.pageId??current.id,videoId:video.id,url:video.url,title:video.title,provider:criteria.provider,quality:next[video.id]?.quality};
         else delete next[video.id];
       }
       return next;
@@ -209,10 +300,11 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
   }
   async function transfer(){
     if(!selections.length||!validPanel||transferring)return;
+    if(qualityNeedsReview){setTransferError('Check the current qualities for every selected fixed resolution before queuing transfers.');return;}
     setTransferring(true);setTransferError('');
     try{
       if(!await access.ensure(panelId))return;
-      const result=await api<{jobs:Job[]}>('/browse/transfers',{items:selections.map(({pageId,videoId})=>({pageId,videoId})),panelId,quality});
+      const result=await api<{jobs:Job[]}>('/browse/transfers',{items:selections.map(value=>({pageId:value.pageId,videoId:value.videoId,quality:effectiveQuality(value)})),panelId,quality});
       if(!result.jobs.length)throw new Error('No videos were queued. Your selection has been kept.');
       setSelected({});toast.success(result.jobs.length+' transfer'+(result.jobs.length===1?'':'s')+' queued');onQueued();
     }catch(error){setTransferError(error instanceof Error?error.message:'The selection could not be queued.');}
@@ -225,8 +317,8 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
       <header className="flex flex-wrap items-center justify-between gap-3 border-b px-3 py-2.5"><div className="flex min-w-0 items-center gap-2"><Globe2 className="size-4 shrink-0 text-muted-foreground"/><h2 className="text-sm font-medium">Source catalog</h2><Badge variant="outline">{catalog.data?.sites.length??0} {catalog.data?.sites.length===1?'site':'sites'}</Badge></div><Button size="sm" variant="outline" disabled={!catalog.data||pending} onClick={()=>void load(criteria,!!current)}>{pending?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<RefreshCw data-icon="inline-start"/>}{current?'Refresh videos':'Load videos'}</Button></header>
       <form onSubmit={search} className="p-3">
         <FieldGroup className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[160px_200px_minmax(0,1fr)_auto]">
-          <Field><FieldLabel htmlFor="source-site">Site</FieldLabel><Select value={criteria.provider} onValueChange={chooseSite} disabled={!catalog.data}><SelectTrigger id="source-site" aria-label="Site" className="w-full"><SelectValue placeholder="Choose a site"/></SelectTrigger><SelectContent><SelectGroup>{catalog.data?.sites.map(value=><SelectItem key={value.id} value={value.id}>{value.name}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
-          <Field><FieldLabel htmlFor="source-category">Category</FieldLabel><Select value={criteria.category} onValueChange={chooseCategory} disabled={!site}><SelectTrigger id="source-category" aria-label="Category" className="w-full"><SelectValue placeholder="Choose a category"/></SelectTrigger><SelectContent position="popper">{!site?.groups.some(group=>group.targets.some(target=>target.id==='latest'))&&<SelectGroup><SelectLabel>Browse</SelectLabel><SelectItem value="latest">Latest videos</SelectItem></SelectGroup>}{site?.groups.map(group=><SelectGroup key={group.id}><SelectLabel>{group.name}</SelectLabel>{group.targets.map(target=><SelectItem key={target.id} value={target.id}>{target.name}</SelectItem>)}</SelectGroup>)}</SelectContent></Select></Field>
+          <Field><FieldLabel htmlFor="source-site">Site</FieldLabel><Select value={criteria.provider} onValueChange={chooseSite} disabled={!catalog.data}><SelectTrigger id="source-site" aria-label="Site" className="w-full"><SelectValue placeholder="Choose a site"/></SelectTrigger><SelectContent>{(['jav','other'] as const).map(type=><SelectGroup key={type}><SelectLabel>{type==='jav'?'JAV / distributors':'Other sites'}</SelectLabel>{catalog.data?.sites.filter(value=>value.type===type).map(value=><SelectItem key={value.id} value={value.id} title={value.availabilityReason} aria-label={value.available?value.name:`${value.name} unavailable: ${value.availabilityReason??'Source is unavailable.'}`} disabled={!value.available}>{value.available?value.name:`${value.name} · ${value.availabilityReason??'Unavailable'}`}</SelectItem>)}</SelectGroup>)}</SelectContent></Select></Field>
+          <Field><FieldLabel htmlFor="source-category">Category</FieldLabel><Select value={criteria.category} onValueChange={chooseCategory} disabled={!site?.available}><SelectTrigger id="source-category" aria-label="Category" className="w-full"><SelectValue placeholder="Choose a category"/></SelectTrigger><SelectContent position="popper">{!site?.groups.some(group=>group.targets.some(target=>target.id==='latest'))&&<SelectGroup><SelectLabel>Browse</SelectLabel><SelectItem value="latest">Latest videos</SelectItem></SelectGroup>}{site?.groups.map(group=><SelectGroup key={group.id}><SelectLabel>{group.name}</SelectLabel>{group.targets.map(target=><SelectItem key={target.id} value={target.id}>{target.name}</SelectItem>)}</SelectGroup>)}{site?.dynamicCategories&&<SelectGroup><SelectLabel>Categories</SelectLabel>{categoryStates[criteria.provider]?.status==='loading'&&!visibleCategories.length&&<SelectItem value="__categories-loading" disabled>Loading categories…</SelectItem>}{visibleCategories.map(item=><SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectGroup>}</SelectContent></Select>{site?.dynamicCategories&&<div className="mt-1 flex flex-col items-start gap-1"><Button type="button" size="sm" variant="ghost" className="w-fit" disabled={categoryStates[criteria.provider]?.status==='loading'} onClick={()=>void loadCategories(criteria.provider,true)}><RefreshCw data-icon="inline-start"/>{categoryStates[criteria.provider]?.status==='loading'?'Loading categories':'Refresh categories'}</Button>{categoryStates[criteria.provider]?.status==='failed'&&<p role="status" className="text-xs text-destructive">{categoryStates[criteria.provider]?.error}</p>}</div>}</Field>
           <Field><FieldLabel htmlFor="site-search">Search videos</FieldLabel><InputGroup><InputGroupAddon><Search/></InputGroupAddon><InputGroupInput id="site-search" placeholder="Title or Release" value={draft} maxLength={120} onChange={event=>setDraft(event.target.value)}/>{draft&&<InputGroupAddon align="inline-end"><InputGroupButton aria-label="Clear video search" onClick={()=>setDraft('')}><X/></InputGroupButton></InputGroupAddon>}</InputGroup></Field>
           <Button type="submit" variant="outline" disabled={!catalog.data}><Search data-icon="inline-start"/>Search</Button>
         </FieldGroup>
@@ -256,7 +348,42 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
 
     <section aria-label="Transfer selection" className={cn('overflow-hidden rounded-md border bg-background shadow-sm',selections.length>0&&'xl:sticky xl:bottom-3')}>
       <header className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2.5"><div className="flex flex-wrap items-center gap-2"><CheckCheck className="size-4 text-muted-foreground"/><h2 className="text-sm font-medium" aria-live="polite">{selections.length} selected</h2>{selectedSources>1&&<Badge variant="secondary">{selectedSources} sites</Badge>}<span className="text-xs text-muted-foreground">/ {selectionLimit} maximum</span></div>{selections.length>0&&<Button variant="ghost" size="sm" disabled={transferring} onClick={()=>{setSelected({});setTransferError('');}}><X data-icon="inline-start"/>Clear selection</Button>}</header>
-      {selections.length>0&&<div aria-label="Selected videos" className="flex flex-wrap gap-1.5 border-b px-3 py-2">{selections.slice(0,3).map(value=><Badge key={value.videoId} variant="outline"><span className="max-w-40 truncate">{value.title}</span><button type="button" aria-label={'Remove '+value.title+' from selection'} disabled={transferring} onClick={()=>setSelected(previous=>{const next={...previous};delete next[value.videoId];return next;})} className="ml-1 rounded-sm p-0.5 outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"><X className="size-3"/></button></Badge>)}{selections.length>3&&<Badge variant="secondary">+{selections.length-3} more</Badge>}</div>}
+      {selections.length>0&&<div className="border-b px-3 py-2">
+        <Button type="button" variant="ghost" size="sm" aria-expanded={selectedExpanded} aria-controls="selected-video-review" onClick={()=>setSelectedExpanded(value=>!value)}>
+          <ChevronDown className={cn('transition-transform',selectedExpanded&&'rotate-180')} data-icon="inline-start"/>
+          {selectedExpanded?'Hide selected videos':'Review selected videos'}
+          <Badge variant="secondary">{selections.length}</Badge>
+        </Button>
+        {selectedExpanded&&<div id="selected-video-review" role="region" aria-label="Selected videos" className="mt-2 max-h-[60dvh] overflow-y-auto rounded-md border">
+          <ul className="divide-y">
+            {selections.map(value=>{
+              const selectedSite=catalog.data?.sites.find(item=>item.id===value.provider);
+              const checked=qualityCache[qualityKey(value)];
+              const fixedQuality=selectedSite?.dynamicCategories&&selectedSite.qualityMode==='variants';
+              const chosen=effectiveQuality(value);
+              return <li key={value.videoId} data-selected-video-id={value.videoId} className="flex min-w-0 flex-col gap-2 p-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 flex-1">
+                  <p className="break-words text-sm font-medium">{value.title}</p>
+                  <p role="status" aria-label={'Quality status for '+value.title} className="mt-0.5 text-xs text-muted-foreground">{selectedSite?.name??value.provider} · {fixedQuality?(checked?.status==='available'?`${checked.options.length} qualities verified`:checked?.status==='unavailable'?'Quality unavailable':checked?.status==='failed'?'Quality check failed':'Quality not checked'):qualityName(chosen)}</p>
+                  {checked?.error&&<p className="mt-1 text-xs text-destructive">{checked.error}</p>}
+                </div>
+                <div className="flex min-w-0 flex-wrap items-center gap-2 sm:justify-end">
+                  {fixedQuality&&checked?.status==='available'&&<Select value={value.quality??quality} disabled={transferring} onValueChange={next=>setSelected(previous=>({...previous,[value.videoId]:{...previous[value.videoId],quality:next as Quality}}))}>
+                    <SelectTrigger aria-label={'Quality for '+value.title} className="w-full min-w-36 sm:w-40"><SelectValue/></SelectTrigger>
+                    <SelectContent>{itemQualityOptions(value).map(option=><SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
+                  </Select>}
+                  {fixedQuality&&<Button type="button" size="sm" variant="outline" aria-label={(checked?.status==='failed'||checked?.status==='unavailable'?'Retry':'Check')+' qualities for '+value.title} disabled={transferring||checked?.status==='queued'||checked?.status==='running'} onClick={()=>void checkQuality(value)}>
+                    {(checked?.status==='queued'||checked?.status==='running')?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<RefreshCw data-icon="inline-start"/>}
+                    {checked?.status==='queued'||checked?.status==='running'?'Checking qualities':checked?.status==='failed'||checked?.status==='unavailable'?'Retry qualities':'Check qualities'}
+                  </Button>}
+                  {!fixedQuality&&<Badge variant="outline">{qualityName(chosen)}</Badge>}
+                  <Button type="button" variant="ghost" size="icon-sm" aria-label={'Remove '+value.title+' from selection'} disabled={transferring} onClick={()=>setSelected(previous=>{const next={...previous};delete next[value.videoId];return next;})}><X/></Button>
+                </div>
+              </li>;
+            })}
+          </ul>
+        </div>}
+      </div>}
       <div className="p-3"><FieldGroup className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_200px_auto]">
         <Field><FieldLabel htmlFor="browse-destination">Destination panel</FieldLabel><Select value={panelId} disabled={transferring||!panels.length} onValueChange={setPanelId}><SelectTrigger id="browse-destination" aria-label="Destination panel" className="w-full"><SelectValue placeholder="Choose a Media Panel"/></SelectTrigger><SelectContent><SelectGroup>{panels.map(panel=><SelectItem key={panel.id} value={panel.id}>{panel.name}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
         <Field><FieldLabel htmlFor="browse-quality">Quality</FieldLabel><Select value={quality} disabled={transferring} onValueChange={value=>setQuality(value as Quality)}><SelectTrigger id="browse-quality" aria-label="Quality" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectGroup>{qualities.map(value=><SelectItem key={value.value} value={value.value}>{value.label}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>

@@ -20,6 +20,7 @@ import {browseRuntimeRoutes} from './browse-runtime';
 import {panelGroupRoutes} from './panel-groups';
 import {metadataRetryLimit} from './metadata-policy';
 import {metadataPreferenceRoutes} from './metadata-preferences';
+import {sourceCatalog} from '../lib/source-catalog';
 export {maintain} from './maintenance';
 
 const app=new Hono<ContextEnv>();
@@ -140,10 +141,20 @@ app.get('/api/jobs/:id',async c=>{
   return c.json({job:publicJob(job),events:events.results});
 });
 app.post('/api/jobs/:id/control',async c=>{ const {operation}=z.object({operation:z.enum(['pause','retry','cancel'])}).parse(await boundedJson(c.req.raw)); await controlJob(c.env,c.req.param('id'),operation); return c.json({ok:true}); });
-const watcherInput=z.object({name:z.string().trim().min(1).max(100),provider:z.enum(['JableTV','MissAV','SupJav','Hanime1','Huangguo']),category:z.string().min(1).max(100),panelId:z.string().min(1).max(200),intervalMinutes:z.number().int().min(15).max(10080).default(1440)});
+const watcherInput=z.object({name:z.string().trim().min(1).max(100),provider:z.string().trim().min(1).max(100),category:z.string().min(1).max(200),panelId:z.string().min(1).max(200),intervalMinutes:z.number().int().min(15).max(10080).default(1440)});
 app.get('/api/watchers',async c=>c.json({watchers:(await c.env.DB.prepare('SELECT * FROM watchers ORDER BY created_at DESC').all()).results}));
 app.post('/api/watchers',async c=>{
   const input=watcherInput.parse(await boundedJson(c.req.raw));
+  const source=sourceCatalog.find(site=>site.id===input.provider);
+  if(!source?.available||!source.watchable)throw new HTTPException(400,{message:source?.availabilityReason??'This site does not have a supported watcher adapter.'});
+  if(source.dynamicCategories&&input.category.startsWith('category:')){
+    const categories=await c.env.DB.prepare("SELECT items FROM source_pages WHERE provider=? AND category='__categories__' AND status='ready' AND fetched_at>?")
+      .bind(input.provider,now()-86400).first<{items:string}>();
+    if(!categories||(JSON.parse(categories.items) as {id:string}[]).every(item=>item.id!==input.category))
+      throw new HTTPException(400,{message:'Refresh the site categories and choose an available category.'});
+  }else if(source.dynamicCategories&&!source.groups.some(group=>group.targets.some(target=>target.id===input.category))){
+    throw new HTTPException(400,{message:'Choose an available feed or category for this site.'});
+  }
   if(!await c.env.DB.prepare('SELECT id FROM panels WHERE id=? AND enabled=1').bind(input.panelId).first()) throw new HTTPException(409,{message:'Choose an accessible panel.'});
   const id=crypto.randomUUID(),baseline=now()-now()%86400;
   await c.env.DB.prepare('INSERT INTO watchers(id,name,provider,category,panel_id,baseline,interval_minutes,created_at) VALUES(?,?,?,?,?,?,?,?)')
@@ -183,8 +194,11 @@ app.route('/api/worker',browseWorkerRoutes);
 app.get('/api/worker/work-state',async c=>{
   if(c.get('workerPurpose')==='browse'){
     const ready=await c.env.DB.prepare(`SELECT active_until AS "idleUntil",active_until>? OR EXISTS(
-      SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?)) AS "hasWork" FROM browse_runtime WHERE id=1`)
-      .bind(now(),now()).first<{idleUntil:number;hasWork:boolean}>();
+      SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?)) AS "hasWork",
+      EXISTS(SELECT 1 FROM source_pages WHERE provider IN ('JoysPorn','RexPorn') AND category='__quality__' AND attempts<3
+        AND (status='queued' OR status='running' AND lease_until<?)) AS "browserRequired"
+      FROM browse_runtime WHERE id=1`)
+      .bind(now(),now(),now()).first<{idleUntil:number;hasWork:boolean;browserRequired:boolean}>();
     return c.json({...ready,purpose:'browse',idleSeconds:3600});
   }
   // Scheduled transfer probes also wake due metadata retries without a browser.
@@ -194,8 +208,12 @@ app.get('/api/worker/work-state',async c=>{
     EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
       WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
       AND t.next_retry_at<=? AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))}) OR
-    EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready`)
-    .bind(now(),now()+90,now(),now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now()),now(),now()).first<{ready:boolean}>();return c.json({hasWork:!!ready?.ready,purpose:'transfer'});
+    EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready,
+    EXISTS(SELECT 1 FROM jobs WHERE ${workerTransferDue} AND source_url ~ '^https://(joysporn\\.com|www\\.joysporn\\.com|rexporn\\.pro|www\\.rexporn\\.pro)/'
+      AND ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?))
+      AND attempts<max_attempts) AS "browserRequired"`)
+    .bind(now(),now()+90,now(),now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now()),now(),now(),now(),now()+90,now()).first<{ready:boolean;browserRequired:boolean}>();
+  return c.json({hasWork:!!ready?.ready,purpose:'transfer',browserRequired:!!ready?.browserRequired});
 });
 app.post('/api/worker/retire',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);

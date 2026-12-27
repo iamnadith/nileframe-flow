@@ -839,6 +839,21 @@ class FullCastMetadataContract(unittest.TestCase):
         self.assertEqual(len(result['projectData']['cast']),2)
         self.assertIn('Alternate Credit',result['projectData']['cast'][0]['aliases'])
 
+    def test_possible_parenthetical_and_reversed_name_duplicates_are_flagged_not_merged(self):
+        def candidate(provider,source_id,name):
+            proof={'provider':provider,'referenceCode':'ABC-001','sourceUrl':'https://'+('r18.dev' if provider=='r18dev' else 'javdb.com')+'/fixture','fetchedAt':'2026-12-20T00:00:00Z'}
+            person={'kind':'performer','provider':provider,'sourceId':source_id,'name':name,'originalName':name,'aliases':[]}
+            return {'provider':provider,'referenceCode':'ABC-001','patch':{'performers':[name]},'provenance':{'performers':proof},
+                    'projectData':{'original':{'performers':[name]},'entities':[person]}}
+
+        for first,second in [('Rei Ganaha (Rei)','REI'),('Shizuku Hasegawa','Hasegawa Shizuku')]:
+            with self.subTest(first=first,second=second):
+                result=runner.english_metadata('ABC-001',[candidate('r18dev','one',first),candidate('javdb','two',second)])
+                self.assertEqual(result['projectData']['castSummary']['count'],2)
+                self.assertCountEqual(result['patch']['performers'],[first,second])
+                self.assertTrue(result['projectData']['castSummary']['needsIdentityReview'])
+                self.assertTrue(any('possible alias or name-order collision' in note for note in result['projectData']['presentation']['notes']))
+
     def test_long_source_title_is_not_invented_as_a_description_or_an_excerpt(self):
         records=list(self.records())
         full='A source-published documentary about a community and its people. '*3
@@ -1642,8 +1657,27 @@ class ProbeDiagnostics(unittest.TestCase):
                                                    lambda *_args, **_kwargs: {'hasWork': due})
                     self.assertEqual(status, 0)
                     self.assertEqual(err, '')
-                    self.assertEqual(output.read_text(), 'has_work=' + str(due).lower() + '\n')
+                    self.assertEqual(output.read_text(), 'has_work=' + str(due).lower() + '\nbrowser_required=false\n')
                     self.assertIn('Queued work is available.' if due else 'No work is due.', out)
+
+    def test_probe_requires_playwright_only_for_due_source_state_flag(self):
+        with TemporaryDirectory() as root:
+            cases = [
+                ({'hasWork': True, 'purpose': 'transfer', 'browserRequired': True}, True),
+                ({'hasWork': True, 'purpose': 'browse', 'browserRequired': True}, True),
+                ({'hasWork': False, 'purpose': 'transfer', 'browserRequired': True}, False),
+                ({'hasWork': False, 'purpose': 'browse', 'browserRequired': True}, False),
+                ({'hasWork': True, 'purpose': 'transfer'}, False),
+            ]
+            for index, (state, expected) in enumerate(cases):
+                with self.subTest(state=state):
+                    output = Path(root) / str(index)
+                    status, _, _ = self.invoke(self.environment(root, FLOW_WORKER_TOKEN=self.secret,
+                                                                 GITHUB_OUTPUT=str(output)),
+                                               lambda *_args, _state=state, **_kwargs: _state)
+                    self.assertEqual(status, 0)
+                    self.assertEqual(output.read_text().splitlines()[-1],
+                                     'browser_required=' + str(expected).lower())
 
     def test_runtime_uses_the_credential_purpose_from_work_state(self):
         with TemporaryDirectory() as root:
@@ -1775,6 +1809,271 @@ class ProbeDiagnostics(unittest.TestCase):
         self.assertIn('hosting access controls', stderr.getvalue())
         self.assertNotIn(self.secret, stderr.getvalue())
         self.assertNotIn('<html>', stderr.getvalue())
+
+class CustomSourceAdapterContract(unittest.TestCase):
+    @staticmethod
+    def soup(markup):
+        from bs4 import BeautifulSoup
+        return BeautifulSoup(markup, 'html.parser')
+
+    def test_page_and_media_allowlists_reject_lookalike_hosts_and_ambiguous_paths(self):
+        valid = {
+            'JOSPorn': 'https://josporn.club/videos/123/',
+            'JoysPorn': 'https://joysporn.com/view/123/',
+            'RexPorn': 'https://rexporn.pro/watch/123/',
+            'FullPorn': 'https://www.fullporn.to/videos/123/example-title/',
+        }
+        for provider, url in valid.items():
+            with self.subTest(provider=provider):
+                self.assertEqual(runner.custom_source_url(provider, url), url)
+                for bad in (url.replace('https://', 'http://'),
+                            url.replace('://', '://attacker.test@'),
+                            url.replace(urllib.parse.urlsplit(url).netloc, urllib.parse.urlsplit(url).netloc + '.attacker.test'),
+                            url + '?redirect=https://attacker.test/'):
+                    with self.subTest(bad=bad), self.assertRaises(ValueError):
+                        runner.custom_source_url(provider, bad)
+        for bad in ('https://vstor.top.evil.test/file.mp4', 'https://attacker.test/file.mp4',
+                    'https://vstor.top/%252e%252e/file.mp4', 'https://vstor.top/file.m3u8'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                runner.custom_source_url('JoysPorn', bad, kind='media')
+
+    def test_targets_and_pagination_use_exact_provider_routes(self):
+        expected = {
+            'JoysPorn': {'feed:latest': 'https://joysporn.com/', 'feed:popular': 'https://joysporn.com/most-popular/',
+                         'feed:top-rated': 'https://joysporn.com/top-rated/'},
+            'RexPorn': {'feed:latest': 'https://rexporn.pro/', 'feed:popular': 'https://rexporn.pro/most-popular',
+                        'feed:top-rated': 'https://rexporn.pro/top-rated'},
+            'FullPorn': {'feed:latest': 'https://www.fullporn.to/', 'feed:popular': 'https://www.fullporn.to/most-popular/',
+                         'feed:top-rated': 'https://www.fullporn.to/top-rated/'},
+        }
+        for provider, feeds in expected.items():
+            for category, url in feeds.items():
+                with self.subTest(provider=provider, category=category):
+                    base, _ = runner._custom_base(provider, category, '')
+                    self.assertEqual(base, url)
+                    parsed = urllib.parse.urlsplit(runner._custom_page_url(provider, base, 2))
+                    if provider == 'JoysPorn':
+                        self.assertTrue(parsed.path.endswith('/page/2/'))
+                    elif provider == 'RexPorn':
+                        self.assertTrue(parsed.path.endswith('/page-2.html'))
+                    else:
+                        self.assertTrue(parsed.path.endswith('/2/'))
+        self.assertEqual(runner._custom_base('JoysPorn', 'category:17', '', 'https://joysporn.com/cat/17')[0],
+                         'https://joysporn.com/cat/17')
+        self.assertEqual(runner._custom_base('FullPorn', 'feed:latest', 'ABC-001')[0],
+                         'https://www.fullporn.to/search/?q=ABC-001')
+        joy_base, joy_form = runner._custom_base('JoysPorn', 'feed:latest', 'ABC-001')
+        self.assertEqual(joy_base, 'https://joysporn.com/')
+        self.assertEqual(joy_form, {'story': 'ABC-001', 'do': 'search', 'subaction': 'search'})
+
+    def test_rex_and_full_search_pagination_follows_only_source_links(self):
+        for provider, query, first_page, expected_second in (
+                ('RexPorn', 'ABC-001', '<a href="/videos/search/page-2.html?query=ABC-001">2</a>',
+                 'https://rexporn.pro/videos/search/page-2.html?query=ABC-001'),
+                ('FullPorn', 'ABC-001', '<a href="/search/2/?q=ABC-001">2</a>',
+                 'https://www.fullporn.to/search/2/?q=ABC-001')):
+            with self.subTest(provider=provider):
+                empty_first = self.soup(first_page)
+                second_page = self.soup('<div class="video"><a href="' +
+                    ('/watch/123/' if provider == 'RexPorn' else '/videos/123/example-title/') +
+                    '" title="Result"><img src="/image.jpg"></a></div>')
+                pages = []
+                def fetch(_provider, url, **_kwargs):
+                    pages.append(url)
+                    return empty_first if len(pages) == 1 else second_page
+                with patch.object(runner, '_custom_fetch_html', side_effect=fetch):
+                    result = runner.custom_browse_listing({'provider': provider, 'category': 'feed:latest',
+                                                           'query': query, 'page': 2, 'offset': 0})
+                self.assertEqual(pages[1], expected_second)
+                self.assertEqual(len(result['items']), 1)
+
+    def test_dynamic_categories_and_listing_rows_are_fixture_driven(self):
+        fixtures = {
+            'JoysPorn': self.soup('<a href="/cat/17">Solo</a>'),
+            'RexPorn': self.soup('<div class="leftsidec"><a href="/full-hd">Full HD</a></div>'),
+            'FullPorn': self.soup('<a href="/categories/solo/">Solo</a><a href="/en/categories/solo/">Filtered locale</a>'),
+        }
+        with patch.object(runner, '_custom_fetch_html', side_effect=lambda provider, *_args, **_kwargs: fixtures[provider]):
+            expected_ids = {'JoysPorn': 'category:17', 'RexPorn': 'category:full-hd', 'FullPorn': 'category:solo'}
+            for provider, expected_id in expected_ids.items():
+                with self.subTest(provider=provider):
+                    categories = runner._custom_categories(provider)
+                    self.assertEqual([item['id'] for item in categories], [expected_id])
+
+        listing = self.soup('''<div class="video"><a href="/view/123/" title="A sample title"><img src="/images/one.jpg"></a>
+            <time datetime="2026-06-01"></time><span>12:34</span></div>
+            <a href="https://attacker.test/view/999"><img src="https://attacker.test/x.jpg"></a>''')
+        with patch.object(runner, '_custom_fetch_html', return_value=listing):
+            result = runner.custom_browse_listing({'provider': 'JoysPorn', 'category': 'feed:latest', 'page': 1, 'offset': 0})
+        self.assertEqual(len(result['items']), 1)
+        item = result['items'][0]
+        self.assertEqual(item['url'], 'https://joysporn.com/view/123/')
+        self.assertEqual(item['title'], 'A sample title')
+        self.assertEqual(item['thumbnail'], 'https://joysporn.com/images/one.jpg')
+        self.assertEqual(item['duration'], '12:34')
+        self.assertEqual(item['quality'], {'status': 'not_checked', 'options': []})
+        self.assertIsInstance(item['publishedAt'], int)
+
+    def test_custom_listing_offset_keeps_every_row_across_payload_chunks(self):
+        cards = ''.join('<div class="video"><a href="/videos/' + str(index) + '/sample-title/" title="Sample ' +
+                        str(index) + '"><img src="/images/' + str(index) + '.jpg"></a></div>'
+                        for index in range(105))
+        listing = self.soup(cards)
+        task = {'provider': 'FullPorn', 'category': 'feed:latest', 'page': 1, 'offset': 0}
+        with patch.object(runner, '_custom_fetch_html', return_value=listing):
+            first = runner.custom_browse_listing(task)
+            second = runner.custom_browse_listing({**task, 'offset': first['nextOffset']})
+        self.assertEqual(len(first['items']), 100)
+        self.assertEqual(first['nextOffset'], 100)
+        self.assertTrue(first['hasNext'])
+        self.assertEqual(len(second['items']), 5)
+        self.assertIsNone(second['nextOffset'])
+        self.assertFalse(second['hasNext'])
+        self.assertEqual([item['url'] for item in first['items'] + second['items']],
+                         ['https://www.fullporn.to/videos/' + str(index) + '/sample-title/' for index in range(105)])
+
+    def test_fullporn_quality_exposes_only_verified_numeric_options(self):
+        detail = self.soup('''<h1>Sample</h1><video>
+            <source src="/media/a.mp4?sig=one" type="video/mp4" label="480p">
+            <source src="/media/b.mp4?sig=two" type="video/mp4" label="720p">
+            <source src="/media/c.mp4?sig=three" type="video/mp4" label="2160p">
+            <source src="https://evil.example/c.mp4" type="video/mp4" label="1080p">
+            <source src="/media/nope.mp4" type="video/webm" label="1080p">
+            </video>''')
+        page = 'https://www.fullporn.to/videos/123/example-title/'
+        with patch.object(runner, '_custom_detail', return_value=detail) as fetch:
+            quality = runner.custom_quality('FullPorn', page)
+            fetch.assert_called_once()
+        self.assertEqual(quality, {'status': 'available', 'options': ['2160', '720', '480']})
+        with patch.object(runner, '_custom_detail', return_value=detail):
+            highest = runner.resolve_custom_media_source('FullPorn', page, 'highest')
+            selected = runner.resolve_custom_media_source('FullPorn', page, '720')
+            self.assertEqual(highest['quality'], '2160')
+            self.assertEqual(selected['quality'], '720')
+            self.assertTrue(selected['url'].startswith('https://www.fullporn.to/media/b.mp4?'))
+            with self.assertRaises(ValueError):
+                runner.resolve_custom_media_source('FullPorn', page, '1080')
+        with patch.object(runner, '_custom_fetch_html', return_value=detail):
+            result = runner.custom_browse_listing({'provider': 'FullPorn', 'category': '__quality__', 'query': page,
+                                                   'page': 1, 'offset': 0})
+        self.assertEqual(result['items'][0]['quality'], quality)
+        self.assertNotIn('/media/', json.dumps(result))
+
+    def test_joys_and_rex_expose_only_the_normal_default_download_option(self):
+        for provider, page in (('JoysPorn', 'https://joysporn.com/view/123/'),
+                               ('RexPorn', 'https://rexporn.pro/watch/123/')):
+            with self.subTest(provider=provider), patch.object(runner, 'custom_playwright_available', return_value=True), \
+                    patch.object(runner, '_playwright_provider_default',
+                    return_value='https://edge.vstor.top/path/video.mp4?ephemeral=secret') as click, \
+                    patch.object(runner, '_probe_custom_media', return_value={'contentType': 'video/mp4'}):
+                quality = runner.custom_quality(provider, page)
+                self.assertEqual(quality, {'status': 'available', 'options': ['provider-default']})
+                click.assert_called_once()
+                resolved = runner.resolve_custom_media_source(provider, page, 'provider-default')
+                self.assertEqual(resolved['quality'], 'provider-default')
+                with self.assertRaises(ValueError):
+                    runner.resolve_custom_media_source(provider, page, '720')
+
+    def test_joys_and_rex_are_browse_only_until_playwright_is_provisioned(self):
+        for provider, page in (('JoysPorn', 'https://joysporn.com/view/123/'),
+                               ('RexPorn', 'https://rexporn.pro/watch/123/')):
+            with self.subTest(provider=provider), patch.object(runner, 'custom_playwright_available', return_value=False):
+                self.assertEqual(runner.custom_quality(provider, page), {'status': 'unavailable', 'options': []})
+                with self.assertRaisesRegex(ValueError, 'not enabled'):
+                    runner.resolve_custom_media_source(provider, page, 'provider-default')
+
+    def test_josporn_challenge_fails_closed(self):
+        challenge = self.soup('<title>Just a moment...</title><p>Checking your browser</p>')
+        with patch.object(runner, 'public_html', return_value=challenge), self.assertRaisesRegex(ValueError, 'challenge'):
+            runner._custom_categories('JOSPorn')
+        with patch.object(runner, '_custom_detail', side_effect=AssertionError('detail must not be attempted')):
+            with self.assertRaises(ValueError):
+                runner.custom_browse_listing({'provider': 'JOSPorn', 'category': 'feed:latest', 'page': 1, 'offset': 0})
+
+    def test_provider_text_decoding_is_limited_to_observed_charsets(self):
+        page = self.soup('<title>Fixture</title>')
+        page.original_encoding = 'windows-1252'
+        with patch.object(runner, 'public_html', return_value=page), self.assertRaisesRegex(ValueError, 'encoding'):
+            runner._custom_fetch_html('FullPorn', 'https://www.fullporn.to/', kind='listing')
+        page.original_encoding = 'windows-1251'
+        with patch.object(runner, 'public_html', return_value=page):
+            self.assertIs(runner._custom_fetch_html('JoysPorn', 'https://joysporn.com/', kind='listing'), page)
+
+    def test_custom_transfer_streams_validated_bytes_and_removes_partial_on_cancel(self):
+        import threading
+        class Response:
+            def __init__(self):
+                self.headers = {'Content-Type': 'video/mp4', 'Content-Length': '6'}
+                self.parts = [b'abc', b'def', b'']
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def geturl(self): return 'https://www.fullporn.to/media/video.mp4'
+            def read1(self, _size): return self.parts.pop(0)
+            def read(self, size=-1): return self.read1(size)
+        class Opener:
+            def open(self, *_args, **_kwargs): return Response()
+
+        page = 'https://www.fullporn.to/videos/123/example-title/'
+        resolved = {'url': 'https://www.fullporn.to/media/video.mp4', 'quality': '720', 'referer': page, 'provider': 'FullPorn'}
+        with TemporaryDirectory() as root, patch.object(runner, 'resolve_custom_media_source', return_value=resolved), \
+                patch.object(runner.urllib.request, 'build_opener', return_value=Opener()):
+            progress = []
+            path = runner.download_custom_media_source('FullPorn', page, '720', root, threading.Event(),
+                                                       lambda done, total, *_: progress.append((done, total)))
+            self.assertEqual(path.read_bytes(), b'abcdef')
+            self.assertEqual(progress, [(3, 6), (6, 6)])
+            cancel = threading.Event()
+            def cancel_after_first(*_args): cancel.set()
+            with self.assertRaises(runner.StopWork):
+                runner.download_custom_media_source('FullPorn', page, '720', root, cancel, cancel_after_first)
+            self.assertFalse((Path(root) / 'source-720.mp4.partial').exists())
+
+    def test_custom_worker_download_uses_progress_and_keeps_uav_path_separate(self):
+        import threading
+        with TemporaryDirectory() as root:
+            worker = runner.Worker('https://flow.example.test', 'fixture', root)
+            worker.deadline = runner.time.monotonic() + 500
+            worker.checkpoint = lambda *_args, **_kwargs: None
+            page = 'https://www.fullporn.to/videos/123/example-title/'
+            output = Path(root) / 'custom.mp4'
+            def download(*_args, **kwargs):
+                progress = _args[5]
+                progress(5, 10, 0, 'bytes')
+                output.write_bytes(b'video')
+                return output
+            job = {'id': 'fixture', 'asset_id': 'asset', 'source_url': page, 'quality': '720', 'generation': 1,
+                   'claimToken': 'claim'}
+            with patch.object(runner, 'download_custom_media_source', side_effect=download) as custom, \
+                    patch.dict('sys.modules', {'uav_downloader': None}):
+                result = worker.download(job, Path(root), threading.Event())
+            self.assertEqual(result, output)
+            custom.assert_called_once()
+            self.assertTrue((Path(root) / 'download-complete.json').is_file())
+
+    def test_custom_watcher_uses_custom_listing_and_exact_category_url(self):
+        import threading
+        with TemporaryDirectory() as root:
+            worker = runner.Worker('https://flow.example.test', 'fixture', root)
+            worker.deadline = runner.time.monotonic() + 500
+            sent, listed = [], []
+            worker.api = lambda path, data: sent.append((path, data))
+            def categories(provider, **_kwargs):
+                return [{'id': 'category:solo', 'url': 'https://www.fullporn.to/categories/solo/', 'name': 'Solo'}]
+            def listing(task, **_kwargs):
+                listed.append(task)
+                item = {'url': 'https://www.fullporn.to/videos/123/example-title/', 'title': 'Sample',
+                        'referenceCode': '', 'publishedAt': 1800000000}
+                return {'items': [item], 'hasNext': False, 'nextOffset': None}
+            with patch.object(runner, '_custom_categories', side_effect=categories), \
+                    patch.object(runner, 'custom_browse_listing', side_effect=listing):
+                worker.scan({'id': 'scan', 'provider': 'FullPorn', 'category': 'category:solo', 'baseline': 0,
+                             'claimToken': 'claim'})
+            self.assertEqual(listed[0]['query'], 'https://www.fullporn.to/categories/solo/')
+            self.assertEqual(sent[-1][0], '/scans/scan/result')
+            reported = [item for _, data in sent for item in data.get('items', [])]
+            self.assertEqual(reported[0]['url'], 'https://www.fullporn.to/videos/123/example-title/')
+            self.assertTrue(sent[-1][1]['complete'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -18,9 +18,18 @@ try{
   page.setDefaultTimeout(30000);
   const errors=[];
   page.on('pageerror',error=>errors.push(error.message));
+  const browserPosts=[];
+  page.on('request',request=>{
+    const url=new URL(request.url());
+    if(url.origin===origin&&request.method()==='POST'&&url.pathname.startsWith('/api/browse/'))
+      browserPosts.push({path:url.pathname,body:request.postDataJSON()});
+  });
   // The audit uses generated fixture metadata and never loads a source site.
   await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
-  const userPost=(path,data)=>page.request.post(origin+'/api'+path,{data,headers:{origin}});
+  const userPost=(path,data)=>page.evaluate(async ({path,data})=>{
+    const response=await fetch('/api'+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)});
+    return {status:response.status,text:await response.text()};
+  },{path,data}).then(result=>({status:()=>result.status,text:async()=>result.text}));
   const workerPost=(path,data)=>page.request.post(origin+'/api/worker'+path,{data,headers:{authorization:'Bearer '+process.env.FLOW_TEST_WORKER_TOKEN}});
   async function claim(expected){
     const end=Date.now()+15000;
@@ -34,7 +43,7 @@ try{
     }
     throw Error('The browser request did not produce a worker listing task.');
   }
-  const sample=(title,suffix)=>({title,url:'https://jable.tv/videos/browser-'+suffix+'/',thumbnail:'',duration:'02:00',referenceCode:'ABC-001'});
+  const sample=(title,suffix)=>({title:title+' ABC-001',url:'https://jable.tv/videos/browser-'+suffix+'/',thumbnail:'',duration:'02:00',referenceCode:'ABC-001'});
   async function listing(action,expected,items,{hasNext=true,nextOffset=null}={}){
     const responsePromise=page.waitForResponse(response=>{
       if(response.url()!==origin+'/api/browse/pages'||response.request().method()!=='POST')return false;
@@ -62,6 +71,34 @@ try{
     const checkbox=page.getByRole('checkbox',{name:'Select '+title,exact:true});
     assert.equal(await checkbox.getAttribute('aria-checked'),'true');
   }
+  async function dynamicSite(provider,items,categories){
+    const pendingListing=page.waitForResponse(response=>response.url()===origin+'/api/browse/pages'&&response.request().method()==='POST'&&response.request().postDataJSON().provider===provider);
+    const pendingCategories=page.waitForResponse(response=>response.url()===origin+'/api/browse/categories'&&response.request().method()==='POST'&&response.request().postDataJSON().provider===provider);
+    await choose('Site',provider);
+    const listingPage=(await json(await pendingListing)).page;
+    const categoryPage=(await json(await pendingCategories)).page;
+    assert.equal(listingPage.category,'feed:latest');
+    assert.equal(categoryPage.category,'__categories__');
+    const completed=new Set();
+    for(let index=0;index<2;index++){
+      const task=await claim({provider});
+      assert.ok(!completed.has(task.id),'A source task must not be claimed twice');completed.add(task.id);
+      if(task.id===categoryPage.id){
+        assert.equal(task.category,'__categories__');
+        await json(await workerPost('/browse/'+task.id+'/result',{claimToken:task.claimToken,items:[],categories,hasNext:false}));
+      }else{
+        assert.equal(task.id,listingPage.id);assert.equal(task.category,'feed:latest');
+        await json(await workerPost('/browse/'+task.id+'/result',{claimToken:task.claimToken,items,hasNext:false}));
+      }
+    }
+    const {page:ready}=await json(await page.request.get(origin+'/api/browse/pages/'+listingPage.id));
+    assert.equal(ready.status,'ready');
+    for(const item of items)await page.getByText(item.title,{exact:true}).filter({visible:true}).first().waitFor();
+    await page.getByRole('combobox',{name:'Category',exact:true}).click();
+    for(const category of categories)await page.getByRole('option',{name:category.name,exact:true}).waitFor();
+    await page.keyboard.press('Escape');
+    return ready;
+  }
 
   await page.goto(origin);
   assert.equal((await page.request.get(origin+'/api/browse/catalog')).status(),401);
@@ -75,11 +112,20 @@ try{
   await browseTab.waitFor();
   assert.equal(await browseTab.getAttribute('aria-selected'),'true');
   const catalog=await json(await page.request.get(origin+'/api/browse/catalog'));
-  assert.deepEqual(catalog.sites.map(site=>site.id).sort(),['Hanime1','Huangguo','JableTV','MissAV','SupJav']);
+  assert.deepEqual(catalog.sites.map(site=>site.id).sort(),['FullPorn','HQPorner','Hanime1','Huangguo','JOSPorn','JableTV','JoysPorn','MissAV','RexPorn','SupJav'].sort());
+  assert.deepEqual(catalog.sites.filter(site=>site.type==='jav'&&site.available).map(site=>site.id).sort(),['JableTV','MissAV','SupJav']);
+  assert.deepEqual(catalog.sites.filter(site=>site.type==='other'&&site.available).map(site=>site.id).sort(),['FullPorn','Hanime1','Huangguo','JoysPorn','RexPorn']);
+  assert.deepEqual(catalog.sites.filter(site=>!site.available).map(site=>site.id).sort(),['HQPorner','JOSPorn']);
   assert.equal(catalog.workerReady,true);
   await page.getByRole('combobox',{name:'Site',exact:true}).click();
-  for(const site of catalog.sites)await page.getByRole('option',{name:site.name,exact:true}).waitFor();
+  for(const site of catalog.sites){
+    const option=page.getByRole('option',{name:new RegExp('^'+site.name),exact:false});
+    await option.waitFor();
+    assert.equal(await option.getAttribute('aria-disabled'),site.available?null:'true');
+    if(!site.available){assert.ok(site.availabilityReason);assert.ok(((await option.getAttribute('aria-label'))??(await option.innerText())).includes(site.availabilityReason));}
+  }
   await page.keyboard.press('Escape');
+  assert.equal(browserPosts.length,0,'Opening the catalog must not queue source work or transfers');
 
   const alpha=sample('Alpha sample','alpha'),beta=sample('Beta sample','beta');
   const first=await listing(()=>page.getByRole('button',{name:'Load videos',exact:true}).click(),{provider:'JableTV',page:1,offset:0},[alpha,beta]);
@@ -93,7 +139,7 @@ try{
   await page.getByText(alpha.title,{exact:true}).first().waitFor();
   await checkSelected(alpha.title);
   await page.getByText('2 selected',{exact:true}).first().waitFor();
-  console.log('All sites are available and selections survive pagination.');
+  console.log('All ten source entries are classified, unavailable options stay disabled, and selections survive pagination.');
 
   await page.route('**/api/browse/pages',route=>route.fulfill({status:503,json:{error:'Fixture listing unavailable'}}));
   await page.getByRole('button',{name:'Refresh videos',exact:true}).click();
@@ -135,11 +181,13 @@ try{
   await queuePanel.getByRole('heading',{name:'Transfer queue',exact:true}).waitFor();
   for(const item of [alpha,gamma])await queuePanel.getByText(item.title,{exact:true}).filter({visible:true}).waitFor();
   const selection={panelId:panel.id,quality:'720',items:[
-    {pageId:first.id,videoId:first.items.find(item=>item.url===alpha.url).id},
-    {pageId:second.id,videoId:second.items.find(item=>item.url===gamma.url).id},
+    {pageId:first.id,videoId:first.items.find(item=>item.url===alpha.url).id,quality:'720'},
+    {pageId:second.id,videoId:second.items.find(item=>item.url===gamma.url).id,quality:'720'},
   ]};
-  const repeated=await json(await userPost('/browse/transfers',selection),201);
-  assert.deepEqual(repeated.jobs.map(job=>job.id).sort(),created.map(job=>job.id).sort());
+  const repeatedResponse=await userPost('/browse/transfers',selection);
+  assert.equal(browserPosts.filter(request=>request.path==='/api/browse/transfers').at(-1)?.body.quality,'720','The idempotency retry must send the same quality as the original transfer.');
+  const repeated=await json(repeatedResponse,201);
+  assert.deepEqual(repeated.jobs.map(job=>job.id).sort(),created.map(job=>job.id).sort(),JSON.stringify({created:created.map(job=>({id:job.id,url:job.source_url,quality:job.quality})),repeated:repeated.jobs.map(job=>({id:job.id,url:job.source_url,quality:job.quality}))}));
   const invalid=await userPost('/browse/transfers',{...selection,items:[{pageId:first.id,videoId:'not-a-listed-video'}]});
   assert.ok([400,404,409].includes(invalid.status()));
   const denied=await userPost('/browse/transfers',{...selection,panelId:'not-a-selected-panel'});
@@ -188,6 +236,92 @@ try{
   const searchResult={...crossSite,title:'Search sample',url:'https://missav.ai/en/browser-search/'};
   await listing(()=>page.getByRole('button',{name:'Search',exact:true}).click(),{provider:'MissAV',page:1,offset:0,query:'ABC-001'},[searchResult],{hasNext:false});
   console.log('Search sends the query to a fresh worker listing request.');
+
+  const joyFeed={title:'Joys feed sample',url:'https://joysporn.com/view/100001',thumbnail:'',duration:'01:15',referenceCode:''};
+  const joyCategory={id:'category:1001',name:'Fixture library',url:'https://joysporn.com/cat/1001'};
+  await dynamicSite('JoysPorn',[joyFeed],[joyCategory]);
+  const joyVideo={...joyFeed,title:'Joys category sample',url:'https://joysporn.com/view/100002'};
+  const joyPage=await listing(()=>choose('Category',joyCategory.name),{provider:'JoysPorn',category:joyCategory.id,page:1,offset:0},[joyVideo],{hasNext:false});
+  await page.getByRole('checkbox',{name:'Select '+joyVideo.title,exact:true}).click();
+  assert.equal(browserPosts.filter(request=>request.path==='/api/browse/quality').length,0,'Selecting a source must not resolve qualities automatically');
+
+  const fullVideo={title:'Full source sample',url:'https://www.fullporn.to/videos/browser-full/',thumbnail:'',duration:'03:20',referenceCode:''};
+  const fullOther={...fullVideo,title:'Full unselected sample',url:'https://www.fullporn.to/videos/browser-other/'};
+  const fullPage=await dynamicSite('FullPorn',[fullVideo,fullOther],[{id:'category:fixture-films',name:'Fixture films',url:'https://www.fullporn.to/categories/fixture-films/'}]);
+  await page.getByRole('checkbox',{name:'Select '+fullVideo.title,exact:true}).click();
+  await page.getByRole('button',{name:/^Review selected videos/}).click();
+  const selectedRegion=page.getByRole('region',{name:'Selected videos',exact:true});
+  const fullItem=fullPage.items.find(item=>item.url===fullVideo.url);
+  const joyItem=joyPage.items.find(item=>item.url===joyVideo.url);
+  assert.ok(fullItem&&joyItem);
+  const fullRow=selectedRegion.locator('[data-selected-video-id="'+fullItem.id+'"]');
+  const joyRow=selectedRegion.locator('[data-selected-video-id="'+joyItem.id+'"]');
+  await joyRow.getByText('Site default',{exact:true}).last().waitFor();
+  assert.equal(await joyRow.getByRole('combobox').count(),0,'Provider-default sources must not advertise invented numeric qualities');
+  assert.equal(await fullRow.getByRole('combobox').count(),0,'Unchecked sources must not advertise numeric qualities');
+  assert.equal(browserPosts.filter(request=>request.path==='/api/browse/quality').length,0,'Opening selection review must not resolve qualities automatically');
+
+  await choose('Quality','720p');
+  const beforeRejected=browserPosts.filter(request=>request.path==='/api/browse/transfers').length;
+  await page.getByRole('button',{name:/^Transfer selected/}).click();
+  await page.getByText(/Check the current qualities/).first().waitFor();
+  assert.equal(browserPosts.filter(request=>request.path==='/api/browse/transfers').length,beforeRejected,'Unchecked fixed quality must stop before transfer submission');
+  const pendingQuality=page.waitForResponse(response=>response.url()===origin+'/api/browse/quality'&&response.request().method()==='POST');
+  await fullRow.getByRole('button',{name:'Check qualities for '+fullVideo.title,exact:true}).click();
+  const qualityResponse=await pendingQuality;
+  assert.deepEqual(qualityResponse.request().postDataJSON(),{pageId:fullPage.id,videoId:fullItem.id});
+  const qualityTaskPage=(await json(qualityResponse)).page;
+  assert.equal(qualityTaskPage.category,'__quality__');assert.notEqual(qualityTaskPage.id,fullPage.id);
+  const qualityTask=await claim({provider:'FullPorn',category:'__quality__',query:fullVideo.url});
+  assert.equal(qualityTask.id,qualityTaskPage.id);
+  await json(await workerPost('/browse/'+qualityTask.id+'/result',{claimToken:qualityTask.claimToken,items:[{...fullVideo,quality:{status:'available',options:['2160','1080','720']}}],hasNext:false}));
+  await fullRow.getByRole('status',{name:'Quality status for '+fullVideo.title,exact:true}).filter({hasText:'3 qualities verified'}).waitFor();
+  await choose('Quality for '+fullVideo.title,'1080p');
+  await fullRow.getByRole('combobox',{name:'Quality for '+fullVideo.title,exact:true}).click();
+  for(const name of ['Best available','2160p','1080p','720p','Smallest available'])await page.getByRole('option',{name,exact:true}).waitFor();
+  assert.equal(await page.getByRole('option',{name:'480p',exact:true}).count(),0);
+  await page.keyboard.press('Escape');
+  await choose('Quality','2160p');
+  assert.equal(await fullRow.getByRole('combobox').innerText(),'1080p','Changing the default must preserve explicit per-item overrides');
+  await page.getByRole('checkbox',{name:'Select all on page',exact:true}).click();
+  await page.getByRole('checkbox',{name:'Select '+fullOther.title,exact:true}).click();
+  assert.equal(await fullRow.getByRole('combobox').innerText(),'1080p','Select all must preserve a previously selected item override');
+  await page.getByText('2 selected',{exact:true}).first().waitFor();
+  await page.getByRole('region',{name:'Source videos',exact:true}).getByText(fullVideo.title,{exact:true}).filter({visible:true}).waitFor();
+  assert.equal(browserPosts.filter(request=>request.path==='/api/browse/quality').length,1,'Only the explicit quality-check action may create a resolution request');
+
+  await page.setViewportSize({width:390,height:844});
+  await fullRow.getByRole('combobox').waitFor();
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390,'Expanded mixed-source selection must fit a 390px viewport');
+  await page.screenshot({path:'.runtime/site-browser-non-jav-mobile.png',fullPage:true});
+  await page.setViewportSize({width:1366,height:940});
+  const unsupported=await userPost('/browse/transfers',{panelId:panel.id,quality:'highest',items:[{pageId:fullPage.id,videoId:fullItem.id,quality:'480'}]});
+  assert.equal(unsupported.status(),409,'The API must reject a numeric rendition absent from the resolved source options');
+
+  const mixedResponse=page.waitForResponse(response=>response.url()===origin+'/api/browse/transfers'&&response.request().method()==='POST');
+  await page.getByRole('button',{name:/^Transfer selected/}).click();
+  const mixedTransfer=await mixedResponse;
+  const mixedPayload=mixedTransfer.request().postDataJSON();
+  assert.equal(mixedPayload.panelId,panel.id);assert.equal(mixedPayload.quality,'2160');
+  assert.deepEqual(mixedPayload.items.map(item=>[item.pageId,item.videoId,item.quality]).sort((a,b)=>a[1].localeCompare(b[1])),[
+    [joyPage.id,joyItem.id,'provider-default'],[fullPage.id,fullItem.id,'1080'],
+  ].sort((a,b)=>a[1].localeCompare(b[1])));
+  assert.ok(mixedPayload.items.every(item=>item.pageId!==qualityTaskPage.id),'Quality task identity must never replace the original listing identity');
+  const mixedCreated=(await json(mixedTransfer,201)).jobs;
+  assert.equal(mixedCreated.length,2);assert.equal(new Set(mixedCreated.map(job=>job.asset_id)).size,2);
+  assert.equal(new Set(mixedCreated.map(job=>job.upload_id)).size,2);
+  const mapped=new Map(mixedCreated.map(job=>[job.source_url,job]));
+  assert.equal(mapped.get(joyVideo.url)?.quality,'provider-default');
+  assert.equal(mapped.get(fullVideo.url)?.quality,'1080');
+  assert.ok(!mapped.has(fullOther.url));
+  const mixedRepeat=await json(await userPost('/browse/transfers',mixedPayload),201);
+  assert.deepEqual(mixedRepeat.jobs.map(job=>job.id).sort(),mixedCreated.map(job=>job.id).sort());
+  const finalJobs=(await json(await page.request.get(origin+'/api/jobs'))).jobs;
+  assert.equal(finalJobs.length,4);assert.equal(new Set(finalJobs.map(job=>job.asset_id)).size,4);
+  await browseTab.click();
+  await page.getByText('0 selected',{exact:true}).first().waitFor();
+  await page.screenshot({path:'.runtime/site-browser-non-jav.png',fullPage:true});
+  console.log('JoysPorn dynamic categories and Site default, FullPorn explicit qualities, mixed per-item transfers, original listing identities and 390px selection layout passed.');
   assert.deepEqual(errors,[]);
   console.log('Desktop and mobile browser layouts passed without runtime errors.');
 }finally{await browser.close();}

@@ -1,13 +1,14 @@
 'use client';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ArrowDownToLine, Database, GitFork as Github, Link2, LoaderCircle, Play, Plus, RefreshCw, Search, Square, Trash2 } from 'lucide-react';
-import { api, type Job, type Panel, type Watcher, useResource } from '@/lib/api';
+import { ApiError, api, type Job, type Panel, type Watcher, useResource } from '@/lib/api';
 import { toast } from 'sonner';
 import { uploadFile } from '@/lib/upload';
 import { MetadataWorkspace } from './metadata-workspace';
 import {WorkspaceReset} from './workspace-reset';
 import {PanelMetadataGroups} from './panel-metadata-groups';
 import {PanelAccessButton,usePanelAccess} from './panel-access';
+import {sourceCatalog} from '@/lib/source-catalog';
 import type { Connections } from './flow-dashboard';
 import { action, Blank, Status, time } from './transfer-table';
 import { Alert, AlertDescription, AlertTitle } from './ui/alert';
@@ -16,11 +17,19 @@ import { Button } from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from './ui/dialog';
 import { Field, FieldDescription, FieldGroup, FieldLabel } from './ui/field';
 import { Input } from './ui/input';
-import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from './ui/select';
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from './ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './ui/table';
 
-const providers=['JableTV','MissAV','SupJav','Hanime1','Huangguo'];
-function PanelSelect({panels,name='panelId'}:{panels:Panel[];name?:string}){return <Select name={name} required defaultValue={panels[0]?.id}><SelectTrigger className="w-full"><SelectValue placeholder="Choose a destination" /></SelectTrigger><SelectContent><SelectGroup>{panels.map(p=><SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectGroup></SelectContent></Select>;}
+const watcherSites=sourceCatalog.filter(site=>site.available&&site.watchable);
+type WatcherCreatePayload={name:string;provider:string;category:string;panelId:string;intervalMinutes:number};
+type WatcherBatchItem={key:string;payload:WatcherCreatePayload;state:'pending'|'posting'|'created'|'present'|'uncertain'|'blocked';error?:string};
+type WatcherBatch={items:WatcherBatchItem[];issue?:string};
+function watcherPayloadKey(value:WatcherCreatePayload){return JSON.stringify([value.name,value.provider,value.category,value.panelId,value.intervalMinutes]);}
+function watcherMatches(value:Watcher,payload:WatcherCreatePayload){
+  return value.name===payload.name&&value.provider===payload.provider&&value.category===payload.category&&
+    value.panel_id===payload.panelId&&value.interval_minutes===payload.intervalMinutes;
+}
+function PanelSelect({panels,name='panelId'}:{panels:Panel[];name?:string}){return <Select name={name} required defaultValue={panels.find(panel=>panel.enabled)?.id}><SelectTrigger className="w-full"><SelectValue placeholder="Choose a destination" /></SelectTrigger><SelectContent><SelectGroup>{panels.map(p=><SelectItem key={p.id} value={p.id} disabled={!p.enabled}>{p.name}{!p.enabled?' · unavailable':''}</SelectItem>)}</SelectGroup></SelectContent></Select>;}
 export function NewTransfer({panels,onCreated}:{panels:Panel[];onCreated:()=>void}){
   const access=usePanelAccess();
   const submitting=useRef(false);
@@ -39,10 +48,141 @@ export function NewTransfer({panels,onCreated}:{panels:Panel[];onCreated:()=>voi
 }
 export function WatchersView({watchers,panels,onChange}:{watchers:Watcher[];panels:Panel[];onChange:()=>void}){
   const [busy,setBusy]=useState(false),[adding,setAdding]=useState(false),[query,setQuery]=useState('');
+  const batchSubmitting=useRef(false);
+  const [provider,setProvider]=useState('all'),[category,setCategory]=useState('latest'),[intervalMinutes,setIntervalMinutes]=useState('1440');
+  const [batch,setBatch]=useState<WatcherBatch|null>(null);
+  const [dynamicCategories,setDynamicCategories]=useState<Record<string,{id:string;name:string;url:string}[]>>({});
+  const [categoryState,setCategoryState]=useState<{provider:string;status:'loading'|'ready'|'failed';error?:string}|null>(null);
+  const categoryController=useRef<AbortController|null>(null);
   const filtered=useMemo(()=>watchers.filter(w=>(w.name+' '+w.provider+' '+w.category).toLowerCase().includes(query.toLowerCase())),[watchers,query]);
-  async function create(event:FormEvent<HTMLFormElement>){event.preventDefault();setBusy(true);const form=new FormData(event.currentTarget);const provider=String(form.get('provider'));try{for(const p of provider==='all'?providers:[provider])await action('/watchers',{name:p+' latest',provider:p,category:'latest',panelId:form.get('panelId'),intervalMinutes:1440});setAdding(false);onChange();}finally{setBusy(false);}}
+  useEffect(()=>()=>categoryController.current?.abort(),[]);
+  const selectedSite=watcherSites.find(site=>site.id===provider);
+  const staticCategories=selectedSite?.groups.flatMap(group=>group.targets)??[];
+  const dynamicForProvider=dynamicCategories[provider]??[];
+  const categoryBusy=categoryState?.provider===provider&&categoryState.status==='loading';
+  async function loadSiteCategories(){
+    if(!selectedSite?.dynamicCategories)return;
+    categoryController.current?.abort();
+    const controller=new AbortController();categoryController.current=controller;
+    setCategoryState({provider,status:'loading'});
+    const active=()=>!controller.signal.aborted&&categoryController.current===controller;
+    try{
+      let page=await api<{page:{id:string;provider:string;category:string;status:'queued'|'running'|'ready'|'failed';categories?:{id:string;name:string;url:string}[];error:string|null}}>(
+        '/browse/categories',{provider,refresh:false},'POST',controller.signal).then(result=>result.page);
+      if(page.provider!==provider||page.category!=='__categories__')throw new Error('The category response did not match this source.');
+      for(let attempt=0;attempt<80&&active()&&(page.status==='queued'||page.status==='running');attempt++){
+        await new Promise(resolve=>setTimeout(resolve,1500));
+        if(!active())return;
+        page=(await api<{page:typeof page}>('/browse/pages/'+encodeURIComponent(page.id),undefined,'GET',controller.signal)).page;
+        if(page.provider!==provider||page.category!=='__categories__')throw new Error('The category response did not match this source.');
+      }
+      if(!active())return;
+      if(page.status!=='ready'||!page.categories?.length)throw new Error(page.error||'No categories were returned. Retry the category lookup.');
+      setDynamicCategories(previous=>({...previous,[provider]:page.categories??[]}));
+      setCategory(previous=>previous.startsWith('category:')?previous:page.categories![0].id);
+      setCategoryState({provider,status:'ready'});
+    }catch(error){
+      if(active())setCategoryState({provider,status:'failed',error:error instanceof Error?error.message:'The category list could not be loaded.'});
+    }
+  }
+  async function create(event:FormEvent<HTMLFormElement>){
+    event.preventDefault();if(batchSubmitting.current)return;batchSubmitting.current=true;setBusy(true);const form=new FormData(event.currentTarget);
+    try{
+      let items=batch?.items;
+      if(!items){
+        const panelId=String(form.get('panelId')??''),interval=Number(intervalMinutes);
+        if(!panels.some(panel=>panel.id===panelId&&panel.enabled))throw new Error('Choose an available destination panel.');
+        if(!Number.isSafeInteger(interval)||interval<15||interval>10080)throw new Error('Choose a supported scan interval.');
+        const sites=provider==='all'?watcherSites:[selectedSite].filter((site):site is NonNullable<typeof site>=>!!site);
+        if(!sites.length)throw new Error('Choose an available source.');
+        // Validate every entry before the first write. A bad category or an
+        // oversized name must not leave a partially-created batch behind.
+        const planned=sites.map(site=>{
+          const targets=site.groups.flatMap(group=>group.targets);
+          const selectedCategory=provider==='all'?targets[0]?.id:category;
+          if(!selectedCategory)throw new Error('Choose a category for '+site.name+'.');
+          const option=[...targets,...(dynamicCategories[site.id]??[])].find(item=>item.id===selectedCategory);
+          if(!option)throw new Error('Choose a listed feed or category for '+site.name+'.');
+          const payload={name:site.name+' '+option.name,provider:site.id,category:option.id,panelId,intervalMinutes:interval};
+          if(payload.name.length>100||payload.provider.length>100||payload.category.length>200||payload.panelId.length>200)
+            throw new Error('A watcher setting exceeds the supported length for '+site.name+'.');
+          return {key:watcherPayloadKey(payload),payload,state:'pending' as const};
+        });
+        if(new Set(planned.map(item=>item.key)).size!==planned.length)throw new Error('The selected sources produced duplicate watcher settings.');
+        const existing=await api<{watchers:Watcher[]}>('/watchers',undefined,'GET');
+        if(!Array.isArray(existing.watchers))throw new Error('Flow returned an invalid watcher list; no watchers were created.');
+        items=planned.map(item=>existing.watchers.some(watcher=>watcherMatches(watcher,item.payload))?{...item,state:'present' as const}:item);
+        setBatch({items});
+      }else{
+        // Resolve uncertain POST outcomes before sending anything again.
+        const existing=await api<{watchers:Watcher[]}>('/watchers',undefined,'GET');
+        if(!Array.isArray(existing.watchers))throw new Error('Flow returned an invalid watcher list; no retry was sent.');
+        items=items.map(item=>{
+          if(item.state==='created'||item.state==='present')return item;
+          const found=existing.watchers.some(watcher=>watcherMatches(watcher,item.payload));
+          if(found)return {...item,state:'present' as const,error:undefined};
+          if(item.state==='blocked')return item;
+          return {...item,state:'pending' as const,error:undefined};
+        });
+      }
+      let current=items;
+      const publish=(issue?:string)=>setBatch({items:current,issue});
+      publish();
+      if(current.some(item=>item.state==='present'))onChange();
+      for(let index=0;index<current.length;index++){
+        const item=current[index];
+        if(item.state!=='pending')continue;
+        current=current.map((candidate,candidateIndex)=>candidateIndex===index?{...candidate,state:'posting',error:undefined}:candidate);
+        publish();
+        try{
+          await api('/watchers',item.payload,'POST');
+          current=current.map((candidate,candidateIndex)=>candidateIndex===index?{...candidate,state:'created',error:undefined}:candidate);
+          publish();onChange();
+        }catch(error){
+          const message=error instanceof Error?error.message:'Watcher creation failed.';
+          try{
+            const observed=await api<{watchers:Watcher[]}>('/watchers',undefined,'GET');
+            if(!Array.isArray(observed.watchers))throw new Error('Flow returned an invalid watcher list.');
+            const confirmed=observed.watchers.some(watcher=>watcherMatches(watcher,item.payload));
+            const rejected=error instanceof ApiError&&error.status>=400&&error.status<500;
+            current=current.map((candidate,candidateIndex)=>candidateIndex===index?{
+              ...candidate,state:confirmed?'present':rejected?'blocked':'pending',error:confirmed?undefined:message,
+            }:candidate);
+            publish(confirmed?undefined:`${message} The watcher list was checked; this entry ${rejected?'needs correction':'is still missing'}.`);
+            if(confirmed)onChange();
+            if(confirmed&&current.every(candidate=>candidate.state==='created'||candidate.state==='present')){
+              const created=current.filter(candidate=>candidate.state==='created').length,present=current.filter(candidate=>candidate.state==='present').length;
+              setBatch(null);setAdding(false);onChange();
+              toast.success(created?`Created ${created} watcher${created===1?'':'s'}${present?`; ${present} already existed`:''}.`:`All ${present} selected watchers already existed.`);
+              return;
+            }
+          }catch(reconcileError){
+            const detail=reconcileError instanceof Error?reconcileError.message:'Watcher status could not be checked.';
+            current=current.map((candidate,candidateIndex)=>candidateIndex===index?{...candidate,state:'uncertain',error:message}:candidate);
+            publish(`${message} The saved state could not be confirmed (${detail}). Retry will check the watcher list before sending again.`);
+          }
+          toast.error(message);
+          return;
+        }
+      }
+      const blocked=current.filter(item=>item.state==='blocked').length;
+      const missing=current.filter(item=>item.state==='pending'||item.state==='uncertain'||item.state==='posting').length;
+      if(!blocked&&!missing){
+        const created=current.filter(item=>item.state==='created').length,present=current.filter(item=>item.state==='present').length;
+        setBatch(null);setAdding(false);onChange();
+        toast.success(created?`Created ${created} watcher${created===1?'':'s'}${present?`; ${present} already existed`:''}.`:`All ${present} selected watchers already existed.`);
+      }else if(blocked)publish(`${blocked} watcher${blocked===1?' needs':'s need'} correction. Discard the batch to edit its settings; confirmed entries will be detected and skipped if you create it again.`);
+      else publish(`${current.length-missing} of ${current.length} watchers are confirmed. Retry will submit only the remaining entries.`);
+    }catch(error){toast.error(error instanceof Error?error.message:'Watcher creation failed.');if(batch)setBatch({...batch,issue:error instanceof Error?error.message:'Watcher status could not be checked.'});}
+    finally{batchSubmitting.current=false;setBusy(false);}
+  }
   return <div className="flex flex-col gap-4">
-    <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-medium">Release monitors</p><p className="text-xs text-muted-foreground">Watchers start from their creation baseline. Use transfers for earlier releases.</p></div><Dialog open={adding} onOpenChange={setAdding}><DialogTrigger asChild><Button size="sm" disabled={!panels.length}><Plus data-icon="inline-start"/>Add watcher</Button></DialogTrigger><DialogContent className="sm:max-w-md"><DialogHeader><DialogTitle>Add watcher</DialogTitle><DialogDescription>Choose a maintained source and destination panel.</DialogDescription></DialogHeader>{!panels.length?<Blank title="Connect a destination first" description="Add a Media Panel from Connections."/>:<form id="add-watcher" onSubmit={create}><FieldGroup><Field><FieldLabel>Source</FieldLabel><Select name="provider" defaultValue="all"><SelectTrigger className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectGroup><SelectItem value="all">All supported sources</SelectItem>{providers.map(p=><SelectItem key={p} value={p}>{p}</SelectItem>)}</SelectGroup></SelectContent></Select></Field><Field><FieldLabel>Destination</FieldLabel><PanelSelect panels={panels}/></Field></FieldGroup></form>}<DialogFooter><Button variant="outline" onClick={()=>setAdding(false)}>Cancel</Button><Button form="add-watcher" disabled={busy||!panels.length}>{busy&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}Create watcher{providers.length>1?'s':''}</Button></DialogFooter></DialogContent></Dialog></div>
+    <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-medium">Release monitors</p><p className="text-xs text-muted-foreground">Watchers start from their creation baseline. Use transfers for earlier releases.</p></div><Dialog open={adding} onOpenChange={value=>{if(!value)categoryController.current?.abort();setAdding(value);}}><DialogTrigger asChild><Button size="sm" disabled={!panels.some(panel=>panel.enabled)}><Plus data-icon="inline-start"/>{batch?'Resume watcher batch':'Add watcher'}</Button></DialogTrigger><DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md"><DialogHeader><DialogTitle>{batch?'Resume watcher batch':'Add watcher'}</DialogTitle><DialogDescription>Choose a source, feed or category, destination, and scan interval. Watchers start from today onward.</DialogDescription></DialogHeader>{!panels.some(panel=>panel.enabled)?<Blank title="Connect a destination first" description="Add a Media Panel from Connections."/>:<form id="add-watcher" onSubmit={create}><fieldset disabled={busy||!!batch} className="min-w-0"><FieldGroup>
+      <Field><FieldLabel htmlFor="watcher-source">Source</FieldLabel><Select name="provider" value={provider} onValueChange={value=>{setProvider(value);const site=watcherSites.find(item=>item.id===value);setCategory(site?.groups.flatMap(group=>group.targets)[0]?.id??'latest');setCategoryState(null);}}><SelectTrigger id="watcher-source" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectGroup><SelectItem value="all">All supported sources</SelectItem></SelectGroup>{(['jav','other'] as const).map(type=><SelectGroup key={type}><SelectLabel>{type==='jav'?'JAV / distributors':'Other sites'}</SelectLabel>{watcherSites.filter(site=>site.type===type).map(site=><SelectItem key={site.id} value={site.id}>{site.name}</SelectItem>)}</SelectGroup>)}</SelectContent></Select></Field>
+      {provider!=='all'&&<Field><FieldLabel htmlFor="watcher-category">Feed or category</FieldLabel><Select name="category" value={category} onValueChange={setCategory} disabled={categoryBusy||!staticCategories.length&&!dynamicForProvider.length}><SelectTrigger id="watcher-category" className="w-full"><SelectValue placeholder="Choose a feed or category"/></SelectTrigger><SelectContent>{staticCategories.length>0&&<SelectGroup><SelectLabel>Feeds</SelectLabel>{staticCategories.map(item=><SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectGroup>}{dynamicForProvider.length>0&&<SelectGroup><SelectLabel>Site categories</SelectLabel>{dynamicForProvider.map(item=><SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectGroup>}</SelectContent></Select>{selectedSite?.dynamicCategories&&<div className="mt-1 flex flex-col gap-1"><Button type="button" size="sm" variant="ghost" className="w-fit" disabled={categoryBusy} onClick={()=>void loadSiteCategories()}>{categoryBusy?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<RefreshCw data-icon="inline-start"/>}{categoryBusy?'Loading site categories':'Load site categories'}</Button>{categoryState?.provider===provider&&categoryState.status==='failed'&&<p role="status" className="text-xs text-destructive">{categoryState.error}</p>}{categoryState?.provider===provider&&categoryState.status==='ready'&&<p role="status" className="text-xs text-muted-foreground">{dynamicForProvider.length} site categories loaded.</p>}</div>}</Field>}
+      <Field><FieldLabel>Destination</FieldLabel><PanelSelect panels={panels}/></Field>
+      <Field><FieldLabel htmlFor="watcher-interval">Scan interval</FieldLabel><Select value={intervalMinutes} onValueChange={setIntervalMinutes}><SelectTrigger id="watcher-interval" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectGroup><SelectItem value="15">Every 15 minutes</SelectItem><SelectItem value="60">Every hour</SelectItem><SelectItem value="360">Every 6 hours</SelectItem><SelectItem value="1440">Every day</SelectItem><SelectItem value="10080">Every week</SelectItem></SelectGroup></SelectContent></Select></Field>
+    </FieldGroup></fieldset></form>}{batch&&<Alert variant={batch.items.some(item=>item.state==='blocked')?'destructive':undefined} className="mt-3"><AlertTitle>Watcher batch progress</AlertTitle><AlertDescription><p aria-live="polite">{batch.items.filter(item=>item.state==='created'||item.state==='present').length} of {batch.items.length} watchers confirmed.</p>{batch.issue&&<p role="status" className="mt-1">{batch.issue}</p>}<ul className="mt-2 flex flex-col gap-1">{batch.items.map(item=><li key={item.key} className="flex flex-wrap items-center justify-between gap-2"><span>{item.payload.name}</span><span className="text-muted-foreground">{item.state==='created'?'Created':item.state==='present'?'Already present':item.state==='posting'?'Creating':item.state==='uncertain'?'Check required':item.state==='blocked'?'Needs correction':'Not created'}{item.error?': '+item.error:''}</span></li>)}</ul><Button type="button" variant="ghost" size="sm" className="mt-2" disabled={busy} onClick={()=>setBatch(null)}>Discard batch</Button></AlertDescription></Alert>}<DialogFooter><Button variant="outline" disabled={busy} onClick={()=>setAdding(false)}>Cancel</Button><Button form="add-watcher" disabled={busy||!panels.some(panel=>panel.enabled)||!!batch&&batch.items.every(item=>item.state==='created'||item.state==='present'||item.state==='blocked')}>{busy&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}{batch?'Retry missing watchers':`Create watcher${provider==='all'&&watcherSites.length>1?'s':''}`}</Button></DialogFooter></DialogContent></Dialog></div>
     <div className="flex flex-wrap items-center gap-2"><div className="relative min-w-48 flex-1 sm:max-w-sm"><Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground"/><Input aria-label="Search watchers" value={query} onChange={event=>setQuery(event.target.value)} className="h-9 pl-9" placeholder="Search watchers"/></div><Badge variant="outline">{watchers.length} total</Badge></div>
     <div className="hidden overflow-hidden rounded-md border xl:block"><Table><TableHeader><TableRow><TableHead>Watcher</TableHead><TableHead>Status</TableHead><TableHead>Baseline</TableHead><TableHead>Last scan</TableHead><TableHead>Interval</TableHead><TableHead className="text-right">Actions</TableHead></TableRow></TableHeader><TableBody>{filtered.map(w=><TableRow key={w.id}><TableCell><div className="font-medium">{w.name}</div><div className="text-xs text-muted-foreground">{w.provider} / {w.category}</div></TableCell><TableCell><Status value={w.enabled?'running':'paused'}/></TableCell><TableCell className="text-muted-foreground">{new Date(w.baseline*1000).toLocaleDateString()}</TableCell><TableCell className="text-muted-foreground">{time(w.last_scan)}</TableCell><TableCell>{w.interval_minutes/60}h</TableCell><TableCell><div className="flex justify-end gap-1"><Button variant={w.enabled?'outline':'default'} size="sm" onClick={async()=>{await action('/watchers/'+w.id+'/control',{operation:w.enabled?'stop':'start'});onChange();}}>{w.enabled?<Square data-icon="inline-start"/>:<Play data-icon="inline-start"/>}{w.enabled?'Stop':'Start'}</Button><Button variant="ghost" size="sm" aria-label={'Scan '+w.name+' now'} disabled={!w.enabled} onClick={async()=>{await action('/watchers/'+w.id+'/control',{operation:'scan'});onChange();}}><RefreshCw data-icon="inline-start"/>Scan</Button></div></TableCell></TableRow>)}{!filtered.length&&<TableRow><TableCell colSpan={6} className="py-8 text-center text-muted-foreground">{watchers.length?'No watchers match this search.':'No watchers yet.'}</TableCell></TableRow>}</TableBody></Table></div>
     <div className="flex flex-col divide-y rounded-md border xl:hidden">{filtered.map(w=><article key={'mobile-'+w.id} className="flex min-w-0 flex-col gap-2 p-3"><div className="flex flex-wrap items-center justify-between gap-2"><div className="min-w-0"><p className="break-words text-sm font-medium">{w.name}</p><p className="text-xs text-muted-foreground">{w.provider} / {w.category}</p></div><Status value={w.enabled?'running':'paused'}/></div><dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs"><div><dt className="text-muted-foreground">Baseline</dt><dd>{new Date(w.baseline*1000).toLocaleDateString()}</dd></div><div><dt className="text-muted-foreground">Last scan</dt><dd>{time(w.last_scan)}</dd></div><div><dt className="text-muted-foreground">Interval</dt><dd>{w.interval_minutes/60} hours</dd></div><div className="break-all"><dt className="text-muted-foreground">Watcher ID</dt><dd className="font-mono">{w.id}</dd></div></dl><div className="flex flex-wrap gap-1 border-t pt-2"><Button variant={w.enabled?'outline':'default'} size="sm" onClick={async()=>{await action('/watchers/'+w.id+'/control',{operation:w.enabled?'stop':'start'});onChange();}}>{w.enabled?<Square data-icon="inline-start"/>:<Play data-icon="inline-start"/>}{w.enabled?'Stop':'Start'}</Button><Button variant="outline" size="sm" aria-label={'Scan '+w.name+' now'} disabled={!w.enabled} onClick={async()=>{await action('/watchers/'+w.id+'/control',{operation:'scan'});onChange();}}><RefreshCw data-icon="inline-start"/>Scan</Button></div></article>)}{!filtered.length&&<p className="px-3 py-8 text-center text-xs text-muted-foreground">{watchers.length?'No watchers match this search.':'No watchers yet.'}</p>}</div>
@@ -62,19 +202,31 @@ export function ConnectionsView({data,onChange}:{data?:Connections;onChange:()=>
 }
 type WorkerAccount={id:string;login:string;repository:string|null;state:string;enabled:number;max_workers:number;visibility:string;
   capacity_protocol:0|1;capacityState:'ready'|'draining';canDispatch:boolean;capacityNote?:string;runner_slots?:number;
-  reservationCount:number;reservations:{id:string;state:string;run_id:string|null;repository_id:string|null;slot:number|null;kind:string;purpose:string|null;created_at:number;updated_at:number}[];
+  reservationCount:number;reservations:{id:string;state:string;run_id:string|null;repository_id:string|null;slot:number|null;kind:string;purpose:string|null;
+    created_at:number;updated_at:number;absence_count:number;absence_first_at:number|null;absence_last_at:number|null}[];
+  retiredReservationCount:number;retiredReservations:{id:string;run_id:string|null;repository_id:string|null;slot:number|null;purpose:string|null;created_at:number;
+    retired_at:number;retirement_reason:string;absence_count:number;absence_first_at:number|null;absence_last_at:number|null;
+    retirement_evidence:{complete:boolean;workflowPath:string;repositories:{repositoryId:string;checkedAt:number;statusCounts:Record<string,number>}[]}|null}[];
   runs:{id:string;status:string;url:string}[];last_error:string|null;checked_at:number|null};
 function ReservationDetails({account}:{account:WorkerAccount}){
-  if(!account.reservationCount)return null;
+  if(!account.reservationCount&&!account.retiredReservationCount)return null;
   return <details className="mt-2 rounded border bg-muted/20 px-2 py-1.5 text-xs">
-    <summary className="cursor-pointer font-medium">Reservation details ({account.reservationCount})</summary>
+    <summary className="cursor-pointer font-medium">Runner reservations ({account.reservationCount} active{account.retiredReservationCount?`, ${account.retiredReservationCount} safely released in 30 days`:''})</summary>
     <ul className="mt-2 flex flex-col gap-2">
       {account.reservations.map(reservation=><li key={reservation.id} className="min-w-0 border-t pt-2">
         <div className="flex flex-wrap items-center gap-2"><code className="break-all">{reservation.id}</code><Status value={reservation.state}/></div>
         <p className="mt-1 text-muted-foreground">{reservation.purpose||reservation.kind} · repository {reservation.repository_id||'unknown'} · slot {reservation.slot??'unassigned'}</p>
         <p className="mt-1 text-muted-foreground">Run {reservation.run_id||'not linked'} · created {new Date(reservation.created_at*1000).toLocaleString()} · updated {new Date(reservation.updated_at*1000).toLocaleString()}</p>
+        {reservation.absence_count>0&&<p className="mt-1 text-amber-700 dark:text-amber-300">{reservation.absence_count}/2 complete GitHub inventories found no matching run. A second check is required at least 30 minutes later.</p>}
       </li>)}
       {account.reservationCount>account.reservations.length&&<li className="border-t pt-2 text-muted-foreground">Showing {account.reservations.length} of {account.reservationCount}. Refresh the account to update its inventory.</li>}
+      {account.retiredReservations.map(reservation=><li key={'retired-'+reservation.id} className="min-w-0 border-t pt-2">
+        <div className="flex flex-wrap items-center gap-2"><code className="break-all">{reservation.id}</code><Status value="released"/></div>
+        <p className="mt-1 text-muted-foreground">{reservation.purpose||'worker'} · repository {reservation.repository_id||'checked worker repositories'} · released {new Date(reservation.retired_at*1000).toLocaleString()}</p>
+        <p className="mt-1 text-muted-foreground">No matching run was found in two complete GitHub inventories at least 30 minutes apart, after the six-hour worker timeout. No transfer or media rows were changed.</p>
+        {reservation.retirement_evidence?.complete&&<p className="mt-1 break-words text-muted-foreground">Checked {reservation.retirement_evidence.workflowPath}: {reservation.retirement_evidence.repositories.map(repo=>`repo ${repo.repositoryId} at ${new Date(repo.checkedAt*1000).toLocaleString()}`).join(' · ')}</p>}
+      </li>)}
+      {account.retiredReservationCount>account.retiredReservations.length&&<li className="border-t pt-2 text-muted-foreground">Showing {account.retiredReservations.length} of {account.retiredReservationCount} safely released reservations from the last 30 days.</li>}
     </ul>
   </details>;
 }

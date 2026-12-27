@@ -160,8 +160,8 @@ if(process.argv.includes('--test-build')){
     if(code!==0&&server.auditLog)console.log(server.auditLog.slice(-4000));
     assert.equal(code,0,check.auditLog);
     if(script==='site-browser'){
-      assert.equal((await pg.db.query('SELECT count(*)::int AS n FROM jobs')).rows[0].n,2);
-      assert.equal((await pg.db.query('SELECT count(DISTINCT asset_id)::int AS n FROM jobs')).rows[0].n,2);
+      assert.equal((await pg.db.query('SELECT count(*)::int AS n FROM jobs')).rows[0].n,4);
+      assert.equal((await pg.db.query('SELECT count(DISTINCT asset_id)::int AS n FROM jobs')).rows[0].n,4);
     }
   }finally{await cleanup();}
 }else if(process.argv.includes('--test-worker-removal')){
@@ -444,7 +444,8 @@ if(process.argv.includes('--test-build')){
   await scenario('Create an exact-asset sample download job',async()=>{job=(await expect(await flowCall('/jobs',{sourceUrl:storageOrigin+'/sample.mp4',title:'Synthetic sample video',referenceCode:'SAMPLE-001',panelId:selected.id}),201)).job;});
   // Metadata providers are not contacted for a synthetic reference code.
   await flow.db.query("UPDATE metadata_tasks SET status='no_match' WHERE job_id=$1",[job.id]);
-  const python=resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe');
+  const venvPython=resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe'),useVenv=existsSync(venvPython);
+  const python=useVenv?venvPython:process.platform==='win32'?'py':'python3';
   async function runWorker(){
     const file=join(root,'workers/flow-worker.py');
     const downloadDirectory=join(process.env.FLOW_AUDIT_CACHE||folder,'sample-downloads');
@@ -453,7 +454,7 @@ if(process.argv.includes('--test-build')){
     assert.ok(disk.bavail*disk.bsize>=1024**3,'The isolated worker requires 1 GiB free scratch space.');
     // This host's WMI can stall Python platform.uname during dependency import.
     // Supply OS fixture metadata only inside the isolated Windows sample run.
-    const args=process.platform==='win32'?['-X','utf8','-c',
+    const args=process.platform==='win32'?[...(useVenv?[]:['-3.12']),'-X','utf8','-c',
       "import os,platform,runpy,sys; platform._uname_cache=platform.uname_result('Windows','offline-test','','',os.environ.get('PROCESSOR_ARCHITECTURE','AMD64')); runpy.run_path(sys.argv.pop(1),run_name='__main__')",file,'--once']:['-X','utf8',file,'--once'];
     const worker=processRun('download-worker',python,args,{cwd:root,env:{...process.env,FLOW_URL:flowOrigin,FLOW_WORKER_TOKEN:workerToken,FLOW_SAMPLE_MODE:'1',FLOW_DOWNLOAD_DIR:downloadDirectory,FLOW_MAX_SECONDS:'120'}});
     const code=await worker.done;await writeFile(join(folder,'latest-http-worker.log'),worker.auditLog);assert.equal(code,0,worker.auditLog);return worker.auditLog;

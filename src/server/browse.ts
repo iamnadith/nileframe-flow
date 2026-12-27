@@ -4,25 +4,52 @@ import {z} from 'zod';
 import {sourceCatalog} from '../lib/source-catalog';
 import {boundedJson,digest,now,random} from './security';
 import {inferReferenceCode} from '../lib/reference-code';
-import {jobInput,publicJob,sourceUrl} from './jobs';
+import {jobInput,publicJob,qualityInput,sourceUrl} from './jobs';
 import type {ContextEnv,Env,Job} from './types';
 import {browseActivity} from './browse-runtime';
 
-export type BrowseVideo={id:string;url:string;title:string;thumbnail:string;duration:string;referenceCode:string};
+export type BrowseVideo={id:string;url:string;title:string;thumbnail:string;duration:string;referenceCode:string;
+  quality?:{status:'not_checked'|'available'|'unavailable';options:string[]}};
+type BrowseCategory={id:string;name:string;url:string};
 type Page={id:string;provider:string;category:string;search_query:string;page_number:number;page_offset:number;
   status:string;items:string;has_next:boolean;next_offset:number|null;error:string|null;updated_at:number;fetched_at:number|null};
-const providers=z.enum(['JableTV','MissAV','SupJav','Hanime1','Huangguo']);
+const providers=z.enum(['JableTV','MissAV','SupJav','Hanime1','Huangguo','JOSPorn','JoysPorn','RexPorn','FullPorn','HQPorner']);
 const input=z.object({provider:providers,category:z.string().min(1).max(200),query:z.string().trim().max(120).default(''),
   page:z.number().int().min(1).max(10000).default(1),offset:z.number().int().min(0).max(100000).default(0),refresh:z.boolean().default(false)});
 const video=z.object({url:z.string().url().max(2048),title:z.string().trim().min(1).max(200),
-  thumbnail:z.string().max(2048).default(''),duration:z.string().max(64).default(''),referenceCode:z.string().max(255).default('')});
+  thumbnail:z.string().max(2048).default(''),duration:z.string().max(64).default(''),referenceCode:z.string().max(255).default(''),
+  quality:z.object({status:z.enum(['not_checked','available','unavailable']),options:z.array(z.union([z.string().regex(/^\d{3,4}$/),z.literal('provider-default')])).max(16)}).optional()
+    .superRefine((value,ctx)=>{if(value?.status==='available'&&!value.options.length)ctx.addIssue({code:'custom',message:'Available quality requires an option.'});
+      if(value&&value.status!=='available'&&value.options.length)ctx.addIssue({code:'custom',message:'Unavailable quality cannot include options.'});})});
 const providerHosts:Record<string,string[]>={
   JableTV:['jable.tv','fs1.app','jablet.com','jablet.tv'],MissAV:['missav.ws','missav.ai','missav.live','missav123.com'],
   SupJav:['supjav.com'],Hanime1:['hanime1.me'],Huangguo:['huangguoai.com'],
+  JOSPorn:['josporn.club'],JoysPorn:['joysporn.com'],RexPorn:['rexporn.pro'],FullPorn:['www.fullporn.to','fullporn.to'],
 };
+const nonJavVideoPaths:Record<string,string[]>={
+  JOSPorn:['/videos/'],JoysPorn:['/view/','/apapu/','/viewsing/'],RexPorn:['/watch/'],FullPorn:['/videos/'],
+};
+const providerDefaultQuality=new Set(['JoysPorn','RexPorn']);
+function checkedVideoPage(provider:string,value:string){
+  const canonical=checkedSiteUrl(provider,value),url=new URL(canonical);
+  if(!nonJavVideoPaths[provider]?.some(prefix=>url.pathname.startsWith(prefix)))
+    throw new HTTPException(400,{message:'Choose a video page from the selected site.'});
+  return canonical;
+}
+function checkedSiteUrl(provider:string,value:string){
+  let url:URL;
+  try{url=new URL(value);}catch{throw new HTTPException(400,{message:'Choose a page from the selected site.'});}
+  const host=url.hostname.toLowerCase().replace(/^www\./,''),allowed=(providerHosts[provider]??[]).map(item=>item.replace(/^www\./,''));
+  if(url.protocol!=='https:'||url.username||url.password||url.port||url.hash||!allowed.includes(host))
+    throw new HTTPException(400,{message:'Choose a page from the selected site.'});
+  return url.href;
+}
 function pageResponse(row:Page){
-  return {id:row.id,provider:row.provider,category:row.category,query:row.search_query,page:row.page_number,offset:row.page_offset,
-    status:row.status,items:(JSON.parse(row.items) as BrowseVideo[]).map(item=>({...item,referenceCode:inferReferenceCode(item.title,item.url)})),hasNext:row.has_next,nextOffset:row.next_offset,
+  const special=row.category==='__categories__'||row.category==='__quality__';
+  const items=special?[]:(JSON.parse(row.items) as BrowseVideo[]).map(item=>({...item,referenceCode:inferReferenceCode(item.title,item.url)}));
+  return {id:row.id,provider:row.provider,category:row.category,query:special||row.category.startsWith('category:')?'':row.search_query,page:row.page_number,offset:row.page_offset,
+    status:row.status,items, ...(row.category==='__categories__'?{categories:JSON.parse(row.items) as BrowseCategory[]}:{}),
+    ...(row.category==='__quality__'?{items:JSON.parse(row.items) as BrowseVideo[]}:{}),hasNext:row.has_next,nextOffset:row.next_offset,
     error:row.error,updatedAt:row.updated_at};
 }
 function thumbnail(value:string){
@@ -42,10 +69,21 @@ browseRoutes.get('/browse/catalog',async c=>c.json({sites:sourceCatalog,workerRe
 browseRoutes.post('/browse/pages',async c=>{
   const value=input.parse(await boundedJson(c.req.raw));
   const site=sourceCatalog.find(site=>site.id===value.provider);
-  if(!site?.groups.some(group=>group.targets.some(target=>target.id===value.category)))
+  if(site&&!site.available)throw new HTTPException(503,{message:site.availabilityReason??'This source is unavailable.'});
+  const dynamicCategory=nonJavVideoPaths[value.provider]&&value.category.startsWith('category:');
+  let categoryUrl='';
+  if(dynamicCategory){
+    const categories=await c.env.DB.prepare("SELECT items FROM source_pages WHERE provider=? AND category='__categories__' AND status='ready' AND fetched_at>?")
+      .bind(value.provider,now()-86400).first<{items:string}>();
+    const target=categories&&(JSON.parse(categories.items) as BrowseCategory[]).find(item=>item.id===value.category);
+    if(!target)throw new HTTPException(400,{message:'Refresh this site’s categories and choose an available category.'});
+    categoryUrl=checkedSiteUrl(value.provider,target.url);
+  }
+  if(!site?.groups.some(group=>group.targets.some(target=>target.id===value.category))&&!dynamicCategory)
     throw new HTTPException(400,{message:'Choose a category from this site.'});
   await browseActivity(c.env);
-  const cacheKey=await digest(JSON.stringify([value.provider,value.category,value.query,value.page,value.offset]));
+  const storedQuery=dynamicCategory&&!value.query?categoryUrl:value.query;
+  const cacheKey=await digest(JSON.stringify([value.provider,value.category,storedQuery,value.page,value.offset]));
   const existing=await c.env.DB.prepare('SELECT * FROM source_pages WHERE cache_key=?').bind(cacheKey).first<Page>();
   if(existing&&!value.refresh&&existing.status==='ready'&&existing.fetched_at!>now()-600)return c.json({page:pageResponse(existing)});
   if(!await workerReady(c.env))throw new HTTPException(409,{message:'Connect and sync a GitHub worker in Workers to load site videos.'});
@@ -54,7 +92,49 @@ browseRoutes.post('/browse/pages',async c=>{
     lease_until=NULL,attempts=0,error=NULL,updated_at=excluded.updated_at
     WHERE source_pages.status<>'queued' AND (source_pages.status<>'running' OR coalesce(source_pages.lease_until,0)<=?)
     AND (?=1 OR source_pages.status<>'ready' OR coalesce(source_pages.fetched_at,0)<=?)`)
-    .bind(crypto.randomUUID(),cacheKey,value.provider,value.category,value.query,value.page,value.offset,now(),now(),now(),Number(value.refresh),now()-600).run();
+    .bind(crypto.randomUUID(),cacheKey,value.provider,value.category,storedQuery,value.page,value.offset,now(),now(),now(),Number(value.refresh),now()-600).run();
+  const row=await c.env.DB.prepare('SELECT * FROM source_pages WHERE cache_key=?').bind(cacheKey).first<Page>();
+  return c.json({page:pageResponse(row!)});
+});
+browseRoutes.post('/browse/categories',async c=>{
+  const value=z.object({provider:providers,refresh:z.boolean().default(false)}).parse(await boundedJson(c.req.raw));
+  const site=sourceCatalog.find(site=>site.id===value.provider);
+  if(site&&!site.available)throw new HTTPException(503,{message:site.availabilityReason??'This source is unavailable.'});
+  if(!site?.dynamicCategories)throw new HTTPException(400,{message:'This site uses the maintained source category catalog.'});
+  await browseActivity(c.env);
+  const cacheKey=await digest(JSON.stringify([value.provider,'__categories__']));
+  const existing=await c.env.DB.prepare('SELECT * FROM source_pages WHERE cache_key=?').bind(cacheKey).first<Page>();
+  if(existing&&!value.refresh&&existing.status==='ready'&&existing.fetched_at!>now()-86400)return c.json({page:pageResponse(existing)});
+  if(!await workerReady(c.env))throw new HTTPException(409,{message:'Connect and sync a GitHub worker in Workers to load site categories.'});
+  await c.env.DB.prepare(`INSERT INTO source_pages(id,cache_key,provider,category,search_query,page_number,page_offset,created_at,updated_at)
+    VALUES(?,?,?,'__categories__','',1,0,?,?) ON CONFLICT(cache_key) DO UPDATE SET status='queued',claim_hash=NULL,account_id=NULL,
+    lease_until=NULL,attempts=0,error=NULL,updated_at=excluded.updated_at
+    WHERE source_pages.status<>'queued' AND (source_pages.status<>'running' OR coalesce(source_pages.lease_until,0)<=?)
+    AND (source_pages.status<>'ready' OR coalesce(source_pages.fetched_at,0)<=?)`)
+    .bind(crypto.randomUUID(),cacheKey,value.provider,now(),now(),now(),now()-86400).run();
+  const row=await c.env.DB.prepare('SELECT * FROM source_pages WHERE cache_key=?').bind(cacheKey).first<Page>();
+  return c.json({page:pageResponse(row!)});
+});
+browseRoutes.post('/browse/quality',async c=>{
+  const value=z.object({pageId:z.uuid(),videoId:z.string().regex(/^[a-f0-9]{64}$/)}).parse(await boundedJson(c.req.raw));
+  const page=await c.env.DB.prepare("SELECT * FROM source_pages WHERE id=? AND status='ready' AND fetched_at IS NOT NULL")
+    .bind(value.pageId).first<Page>();
+  const item=page&&(JSON.parse(page.items) as BrowseVideo[]).find(video=>video.id===value.videoId);
+  if(!page||!item||!nonJavVideoPaths[page.provider])throw new HTTPException(409,{message:'This video is no longer available in the selected source page.'});
+  const site=sourceCatalog.find(site=>site.id===page.provider);
+  if(!site?.available)throw new HTTPException(503,{message:site?.availabilityReason??'This source is unavailable.'});
+  const videoUrl=checkedVideoPage(page.provider,item.url);
+  await browseActivity(c.env);
+  const cacheKey=await digest(JSON.stringify([page.provider,'__quality__',videoUrl]));
+  const existing=await c.env.DB.prepare('SELECT * FROM source_pages WHERE cache_key=?').bind(cacheKey).first<Page>();
+  if(existing&&existing.status==='ready'&&existing.fetched_at!>now()-600)return c.json({page:pageResponse(existing)});
+  if(!await workerReady(c.env))throw new HTTPException(409,{message:'Connect and sync a GitHub worker in Workers to inspect video quality.'});
+  await c.env.DB.prepare(`INSERT INTO source_pages(id,cache_key,provider,category,search_query,items,page_number,page_offset,created_at,updated_at)
+    VALUES(?,?,?,'__quality__',?,?,1,0,?,?) ON CONFLICT(cache_key) DO UPDATE SET status='queued',items=excluded.items,
+    has_next=false,next_offset=NULL,fetched_at=NULL,claim_hash=NULL,account_id=NULL,lease_until=NULL,attempts=0,error=NULL,updated_at=excluded.updated_at
+    WHERE source_pages.status<>'queued' AND (source_pages.status<>'running' OR coalesce(source_pages.lease_until,0)<=?)
+    AND (source_pages.status<>'ready' OR coalesce(source_pages.fetched_at,0)<=?)`)
+    .bind(crypto.randomUUID(),cacheKey,page.provider,videoUrl,JSON.stringify([item]),now(),now(),now(),now()-600).run();
   const row=await c.env.DB.prepare('SELECT * FROM source_pages WHERE cache_key=?').bind(cacheKey).first<Page>();
   return c.json({page:pageResponse(row!)});
 });
@@ -65,36 +145,48 @@ browseRoutes.get('/browse/pages/:id',async c=>{
 });
 browseRoutes.post('/browse/transfers',async c=>{
   const selection=z.object({panelId:jobInput.shape.panelId,quality:jobInput.shape.quality,
-    items:z.array(z.object({pageId:z.uuid(),videoId:z.string().regex(/^[a-f0-9]{64}$/)})).min(1).max(50)}).parse(await boundedJson(c.req.raw));
+    items:z.array(z.object({pageId:z.uuid(),videoId:z.string().regex(/^[a-f0-9]{64}$/),quality:qualityInput.optional()})).min(1).max(50)}).parse(await boundedJson(c.req.raw));
   const pages=(await c.env.DB.prepare('SELECT * FROM source_pages WHERE id=ANY(string_to_array(?,\',\')) AND fetched_at IS NOT NULL')
     .bind([...new Set(selection.items.map(item=>item.pageId))].join(',')).all<Page>()).results;
-  const videos=new Map<string,BrowseVideo>();
+  const videos=new Map<string,{video:BrowseVideo;quality:z.infer<typeof jobInput.shape.quality>}>();
   for(const item of selection.items){
     const page=pages.find(page=>page.id===item.pageId);
     const found=page&&(JSON.parse(page.items) as BrowseVideo[]).find(video=>video.id===item.videoId);
     if(!found)throw new HTTPException(409,{message:'A selected video changed or is unavailable. Reload its source page and select it again.'});
-    videos.set(found.id,found);
+    const quality=item.quality??selection.quality;
+    if(providerDefaultQuality.has(page.provider)&&quality!=='provider-default')
+      throw new HTTPException(409,{message:'This site offers its own default download quality. Choose Site default for this video.'});
+    if(nonJavVideoPaths[page.provider]&&quality==='provider-default'&&!providerDefaultQuality.has(page.provider))
+      throw new HTTPException(409,{message:'This site does not expose a provider-default quality option.'});
+    if(nonJavVideoPaths[page.provider]&&/^\d{3,4}$/.test(quality)){
+      const qualityPage=await c.env.DB.prepare("SELECT items FROM source_pages WHERE provider=? AND category='__quality__' AND search_query=? AND status='ready' AND fetched_at>?")
+        .bind(page.provider,found.url,now()-600).first<{items:string}>();
+      const options=qualityPage?(JSON.parse(qualityPage.items) as BrowseVideo[])[0]?.quality?.options??[]:[];
+      if(!options.includes(quality))throw new HTTPException(409,{message:'Check this video’s available qualities before requesting a specific resolution.'});
+    }
+    videos.set(found.id,{video:found,quality});
   }
-  const rows=await Promise.all([...videos.values()].map(async value=>({
+  const rows=await Promise.all([...videos.values()].map(async ({video:value,quality})=>({
     id:crypto.randomUUID(),asset_id:crypto.randomUUID(),upload_id:crypto.randomUUID(),metadata_id:crypto.randomUUID(),
-    source_key:await digest(sourceUrl(value.url,c.env)),source_url:value.url,title:value.title,reference_code:inferReferenceCode(value.title,value.url),
+    source_key:await digest(sourceUrl(value.url,c.env)),source_url:value.url,title:value.title,reference_code:inferReferenceCode(value.title,value.url),quality,
   })));
   const payload=JSON.stringify(rows);
   const [panel,,,,jobs]=await c.env.DB.batch([
     c.env.DB.prepare('SELECT id FROM panels WHERE id=? AND enabled=1 FOR SHARE').bind(selection.panelId),
     c.env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,available_at,created_at,updated_at)
-      SELECT v.id,v.asset_id,v.upload_id,v.source_key,v.source_url,?,v.title,v.reference_code,?,?,?,?
-      FROM jsonb_to_recordset(?::text::jsonb) AS v(id text,asset_id text,upload_id text,source_key text,source_url text,title text,reference_code text)
+      SELECT v.id,v.asset_id,v.upload_id,v.source_key,v.source_url,v.quality,v.title,v.reference_code,?,?,?,?
+      FROM jsonb_to_recordset(?::text::jsonb) AS v(id text,asset_id text,upload_id text,source_key text,source_url text,title text,reference_code text,quality text)
       WHERE EXISTS(SELECT 1 FROM panels WHERE id=? AND enabled=1) ON CONFLICT(source_key,quality,panel_id) DO NOTHING`)
-      .bind(selection.quality,selection.panelId,now(),now(),now(),payload,selection.panelId),
+      .bind(selection.panelId,now(),now(),now(),payload,selection.panelId),
     c.env.DB.prepare(`INSERT INTO events(job_id,kind,data,dedupe,created_at)
       SELECT j.id,'queued',jsonb_build_object('assetId',j.asset_id,'uploadId',j.upload_id)::text,'created:'||j.id,?
       FROM jobs j JOIN jsonb_to_recordset(?::text::jsonb) AS v(id text) ON j.id=v.id ON CONFLICT(dedupe) DO NOTHING`).bind(now(),payload),
     c.env.DB.prepare(`INSERT INTO metadata_tasks(id,job_id,created_at)
       SELECT v.metadata_id,j.id,? FROM jobs j JOIN jsonb_to_recordset(?::text::jsonb) AS v(id text,metadata_id text) ON j.id=v.id
       WHERE (j.reference_code<>'' OR j.kind='download') AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1) ON CONFLICT(job_id) DO NOTHING`).bind(now(),payload),
-    c.env.DB.prepare('SELECT * FROM jobs WHERE panel_id=? AND quality=? AND source_key=ANY(string_to_array(?,\',\'))')
-      .bind(selection.panelId,selection.quality,rows.map(row=>row.source_key).join(',')),
+    c.env.DB.prepare(`SELECT j.* FROM jobs j JOIN jsonb_to_recordset(?::text::jsonb) AS v(source_key text,quality text)
+      ON j.source_key=v.source_key AND j.quality=v.quality WHERE j.panel_id=?`)
+      .bind(JSON.stringify(rows),selection.panelId),
   ]);
   if(!panel.results.length)throw new HTTPException(409,{message:'Choose a connected, accessible panel.'});
   return c.json({jobs:(jobs.results as unknown as Job[]).map(publicJob)},201);
@@ -124,7 +216,8 @@ browseWorkerRoutes.post('/browse/claim',async c=>{
   return c.json(result);
 });
 browseWorkerRoutes.post('/browse/:id/result',async c=>{
-  const result=z.object({claimToken:z.string().length(43),items:z.array(video).max(100),hasNext:z.boolean(),
+  const result=z.object({claimToken:z.string().length(43),items:z.array(video).max(100),categories:z.array(z.object({id:z.string().trim().min(1).max(200),
+    name:z.string().trim().min(1).max(120),url:z.string().url().max(2048)})).max(500).optional(),hasNext:z.boolean(),
     nextOffset:z.number().int().min(1).max(100000).nullable().default(null),error:z.string().max(200).optional()}).parse(await boundedJson(c.req.raw,256000));
   const hash=await digest(result.claimToken);
   const page=await c.env.DB.prepare("SELECT * FROM source_pages WHERE id=? AND status='running' AND account_id=? AND claim_hash=? AND lease_until>?")
@@ -132,17 +225,37 @@ browseWorkerRoutes.post('/browse/:id/result',async c=>{
   if(!page)throw new HTTPException(409,{message:'This source-page claim expired.'});
   if(result.nextOffset!==null&&result.nextOffset<=page.page_offset)throw new HTTPException(400,{message:'Invalid source page continuation.'});
   const found=new Map<string,BrowseVideo>();
+  const foundCategories=new Map<string,BrowseCategory>();
+  if(page.category==='__categories__'){
+    if(result.items.length||result.hasNext||result.nextOffset!==null||!result.error&&!result.categories)
+      throw new HTTPException(400,{message:'The site category response was invalid.'});
+    for(const item of result.categories??[]){
+      const url=checkedSiteUrl(page.provider,sourceUrl(item.url,c.env));
+      if(!/^category:[a-z0-9][a-z0-9:_-]{0,180}$/i.test(item.id))throw new HTTPException(400,{message:'A category identifier was invalid.'});
+      const previous=foundCategories.get(item.id);
+      if(previous&&(previous.url!==url||previous.name!==item.name))throw new HTTPException(400,{message:'A category identifier was duplicated with different details.'});
+      foundCategories.set(item.id,{...item,url});
+    }
+    if(!result.error&&!foundCategories.size)throw new HTTPException(400,{message:'The site returned no usable categories.'});
+  }else if(page.category==='__quality__'){
+    if(result.categories?.length||!result.error&&(result.items.length!==1||result.items[0].url!==page.search_query||!result.items[0].quality||result.items[0].quality.status==='not_checked')||result.error&&result.items.length)
+      throw new HTTPException(400,{message:'The site quality response did not match the selected video.'});
+  }else if(result.categories?.length){
+    throw new HTTPException(400,{message:'Unexpected site categories were returned with a video listing.'});
+  }
   for(const item of result.items){
     const url=sourceUrl(item.url,c.env),host=new URL(url).hostname.replace(/^www\./,'');
-    if(!providerHosts[page.provider].includes(host))throw new HTTPException(400,{message:'A listed video belongs to a different site.'});
+    if(!providerHosts[page.provider].some(value=>value.replace(/^www\./,'')===host))throw new HTTPException(400,{message:'A listed video belongs to a different site.'});
+    if(nonJavVideoPaths[page.provider]&&page.category!=='__quality__')checkedVideoPage(page.provider,url);
     const id=await digest(url);
     found.set(id,{...item,id,url,thumbnail:thumbnail(item.thumbnail)});
   }
+  const serialized=page.category==='__categories__'?JSON.stringify([...foundCategories.values()]):JSON.stringify([...found.values()]);
   const changed=await c.env.DB.prepare(`UPDATE source_pages SET status=?,items=CASE WHEN ?=1 THEN items ELSE ? END,
     fetched_at=CASE WHEN ?=1 THEN fetched_at ELSE ? END,has_next=CASE WHEN ?=1 THEN has_next ELSE ? END,
     next_offset=CASE WHEN ?=1 THEN next_offset ELSE ?::integer END,error=?,claim_hash=NULL,lease_until=NULL,updated_at=?
     WHERE id=? AND status='running' AND account_id=? AND claim_hash=? AND lease_until>?`)
-    .bind(result.error?'failed':'ready',Number(!!result.error),JSON.stringify([...found.values()]),Number(!!result.error),now(),
+    .bind(result.error?'failed':'ready',Number(!!result.error),serialized,Number(!!result.error),now(),
       Number(!!result.error),result.hasNext||result.nextOffset!==null,Number(!!result.error),result.nextOffset,result.error??null,now(),page.id,c.get('account'),hash,now()).run();
   if(!changed.meta.changes)throw new HTTPException(409,{message:'This source-page claim expired.'});
   return c.json({ok:true});

@@ -9,9 +9,11 @@ import {GitHubAuthenticationError} from './github-token';
 import {metadataRetryLimit} from './metadata-policy';
 import {resumeInterruptedRefreshes} from './metadata-source-recovery';
 import {metadataScopes} from './metadata-scope';
-import {capacityProtocol,knownWorkerRepositories,reconcileWorkerRuns,runnerOwners,slotOccupancy} from './github-capacity';
+import {capacityProtocol,knownWorkerRepositories,reconcileWorkerRuns,runnerOwners,slotOccupancy,type WorkerInventory} from './github-capacity';
 
 const workflow='/actions/workflows/flow-worker.yml';
+const workerRunWindow=6*3600;
+const absenceRecheckWindow=30*60;
 type Run={id:string;status:string;url:string};
 type Purpose='transfer'|'browse';
 type PoolAccount=Account&{sync_until:number|null};
@@ -28,6 +30,37 @@ async function recordFailure(env:Env,a:Account,error:unknown){
   const message=error instanceof HTTPException?error.message:'Cannot check GitHub Actions.';
   await env.DB.prepare("UPDATE accounts SET last_error=?,state=CASE WHEN ? THEN 'reconnect' ELSE state END WHERE id=? AND token=? AND state<>'removed'")
     .bind(message,error instanceof GitHubAuthenticationError,a.id,a.token).run();
+}
+async function retireConfirmedAbsent(env:Env,a:Account,key:string,inventories:WorkerInventory[],requiredRepositories:Set<string>){
+  if(!a.repository_id||!requiredRepositories.size)return [];
+  const complete=[...requiredRepositories].every(repositoryId=>inventories.some(inventory=>inventory.complete&&inventory.repositoryId===repositoryId));
+  if(!complete)conflict('GitHub worker inventory is incomplete. Legacy reservations remain held.');
+  const checkedAt=now(),repositoryIds=[...requiredRepositories].sort();
+  const candidates=(await env.DB.prepare(`SELECT id,repository_id,created_at,absence_count,absence_last_at FROM dispatches
+    WHERE account_id=? AND state<>'completed' AND kind='dispatch' AND run_id IS NULL AND created_at<=?
+    AND (repository_id IS NULL OR repository_id=ANY(string_to_array(?,','))) ORDER BY created_at,id`)
+    .bind(a.id,checkedAt-workerRunWindow,repositoryIds.join(',')).all<{id:string;repository_id:string|null;created_at:number;absence_count:number;absence_last_at:number|null}>()).results;
+  const retired:string[]=[];
+  for(const candidate of candidates){
+    const first=candidate.absence_count===0;
+    const second=candidate.absence_count===1&&candidate.absence_last_at!==null&&candidate.absence_last_at<=checkedAt-absenceRecheckWindow;
+    if(!first&&!second)continue;
+    const evidence=JSON.stringify({dispatchId:candidate.id,repositoryId:candidate.repository_id,workflowPath:'.github/workflows/flow-worker.yml',
+      workflowSha:a.workflow_sha,checkedAt,complete:true,repositories:inventories.map(inventory=>({repositoryId:inventory.repositoryId,
+        checkedAt:inventory.checkedAt,statusCounts:inventory.statusCounts,unconfirmedCreatedAt:inventory.unconfirmedCreatedAt})).sort((left,right)=>left.repositoryId.localeCompare(right.repositoryId))});
+    const updated=await env.DB.prepare(`UPDATE dispatches SET absence_count=?,absence_first_at=CASE WHEN ? THEN ? ELSE absence_first_at END,
+      absence_last_at=?,absence_first_evidence=CASE WHEN ? THEN ?::jsonb ELSE absence_first_evidence END,absence_last_evidence=?::jsonb,
+      state=CASE WHEN ? THEN 'completed' ELSE state END,retired_at=CASE WHEN ? THEN ? ELSE retired_at END,
+      retirement_reason=CASE WHEN ? THEN 'confirmed_absent_after_two_complete_inventories' ELSE retirement_reason END,
+      updated_at=CASE WHEN ? THEN ? ELSE updated_at END
+      WHERE id=? AND account_id=? AND state<>'completed' AND kind='dispatch' AND run_id IS NULL AND created_at<=?
+      AND (repository_id IS NULL OR repository_id=ANY(string_to_array(?,',')))
+      AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?) RETURNING id,state`)
+      .bind(second?2:1,first?1:0,checkedAt,checkedAt,first?1:0,evidence,evidence,second?1:0,second?1:0,checkedAt,second?1:0,
+        second?1:0,checkedAt,candidate.id,a.id,checkedAt-workerRunWindow,repositoryIds.join(','),key,checkedAt+16).first<{id:string;state:string}>();
+    if(updated?.state==='completed')retired.push(updated.id);
+  }
+  return retired;
 }
 // A failing account cannot lend its slots to another GitHub identity, but its
 // durable work still consumes demand until the run is confirmed finished.
@@ -57,6 +90,7 @@ async function inspect(env:Env,a:Account,key:string){
     }
   }
   const previousRepositories=new Set((await knownWorkerRepositories(env,a.id)).filter(id=>id!==a.repository_id));
+  const inventories:WorkerInventory[]=[];
   if(previousRepositories.size){
     // Separate repositories have separate GitHub concurrency namespaces. Fence
     // the current one before checking any previous enrollment, including errors.
@@ -73,9 +107,10 @@ async function inspect(env:Env,a:Account,key:string){
     if(enrollment?.project!=='nileframe-flow'||enrollment.accountId!==a.id||enrollment.flowOrigin!==env.PUBLIC_ORIGIN)
       conflict('A previous worker repository enrollment changed. Capacity stays paused.');
     await github(env,a,'/repos/'+previous.full_name+workflow+'/disable','PUT');
-    await reconcileWorkerRuns(env,a,repositoryId!,previous.full_name,path=>github(env,a,path));
+    await reconcileWorkerRuns(env,a,repositoryId!,previous.full_name,path=>github(env,a,path),inventories);
   }
-  const observed=await reconcileWorkerRuns(env,a,a.repository_id!,a.repository!,path=>github(env,a,path));
+  const observed=await reconcileWorkerRuns(env,a,a.repository_id!,a.repository!,path=>github(env,a,path),inventories);
+  await retireConfirmedAbsent(env,a,key,inventories,new Set([...previousRepositories,a.repository_id!]));
   const runs=observed.map(run=>({id:String(run.id),status:run.status,url:run.html_url}));
   const owners=await runnerOwners(env,a.id);
   let occupancy=slotOccupancy(owners,a.repository_id!,a.max_workers,a.runner_slots??5);
