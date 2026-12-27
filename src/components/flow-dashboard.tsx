@@ -3,7 +3,7 @@
 import {useEffect,useState,useSyncExternalStore,type CSSProperties,type MouseEvent} from 'react';
 import Link from 'next/link';
 import {toast} from 'sonner';
-import {Activity,ArrowDownToLine,ArrowRight,ArrowUpRight,Check,ChevronRight,Database,Fingerprint,GitBranch,Layers3,LayoutDashboard,LibraryBig,Link2,LogOut,Moon,Radio,RefreshCw,Search,Settings2,Sun,Workflow} from 'lucide-react';
+import {Activity,ArrowDownToLine,ArrowRight,ArrowUpRight,Check,ChevronRight,Database,Fingerprint,GitBranch,Layers3,LayoutDashboard,LibraryBig,Link2,LogOut,Moon,Radio,RefreshCw,Search,Settings2,Sun,Workflow,Globe2} from 'lucide-react';
 import {api,type Job,type Panel,type Watcher,useResource} from '@/lib/api';
 import {Alert,AlertDescription,AlertTitle} from './ui/alert';
 import {Badge} from './ui/badge';
@@ -15,13 +15,15 @@ import {Separator} from './ui/separator';
 import {Sidebar,SidebarContent,SidebarFooter,SidebarGroup,SidebarGroupContent,SidebarGroupLabel,SidebarHeader,SidebarInset,SidebarMenu,SidebarMenuButton,SidebarMenuItem,SidebarProvider,SidebarTrigger,useSidebar} from './ui/sidebar';
 import {Skeleton} from './ui/skeleton';
 import {Blank,Status,TransferTable,TraceView,size} from './transfer-table';
-import {ConnectionsView,MetadataView,NewTransfer,SettingsView,WatchersView,WorkersView} from './flow-views';
-import {TransfersView} from './site-browser';
+import {ConnectionsView,MetadataView,SettingsView,WatchersView,WorkersView} from './flow-views';
+import {SiteBrowser} from './site-browser';
+import {TransfersView} from './transfer-configurations';
 import {MetadataLibrary} from './metadata-library';
 
 const navigation=[
   {id:'overview',label:'Overview',icon:LayoutDashboard,section:'Workspace'},
   {id:'transfers',label:'Transfers',icon:ArrowDownToLine,section:'Workspace'},
+  {id:'browse',label:'Browse',icon:Globe2,section:'Workspace'},
   {id:'watchers',label:'Watchers',icon:Radio,section:'Workspace'},
   {id:'metadata',label:'Metadata',icon:Fingerprint,section:'Library'},
   {id:'library',label:'Library',icon:LibraryBig,section:'Library'},
@@ -31,7 +33,8 @@ const navigation=[
 ];
 const descriptions:Record<string,string>={
   overview:'Queue activity, runner capacity, and connected destinations.',
-  transfers:'Select source videos and monitor download, upload, and processing.',
+  transfers:'Saved transfer configurations and their file queues.',
+  browse:'Browse every enabled source and select videos to transfer.',
   watchers:'Manage discovery schedules and choose when automation runs.',
   metadata:'Review source records and synchronize approved fields.',
   library:'Browse videos and filter by cast, tags, studios, destination, and status.',
@@ -56,7 +59,7 @@ export function FlowDashboard(){
 function Workspace(){
   const query=useSyncExternalStore(subscribeLocation,locationQuery,()=>'');
   const requestedView=new URLSearchParams(query).get('view');
-  const view=navigation.some(item=>item.id===requestedView)?requestedView!:'overview';
+  const view=navigation.some(item=>item.id===requestedView)?requestedView!:'transfers';
   const transferTab=new URLSearchParams(query).get('tab')==='queue'?'queue':'browse';
   const {setOpenMobile}=useSidebar();
   const [trace,setTrace]=useState<string|null>(null),[searchOpen,setSearchOpen]=useState(false);
@@ -87,7 +90,7 @@ function Workspace(){
   return <>
     <Sidebar className="flow-sidebar" collapsible="icon">
       <SidebarHeader className="gap-4 p-3">
-        <Link href="/?view=overview" onClick={event=>follow(event,'overview')} className="flex min-h-9 items-center gap-2.5 rounded-md px-2 outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <Link href="/?view=transfers" onClick={event=>follow(event,'transfers')} className="flex min-h-9 items-center gap-2.5 rounded-md px-2 outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <span className="grid size-7 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground"><Workflow className="size-4"/></span>
           <span className="flex min-w-0 flex-1 items-center gap-1.5 group-data-[collapsible=icon]:hidden"><strong className="text-sm font-semibold tracking-tight">Nileframe</strong><span className="text-sm text-muted-foreground">Flow</span></span>
         </Link>
@@ -112,7 +115,7 @@ function Workspace(){
         <div className="flex shrink-0 items-center gap-1.5"><span className="mr-2 hidden items-center gap-1.5 text-[11px] text-muted-foreground sm:flex"><RefreshCw className="size-3"/>{issues.length?'Updates delayed':'Auto refresh'}</span><Button variant="ghost" size="icon-sm" aria-label="Refresh workspace" onClick={refresh}><RefreshCw/></Button><Button variant="ghost" size="icon-sm" aria-label={dark?'Use light theme':'Use dark theme'} onClick={()=>{try{localStorage.setItem('flow-theme',dark?'light':'dark');window.dispatchEvent(new Event('flow-theme'));}catch{toast.error('Your browser could not save the theme preference.');}}}>{dark?<Sun/>:<Moon/>}</Button></div>
       </header>
       <main id="main-content" className="mx-auto flex w-full max-w-[1700px] flex-1 flex-col gap-5 p-4 md:p-6 lg:p-7">
-        <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-col gap-1"><h1 className="text-xl font-semibold tracking-tight">{current.label}</h1><p className="text-xs leading-relaxed text-muted-foreground">{descriptions[view]}</p></div><NewTransfer panels={panels} onCreated={()=>{refresh();navigate('transfers','queue');}}/></div>
+        <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-col gap-1"><h1 className="text-xl font-semibold tracking-tight">{current.label}</h1><p className="text-xs leading-relaxed text-muted-foreground">{descriptions[view]}</p></div>{view!=='transfers'&&<Button variant="outline" onClick={()=>navigate('transfers')}>Open transfers</Button>}</div>
         {issues.length>0&&<Alert variant="destructive"><AlertTitle>Workspace updates interrupted</AlertTitle><AlertDescription><p>{[...new Set(issues.map(issue=>issue&&issue.message))].join(' ')} Retrying automatically.</p><Button variant="outline" size="sm" onClick={refresh}>Retry now</Button></AlertDescription></Alert>}
         <div key={view} className="flow-page flex min-w-0 flex-1 flex-col gap-5">
           {view==='overview'&&!overview.data&&!overview.error&&<><Skeleton className="h-25"/><Skeleton className="h-80"/></>}
@@ -131,6 +134,7 @@ function Workspace(){
             </div>
           </>}
           {view==='transfers'&&<TransfersView key={transferTab} initialTab={transferTab} onWorkers={()=>navigate('workers')} panels={panels} jobs={jobs.data?.jobs??[]} onTrace={setTrace} onChange={refresh}/>}
+          {view==='browse'&&<SiteBrowser panels={panels} onWorkers={()=>navigate('workers')} onQueued={refresh}/>}
           {view==='watchers'&&<WatchersView watchers={watchers.data?.watchers??[]} panels={panels} onChange={refresh}/>}
           {view==='connections'&&<ConnectionsView data={connections.data} onChange={refresh}/>}
           {view==='workers'&&<WorkersView onChange={refresh}/>}

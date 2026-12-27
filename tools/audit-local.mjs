@@ -139,7 +139,7 @@ if(process.argv.includes('--test-build')){
     assert.equal((await fetch(origin+'/api/health')).status,200);
     console.log('PASS Runtime API remains protected and healthy after the startup wake.');
   }finally{await cleanup();}
-}else if(['--test-library-videos-ui','--test-reset-ui','--test-site-browser','--test-metadata-ui','--test-console-ui','--test-group-mappings-ui','--test-panel-access-ui','--test-browse-runner-ui','--test-auth-recovery-ui'].some(flag=>process.argv.includes(flag))){
+}else if(['--test-transfer-config-ui','--test-library-videos-ui','--test-reset-ui','--test-site-browser','--test-metadata-ui','--test-console-ui','--test-group-mappings-ui','--test-panel-access-ui','--test-browse-runner-ui','--test-auth-recovery-ui'].some(flag=>process.argv.includes(flag))){
   try{
     const pg=await database(),flowPort=await port(),flowOrigin='http://127.0.0.1:'+flowPort;
     const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:pg.url}});
@@ -153,7 +153,7 @@ if(process.argv.includes('--test-build')){
     const server=processRun('flow',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,NODE_ENV:'production',DATABASE_URL:pg.url,PUBLIC_ORIGIN:flowOrigin,SETUP_KEY:key,ENCRYPTION_KEY:randomBytes(32).toString('hex'),ALLOW_LOOPBACK:'true',GITHUB_CLIENT_ID:'',GITHUB_CLIENT_SECRET:'',NILEFRAME_DASHBOARD_URL:''}});
     await waitHttp(flowOrigin+'/api/health',server);
     const metadataUi=process.argv.includes('--test-metadata-ui'),consoleUi=process.argv.includes('--test-console-ui'),groupMappingsUi=process.argv.includes('--test-group-mappings-ui'),panelAccessUi=process.argv.includes('--test-panel-access-ui');
-    const script=process.argv.includes('--test-library-videos-ui')?'library-videos-ui':process.argv.includes('--test-reset-ui')?'reset-ui':metadataUi?'metadata-ui':consoleUi?'console-ui':groupMappingsUi?'group-mappings-ui':panelAccessUi?'panel-access-ui':process.argv.includes('--test-browse-runner-ui')?'browse-runner-ui':process.argv.includes('--test-auth-recovery-ui')?'auth-recovery-ui':'site-browser';
+    const script=process.argv.includes('--test-transfer-config-ui')?'transfer-config-ui':process.argv.includes('--test-library-videos-ui')?'library-videos-ui':process.argv.includes('--test-reset-ui')?'reset-ui':metadataUi?'metadata-ui':consoleUi?'console-ui':groupMappingsUi?'group-mappings-ui':panelAccessUi?'panel-access-ui':process.argv.includes('--test-browse-runner-ui')?'browse-runner-ui':process.argv.includes('--test-auth-recovery-ui')?'auth-recovery-ui':'site-browser';
     const check=processRun(script,process.execPath,['tools/audit-'+script+'.mjs'],{cwd:root,env:{...process.env,FLOW_TEST_URL:flowOrigin,FLOW_TEST_SETUP_KEY:key,FLOW_TEST_WORKER_TOKEN:token}});
     const code=await check.done;
     console.log(check.auditLog);

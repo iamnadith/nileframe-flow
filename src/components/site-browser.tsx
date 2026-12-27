@@ -4,7 +4,9 @@ import {useEffect,useRef,useState,type FormEvent} from 'react';
 import {ArrowDownToLine,ArrowLeft,ArrowRight,ArrowUpRight,CheckCheck,ChevronDown,Clock3,Film,Globe2,Layers3,LoaderCircle,Play,RefreshCw,Search,Workflow,X} from 'lucide-react';
 import {toast} from 'sonner';
 import {api,useResource,type Job,type Panel} from '@/lib/api';
+import {sourceCatalog} from '@/lib/source-catalog';
 import {cn} from '@/lib/utils';
+import {CategorySelect} from './category-select';
 import {TransferTable} from './transfer-table';
 import {usePanelAccess} from './panel-access';
 import {Alert,AlertDescription,AlertTitle} from './ui/alert';
@@ -24,7 +26,7 @@ type Criteria={provider:string;category:string;page:number;offset:number;query:s
 type SourceVideo={id:string;url:string;title:string;thumbnail:string;duration:string;referenceCode:string;quality?:{status:'not_checked'|'available'|'unavailable';options:string[]}};
 type SourceCategory={id:string;name:string;url:string};
 type SourcePage=Criteria&{id:string;status:'queued'|'running'|'ready'|'failed';items:SourceVideo[];categories?:SourceCategory[];hasNext:boolean;nextOffset:number|null;error:string|null;updatedAt:number};
-type Quality='highest'|'2160'|'1080'|'720'|'480'|'360'|'lowest'|'provider-default';
+export type Quality='highest'|'2160'|'1080'|'720'|'480'|'360'|'lowest'|'provider-default';
 type Selection={pageId:string;videoId:string;url:string;title:string;provider:string;quality?:Quality};
 type QualityCheck={taskId?:string;status:'queued'|'running'|'available'|'unavailable'|'failed';options:string[];checkedAt?:number;error?:string};
 type BrowseRunner={state:'offline'|'starting'|'running';idleSeconds:number;lastActivityAt?:number|null;lastSeenAt?:number|null;idleUntil?:number|null;runUrl?:string;canStart:boolean;message?:string};
@@ -78,7 +80,7 @@ function Poster({video,selected,onToggle,disabled}:{video:SourceVideo;selected:b
 }
 
 import {transferGroup as group,isTransferPending,hasTransferAttention} from '@/lib/transfer-state';
-export function TransfersView({panels,jobs,onTrace,onChange,onWorkers,initialTab}:{onWorkers:()=>void;panels:Panel[];jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void;initialTab?:'browse'|'queue'}){
+export function TransferWorkspace({configuration,panels,jobs,onTrace,onChange,onWorkers,initialTab}:{configuration?:import('@/lib/transfer-configuration').TransferConfiguration;onWorkers:()=>void;panels:Panel[];jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void;initialTab?:'browse'|'queue'}){
   const [tab,setTab]=useState<string>(initialTab??'browse');
   const [filter,setFilter]=useState(''),[status,setStatus]=useState('pending');
   const groups=[{id:'active',label:'Active'},{id:'queued',label:'Queued'},{id:'attention',label:'Needs attention'},{id:'paused',label:'Paused'},{id:'completed',label:'Transferred'},{id:'cancelled',label:'Cancelled'}];
@@ -88,7 +90,7 @@ export function TransfersView({panels,jobs,onTrace,onChange,onWorkers,initialTab
       <TabsTrigger value="browse"><Globe2 data-icon="inline-start"/>Browse sites</TabsTrigger>
       <TabsTrigger value="queue"><Layers3 data-icon="inline-start"/>Transfers<Badge variant="secondary">{jobs.filter(isTransferPending).length}</Badge></TabsTrigger>
     </TabsList>
-    <TabsContent value="browse" forceMount className="data-[state=inactive]:hidden"><SiteBrowser onWorkers={onWorkers} panels={panels} onQueued={()=>{onChange();setTab('queue');}}/></TabsContent>
+    <TabsContent value="browse" forceMount className="data-[state=inactive]:hidden"><SiteBrowser configuration={configuration} onWorkers={onWorkers} panels={panels} onQueued={()=>{onChange();setTab('queue');}}/></TabsContent>
     <TabsContent value="queue" className="flex min-w-0 flex-col gap-4">
       <dl className="grid grid-cols-3 overflow-hidden rounded-md border bg-background sm:grid-cols-6">{groups.map(item=><div key={item.id} className="flex flex-col gap-1 border-r border-b px-3 py-3 last:border-r-0 sm:border-b-0"><dt className="text-xs text-muted-foreground">{item.label}</dt><dd className="text-lg font-semibold tabular-nums">{jobs.filter(job=>item.id==='attention'?hasTransferAttention(job):group(job)===item.id).length}</dd></div>)}</dl>
       <FieldGroup className="grid items-end gap-3 sm:grid-cols-[minmax(0,1fr)_190px]">
@@ -100,10 +102,10 @@ export function TransfersView({panels,jobs,onTrace,onChange,onWorkers,initialTab
   </Tabs>;
 }
 
-function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Panel[];onQueued:()=>void}){
+export function SiteBrowser({configuration,panels,onQueued,onWorkers}:{configuration?:import('@/lib/transfer-configuration').TransferConfiguration;onWorkers:()=>void;panels:Panel[];onQueued:()=>void}){
   const access=usePanelAccess();
   const catalog=useResource<{sites:SourceSite[];workerReady:boolean}>('/browse/catalog',true,30000);
-  const [criteria,setCriteria]=useState<Criteria>({provider:'JableTV',category:'latest',page:1,offset:0,query:''});
+  const [criteria,setCriteria]=useState<Criteria>({provider:configuration?.settings.siteMode==='selected'?(configuration.settings.sites[0]??'JableTV'):'JableTV',category:configuration?.settings.siteMode==='selected'?(sourceCatalog.find(site=>site.id===configuration.settings.sites[0])?.groups[0]?.targets[0]?.id??'latest'):'latest',page:1,offset:0,query:''});
   const [draft,setDraft]=useState('');
   const [pages,setPages]=useState<Record<string,SourcePage>>({});
   const [task,setTask]=useState<SourcePage|null>(null);
@@ -115,7 +117,8 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
   const [transferError,setTransferError]=useState('');
   const [selected,setSelected]=useState<Record<string,Selection>>({});
   const [panelId,setPanelId]=useState(panels[0]?.id??'');
-  const [quality,setQuality]=useState<Quality>('highest');
+  const [quality,setQuality]=useState<Quality>((configuration?.settings.quality==='ask'?undefined:configuration?.settings.quality) as Quality??'highest');
+  const [qualityConfirmed,setQualityConfirmed]=useState(configuration?.settings.quality!=='ask');
   const [qualityCache,setQualityCache]=useState<Record<string,QualityCheck>>({});
   const [selectedExpanded,setSelectedExpanded]=useState(false);
   const [transferring,setTransferring]=useState(false);
@@ -300,13 +303,18 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
   }
   async function transfer(){
     if(!selections.length||!validPanel||transferring)return;
+    if(!qualityConfirmed){setTransferError('Choose a quality for this transfer.');return;}
     if(qualityNeedsReview){setTransferError('Check the current qualities for every selected fixed resolution before queuing transfers.');return;}
     setTransferring(true);setTransferError('');
     try{
-      if(!await access.ensure(panelId))return;
-      const result=await api<{jobs:Job[]}>('/browse/transfers',{items:selections.map(value=>({pageId:value.pageId,videoId:value.videoId,quality:effectiveQuality(value)})),panelId,quality});
+      const destinations=configuration?.settings.panelIds.length?configuration.settings.panelIds:[panelId];
+      for(const destinationId of destinations)if(!await access.ensure(destinationId))return;
+      const queued:Job[]=[];
+      for(const destinationId of destinations){
+      const result=await api<{jobs:Job[]}>('/browse/transfers',{configurationId:configuration?.id,items:selections.map(value=>({pageId:value.pageId,videoId:value.videoId,quality:effectiveQuality(value)})),panelId:destinationId,quality});
       if(!result.jobs.length)throw new Error('No videos were queued. Your selection has been kept.');
-      setSelected({});toast.success(result.jobs.length+' transfer'+(result.jobs.length===1?'':'s')+' queued');onQueued();
+      queued.push(...result.jobs);}
+      setSelected({});toast.success(queued.length+' transfers queued');onQueued();
     }catch(error){setTransferError(error instanceof Error?error.message:'The selection could not be queued.');}
     finally{setTransferring(false);}
   }
@@ -314,11 +322,11 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
   return <div className="flex min-w-0 flex-col gap-3">{access.notice}
     <BrowsingWorker/>
     <section aria-label="Source catalog" className="min-w-0 overflow-hidden rounded-md border bg-background">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b px-3 py-2.5"><div className="flex min-w-0 items-center gap-2"><Globe2 className="size-4 shrink-0 text-muted-foreground"/><h2 className="text-sm font-medium">Source catalog</h2><Badge variant="outline">{catalog.data?.sites.length??0} {catalog.data?.sites.length===1?'site':'sites'}</Badge></div><Button size="sm" variant="outline" disabled={!catalog.data||pending} onClick={()=>void load(criteria,!!current)}>{pending?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<RefreshCw data-icon="inline-start"/>}{current?'Refresh videos':'Load videos'}</Button></header>
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b px-3 py-2.5"><div className="flex min-w-0 items-center gap-2"><Globe2 className="size-4 shrink-0 text-muted-foreground"/><h2 className="text-sm font-medium">Source catalog</h2><Badge variant="outline">{catalog.data?.sites.length??0} {catalog.data?.sites.length===1?'site':'sites'}</Badge></div><Button size="sm" variant="outline" disabled={!catalog.data||pending} onClick={()=>{void load(criteria,!!current);void loadCategories(criteria.provider);}}>{pending?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<RefreshCw data-icon="inline-start"/>}{current?'Refresh videos':'Load videos'}</Button></header>
       <form onSubmit={search} className="p-3">
         <FieldGroup className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[160px_200px_minmax(0,1fr)_auto]">
-          <Field><FieldLabel htmlFor="source-site">Site</FieldLabel><Select value={criteria.provider} onValueChange={chooseSite} disabled={!catalog.data}><SelectTrigger id="source-site" aria-label="Site" className="w-full"><SelectValue placeholder="Choose a site"/></SelectTrigger><SelectContent>{(['jav','other'] as const).map(type=><SelectGroup key={type}><SelectLabel>{type==='jav'?'JAV / distributors':'Other sites'}</SelectLabel>{catalog.data?.sites.filter(value=>value.type===type).map(value=><SelectItem key={value.id} value={value.id} title={value.availabilityReason} aria-label={value.available?value.name:`${value.name} unavailable: ${value.availabilityReason??'Source is unavailable.'}`} disabled={!value.available}>{value.available?value.name:`${value.name} · ${value.availabilityReason??'Unavailable'}`}</SelectItem>)}</SelectGroup>)}</SelectContent></Select></Field>
-          <Field><FieldLabel htmlFor="source-category">Category</FieldLabel><Select value={criteria.category} onValueChange={chooseCategory} disabled={!site?.available}><SelectTrigger id="source-category" aria-label="Category" className="w-full"><SelectValue placeholder="Choose a category"/></SelectTrigger><SelectContent position="popper">{!site?.groups.some(group=>group.targets.some(target=>target.id==='latest'))&&<SelectGroup><SelectLabel>Browse</SelectLabel><SelectItem value="latest">Latest videos</SelectItem></SelectGroup>}{site?.groups.map(group=><SelectGroup key={group.id}><SelectLabel>{group.name}</SelectLabel>{group.targets.map(target=><SelectItem key={target.id} value={target.id}>{target.name}</SelectItem>)}</SelectGroup>)}{site?.dynamicCategories&&<SelectGroup><SelectLabel>Categories</SelectLabel>{categoryStates[criteria.provider]?.status==='loading'&&!visibleCategories.length&&<SelectItem value="__categories-loading" disabled>Loading categories…</SelectItem>}{visibleCategories.map(item=><SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectGroup>}</SelectContent></Select>{site?.dynamicCategories&&<div className="mt-1 flex flex-col items-start gap-1"><Button type="button" size="sm" variant="ghost" className="w-fit" disabled={categoryStates[criteria.provider]?.status==='loading'} onClick={()=>void loadCategories(criteria.provider,true)}><RefreshCw data-icon="inline-start"/>{categoryStates[criteria.provider]?.status==='loading'?'Loading categories':'Refresh categories'}</Button>{categoryStates[criteria.provider]?.status==='failed'&&<p role="status" className="text-xs text-destructive">{categoryStates[criteria.provider]?.error}</p>}</div>}</Field>
+          <Field><FieldLabel htmlFor="source-site">Site</FieldLabel><Select value={criteria.provider} onValueChange={chooseSite} disabled={!catalog.data}><SelectTrigger id="source-site" aria-label="Site" className="w-full"><SelectValue placeholder="Choose a site"/></SelectTrigger><SelectContent>{(['jav','other'] as const).map(type=><SelectGroup key={type}><SelectLabel>{type==='jav'?'JAV / distributors':'Other sites'}</SelectLabel>{catalog.data?.sites.filter(value=>value.type===type&&(!configuration||configuration.settings.siteMode==='ask'||configuration.settings.sites.includes(value.id))).map(value=><SelectItem key={value.id} value={value.id} title={value.availabilityReason} aria-label={value.available?value.name:`${value.name} unavailable: ${value.availabilityReason??'Source is unavailable.'}`} disabled={!value.available}>{value.available?value.name:`${value.name} · ${value.availabilityReason??'Unavailable'}`}</SelectItem>)}</SelectGroup>)}</SelectContent></Select></Field>
+          <Field><FieldLabel htmlFor="source-category">Category</FieldLabel><CategorySelect id="source-category" value={criteria.category} onChange={chooseCategory} disabled={!site?.available} groups={[...(site?.groups??[]).map(group=>({name:group.name,items:group.targets})),{name:'Site categories',items:visibleCategories}]}/>{site?.dynamicCategories&&<div className="mt-1 flex flex-col items-start gap-1"><Button type="button" size="sm" variant="ghost" className="w-fit" disabled={categoryStates[criteria.provider]?.status==='loading'} onClick={()=>void loadCategories(criteria.provider,true)}><RefreshCw data-icon="inline-start"/>{categoryStates[criteria.provider]?.status==='loading'?'Loading categories':'Refresh categories'}</Button>{categoryStates[criteria.provider]?.status==='failed'&&<p role="status" className="text-xs text-destructive">{categoryStates[criteria.provider]?.error}</p>}</div>}</Field>
           <Field><FieldLabel htmlFor="site-search">Search videos</FieldLabel><InputGroup><InputGroupAddon><Search/></InputGroupAddon><InputGroupInput id="site-search" placeholder="Title or Release" value={draft} maxLength={120} onChange={event=>setDraft(event.target.value)}/>{draft&&<InputGroupAddon align="inline-end"><InputGroupButton aria-label="Clear video search" onClick={()=>setDraft('')}><X/></InputGroupButton></InputGroupAddon>}</InputGroup></Field>
           <Button type="submit" variant="outline" disabled={!catalog.data}><Search data-icon="inline-start"/>Search</Button>
         </FieldGroup>
@@ -385,8 +393,8 @@ function SiteBrowser({panels,onQueued,onWorkers}:{onWorkers:()=>void;panels:Pane
         </div>}
       </div>}
       <div className="p-3"><FieldGroup className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_200px_auto]">
-        <Field><FieldLabel htmlFor="browse-destination">Destination panel</FieldLabel><Select value={panelId} disabled={transferring||!panels.length} onValueChange={setPanelId}><SelectTrigger id="browse-destination" aria-label="Destination panel" className="w-full"><SelectValue placeholder="Choose a Media Panel"/></SelectTrigger><SelectContent><SelectGroup>{panels.map(panel=><SelectItem key={panel.id} value={panel.id}>{panel.name}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
-        <Field><FieldLabel htmlFor="browse-quality">Quality</FieldLabel><Select value={quality} disabled={transferring} onValueChange={value=>setQuality(value as Quality)}><SelectTrigger id="browse-quality" aria-label="Quality" className="w-full"><SelectValue/></SelectTrigger><SelectContent><SelectGroup>{qualities.map(value=><SelectItem key={value.value} value={value.value}>{value.label}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
+        <Field><FieldLabel htmlFor="browse-destination">Destination panel</FieldLabel><Select value={panelId} disabled={transferring||!panels.length||!!configuration} onValueChange={setPanelId}><SelectTrigger id="browse-destination" aria-label="Destination panel" className="w-full"><SelectValue placeholder="Choose a Media Panel"/></SelectTrigger><SelectContent><SelectGroup>{panels.map(panel=><SelectItem key={panel.id} value={panel.id}>{panel.name}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
+        <Field><FieldLabel htmlFor="browse-quality">Quality</FieldLabel><Select value={qualityConfirmed?quality:''} disabled={transferring||!!configuration&&configuration.settings.quality!=='ask'} onValueChange={value=>{setQuality(value as Quality);setQualityConfirmed(true);}}><SelectTrigger id="browse-quality" aria-label="Quality" className="w-full"><SelectValue placeholder="Choose quality for this transfer"/></SelectTrigger><SelectContent><SelectGroup>{qualities.map(value=><SelectItem key={value.value} value={value.value}>{value.label}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
         <Button className="sm:col-span-2 xl:col-span-1" disabled={!selections.length||!validPanel||transferring} onClick={transfer}>{transferring?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<ArrowDownToLine data-icon="inline-start"/>}{transferring?'Queuing transfers':'Transfer selected'}</Button>
       </FieldGroup>{!panels.length&&<p className="mt-2 text-xs text-muted-foreground">Connect and authorize a Media Panel in Connections to choose a destination.</p>}</div>
     </section>

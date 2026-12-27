@@ -1,0 +1,52 @@
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+const origin=process.env.FLOW_TEST_URL;
+assert.match(origin??'',/^http:\/\/127\.0\.0\.1:\d+$/);
+const {chromium}=createRequire(new URL('../.runtime/browser-tests/package.json',import.meta.url))('playwright-core');
+const browser=await chromium.launch({channel:'chrome',headless:true});
+try{
+  const page=await browser.newPage({viewport:{width:1366,height:940},reducedMotion:'reduce'}),errors=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+  await page.goto(origin);
+  await page.getByLabel('Installation key').fill(process.env.FLOW_TEST_SETUP_KEY);
+  await page.getByLabel('Username').fill('configuration-admin');
+  await page.getByLabel('Password',{exact:true}).fill('fixture-configuration-password');
+  await page.getByLabel('Confirm password').fill('fixture-configuration-password');
+  await Promise.all([page.waitForResponse(response=>response.url()===origin+'/api/setup'&&response.status()===200),page.getByRole('button',{name:'Create administrator',exact:true}).click()]);
+  await page.goto(origin+'/?view=transfers');
+  await page.getByRole('button',{name:'New transfer',exact:true}).click();
+  let dialog=page.getByRole('dialog');
+  await dialog.getByLabel('Name',{exact:true}).fill('Saved fixture transfer');
+  await dialog.getByRole('combobox').nth(0).click();
+  await page.getByRole('option',{name:'Always ask',exact:true}).click();
+  await dialog.getByRole('combobox').nth(1).click();
+  await page.getByRole('option',{name:'Always ask',exact:true}).click();
+  await dialog.getByRole('checkbox',{name:'Fixture Media Panel',exact:true}).check();
+  await dialog.getByRole('button',{name:'Save configuration',exact:true}).click();
+  await page.getByRole('heading',{name:'Saved fixture transfer',exact:true}).waitFor();
+  const saved=await (await page.request.get(origin+'/api/transfer-configurations')).json();
+  assert.equal(saved.configurations.length,1);
+  assert.equal(saved.configurations[0].settings.siteMode,'ask');
+  assert.equal(saved.configurations[0].settings.quality,'ask');
+  assert.deepEqual(saved.configurations[0].settings.panelIds,['fixture-panel']);
+  await page.getByRole('button',{name:'Back to configurations'}).click();
+  await page.reload();
+  await page.getByRole('button',{name:/Saved fixture transfer/}).waitFor();
+  assert.equal(await page.getByRole('heading',{name:'Source catalog',exact:true}).count(),0,'Transfer entry lists configurations rather than mounting every browser.');
+  await page.goto(origin+'/?view=browse');
+  await page.getByRole('heading',{name:'Source catalog',exact:true}).waitFor();
+  await page.locator('#source-category').click();
+  dialog=page.getByRole('dialog');
+  await dialog.getByPlaceholder('Search categories…').fill('nonexistent-category-fixture');
+  await dialog.getByText('No matching categories.',{exact:true}).waitFor();
+  await page.keyboard.press('Escape');
+  for(const width of [390,768,1366]){
+    await page.setViewportSize({width,height:940});
+    await page.goto(origin+'/?view=transfers');
+    await page.getByRole('button',{name:/Saved fixture transfer/}).waitFor();
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'Configuration list fits '+width+'px');
+  }
+  assert.deepEqual(errors,[]);
+  console.log('PASS Configuration creation, Always ask policies, saved destination, reload persistence, separate Browse, category search, responsive list and no page errors.');
+}finally{await browser.close();}

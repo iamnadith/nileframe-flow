@@ -200,7 +200,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const original=globalThis.fetch;
     env.GITHUB_CLIENT_ID='client';env.GITHUB_CLIENT_SECRET='fixture-secret';
     const {publicKey,privateKey}=await generateKeyPair('RS256');
-    const source={id:1504166396,owner:{login:'iamnadith',id:1},private:false,fork:false};
+    const source={id:1504166396,owner:{login:'iamnadith',id:1},default_branch:'main',private:false,fork:false};
     let user={id:2,login:'sample-a'},forks=0,posts=0;
     const repos:any[]=[{id:41,private:false,owner:{id:3,login:'sample-b'},source,fork:true,default_branch:'main',full_name:'sample-b/renamed'}];
     const files:Record<number,Record<string,string>>={},runs:any[]=[],disabled=new Set<number>();
@@ -218,7 +218,8 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       }
       assert.match(new Headers(init?.headers).get('authorization')!,/^Bearer fixture-token-/);
       if(path==='/user')return Response.json(user);
-      if(path==='/repos/iamnadith/nileframe-flow')return Response.json(source);
+      if(path==='/repos/iamnadith/nileframe-flow'||path==='/repositories/'+source.id)return Response.json({...source,full_name:'iamnadith/nileframe-flow'});
+      if(path.startsWith('/repos/iamnadith/nileframe-flow/compare/main...'))return Response.json({status:'ahead',base_commit:{sha:'upstream'},merge_base_commit:{sha:'upstream'}});
       if(path==='/repos/iamnadith/nileframe-flow/forks'){
         if(method==='GET')return Response.json(repos);
         forks++;
@@ -230,7 +231,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
         const repo={id:43,owner:user,private:true,default_branch:'main',full_name:user.login+'/'+body.name};
         repos.push(repo);return Response.json(repo);
       }
-      const repo=repos.find(r=>path==='/repositories/'+r.id||path.startsWith('/repos/'+r.full_name+'/'));
+      const repo=path.startsWith('/repos/iamnadith/nileframe-flow/')?{...source,full_name:'iamnadith/nileframe-flow'}:repos.find(r=>path==='/repositories/'+r.id||path.startsWith('/repos/'+r.full_name+'/'));
       if(!repo)return new Response(null,{status:404});
       if(path.startsWith('/repositories/'))return Response.json(repo);
       const relative=path.slice(('/repos/'+repo.full_name).length);
@@ -246,6 +247,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       if(relative==='/actions/workflows/flow-worker.yml')return Response.json({state:disabled.has(repo.id)?'disabled_manually':'active'});
       if(relative==='/actions/workflows/flow-worker.yml/disable'){disabled.add(repo.id);return new Response(null,{status:204});}
       if(relative==='/actions/workflows/flow-worker.yml/enable'){disabled.delete(repo.id);return new Response(null,{status:204});}
+      if(relative==='/contents/.github/workflows')return Response.json(Object.keys(files[repo.id]??{}).filter(path=>path.startsWith('.github/workflows/')).map(path=>({path,type:'file'})));
       if(relative.startsWith('/contents/')){
         const content=files[repo.id]?.[relative.slice(10)];
         return content?Response.json({content:Buffer.from(content).toString('base64')}):new Response(null,{status:404});
@@ -378,7 +380,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       await expect(await call(b+'/dispatch',{}),409);
       await expect(await call(b+'/provision',{}),409);
       user=source.owner;
-      await connect();assert.ok(files[43]);assert.equal(forks,1);
+      await connect();assert.ok(files[source.id]);assert.equal(forks,1);
       await t.test('removing an account revokes workers, stops its workflow and retains transfer history',async()=>{
         const accountId=a.split('/').at(-1)!;
         const transfer=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/retained-history/',panelId:'panel',title:'Retained transfer'}),201)).job;
@@ -391,7 +393,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
         const response=await expect(await call(a,undefined,undefined,'DELETE'),200);
         assert.deepEqual(response,{removed:true});
         assert.ok(disabled.has(42));assert.ok(cancellations>0);
-        assert.equal(repos.length,3);
+        assert.equal(repos.length,2);
         const list=await expect(await call('/github/accounts'),200);
         assert.ok(!list.accounts.some((entry:any)=>entry.id===accountId));
         assert.ok(!(await expect(await call('/overview'),200)).workers.some((entry:any)=>entry.id===accountId));
@@ -965,6 +967,28 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       await migrationClient.unsafe('DROP FUNCTION reject_fixture_pause()');
       await expect(await call('/watchers/'+watcher.id+'/control',{operation:'stop'}),200);
     }
+  });
+  await t.test('transfer configurations persist preferences, fence edits and link idempotent jobs',async()=>{
+    const value={name:'Saved source workflow',settings:{siteMode:'selected',sites:['JoysPorn'],quality:'ask',panelIds:['panel']}};
+    const created=await expect(await call('/transfer-configurations',value),201);
+    const snapshot=await expect(await call('/transfer-configurations'),200);
+    const config=snapshot.configurations.find((item:any)=>item.id===created.id);
+    assert.deepEqual(config.settings,value.settings);assert.deepEqual(config.jobIds,[]);
+    const payload={sourceUrl:'https://joysporn.com/view/314159/',panelId:'panel',title:'Configuration fixture',quality:'provider-default',configurationId:created.id};
+    const first=(await expect(await call('/jobs',payload),201)).job;
+    assert.equal(first.quality,'provider-default');
+    await expect(await call('/jobs',{...payload,quality:'1080'}),400);
+    const retry=(await expect(await call('/jobs',payload),201)).job;assert.equal(first.id,retry.id);
+    const linked=await expect(await call('/transfer-configurations'),200);
+    assert.deepEqual(linked.configurations.find((item:any)=>item.id===created.id).jobIds,[first.id]);
+    const scoped=await expect(await call('/jobs?configurationId='+created.id+'&page=1'),200);
+    assert.equal(scoped.total,1);assert.deepEqual(scoped.jobs.map((item:any)=>item.id),[first.id]);
+    assert.equal((await expect(await call('/jobs?configurationId='+created.id+'&page=2'),200)).jobs.length,0);
+    await expect(await call('/transfer-configurations/'+created.id,{...value,name:'Edited',revision:config.revision},undefined,'PUT'),200);
+    await expect(await call('/transfer-configurations/'+created.id,{...value,revision:config.revision},undefined,'PUT'),409);
+    await expect(await call('/transfer-configurations',{...value,settings:{...value.settings,sites:['HQPorner']}}),400);
+    await expect(await call('/transfer-configurations',{...value,settings:{...value.settings,panelIds:['missing']}}),409);
+    await expect(await call('/jobs',{...payload,configurationId:crypto.randomUUID()}),409);
   });
   await t.test('revoking a runner prevents further claims without affecting browser sessions',async()=>{
     await db.prepare('UPDATE accounts SET enabled=0 WHERE id=?').bind('account').run();

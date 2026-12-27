@@ -1,3 +1,4 @@
+import {requireTransferConfiguration,linkConfigurationJob} from './transfer-configurations';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import type { Env, Job } from './types';
@@ -10,7 +11,7 @@ const hosts=['jable.tv','fs1.app','jablet.com','jablet.tv','supjav.com','missav.
   'josporn.club','www.josporn.club','joysporn.com','www.joysporn.com','rexporn.pro','www.rexporn.pro','fullporn.to','www.fullporn.to'];
 export const qualityInput=z.enum(['highest','2160','1080','720','480','360','lowest','provider-default']);
 export const jobInput=z.object({sourceUrl:z.string().url().max(2048),panelId:z.string().min(1).max(200),title:z.string().trim().min(1).max(200),
-  referenceCode:z.string().trim().max(255).default(''),quality:qualityInput.default('highest')});
+  configurationId:z.uuid().optional(),referenceCode:z.string().trim().max(255).default(''),quality:qualityInput.default('highest')});
 export function sourceUrl(value: string, env: Env) {
   const url=new URL(value);
   if(url.username || url.password || url.hash || url.port || url.protocol!=='https:' || !hosts.includes(url.hostname)) {
@@ -20,7 +21,13 @@ export function sourceUrl(value: string, env: Env) {
   return url.href;
 }
 export async function createJob(env: Env, input: z.infer<typeof jobInput>, watcherId: string|null=null,scanHash:string|null=null) {
+  await requireTransferConfiguration(env,input.configurationId);
   input={...input,referenceCode:referenceCode(input.referenceCode,input.sourceUrl,input.title)};
+  const providerHost=new URL(input.sourceUrl).hostname.replace(/^www[.]/,'');
+  if(['joysporn.com','rexporn.pro'].includes(providerHost)){
+    if(!['highest','lowest','provider-default'].includes(input.quality))throw new HTTPException(400,{message:'This source offers Site default quality. A specific resolution is not supported.'});
+    input={...input,quality:'provider-default'};
+  }
   const panel=await env.DB.prepare('SELECT id FROM panels WHERE id=? AND enabled=1').bind(input.panelId).first();
   if(!panel) throw new HTTPException(409,{message:'Choose a connected, accessible panel.'});
   const url=sourceUrl(input.sourceUrl,env), sourceKey=await digest(url), id=crypto.randomUUID();
@@ -41,6 +48,7 @@ export async function createJob(env: Env, input: z.infer<typeof jobInput>, watch
       job=current;
     }
   }
+  await linkConfigurationJob(env,input.configurationId,job.id);
   return publicJob(job);
 }
 export async function updateReferenceCode(env:Env,id:string,code:string,version:number,previousCode?:string){

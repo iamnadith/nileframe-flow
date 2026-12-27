@@ -1,3 +1,4 @@
+import {transferConfigurationRoutes} from './transfer-configurations';
 import {metadataScopeHeader,metadataClaimableSql,metadataClaimableTimes,metadataPublicStatusSql} from './metadata-scope';
 import {workerTransferDue} from './jobs';
 import { Hono } from 'hono';
@@ -67,6 +68,7 @@ app.get('/api/health',async c=>{
 });
 app.route('/api/github',githubRoutes);
 app.route('/api',browseRoutes);
+app.route('/api',transferConfigurationRoutes);
 app.route('/api',browseRuntimeRoutes);
 app.route('/api',panelGroupRoutes);
 app.route('/api',metadataRoutes);
@@ -124,8 +126,13 @@ app.get('/api/overview',async c=>{
   return c.json({counts:counts.results,recent:recent.results,workers:workers.results,watchers:watchers.results[0]});
 });
 app.get('/api/jobs',async c=>{
+  const configurationId=c.req.query('configurationId');
+  if(configurationId)z.uuid().parse(configurationId);
+  const page=z.coerce.number().int().min(1).max(100000).parse(c.req.query('page')??1);
+  const configurationSql=configurationId?'AND EXISTS(SELECT 1 FROM transfer_configuration_jobs membership WHERE membership.job_id=j.id AND membership.configuration_id=?)':'';
+  const total=configurationId?await c.env.DB.prepare('SELECT count(*)::int n FROM jobs j WHERE j.panel_deleted_at=0 '+configurationSql).bind(configurationId).first<number>('n'):undefined;
   const cursor=Number(c.req.query('before')??Number.MAX_SAFE_INTEGER); if(!Number.isSafeInteger(cursor)) throw new HTTPException(400,{message:'Invalid cursor.'});
-  return c.json({jobs:(await c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,CASE WHEN j.metadata_status IN ('approved','synced','partial','conflict') THEN nullif(j.metadata::jsonb #>> '{patch,title}','') ELSE NULL END AS metadata_title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.segments_done,j.segments_total,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,${metadataPublicStatusSql('t.status')} AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE j.panel_deleted_at=0 ${c.req.query('scope')==='metadata'?"AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed')":''} AND j.created_at<=? ORDER BY j.created_at DESC,j.id LIMIT 100`).bind(cursor).all()).results});
+  return c.json({...(configurationId?{total,page,pageSize:100}:{}),jobs:(await c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,CASE WHEN j.metadata_status IN ('approved','synced','partial','conflict') THEN nullif(j.metadata::jsonb #>> '{patch,title}','') ELSE NULL END AS metadata_title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.segments_done,j.segments_total,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,${metadataPublicStatusSql('t.status')} AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE j.panel_deleted_at=0 ${c.req.query('scope')==='metadata'?"AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed')":''} ${configurationSql} AND j.created_at<=? ORDER BY j.created_at DESC,j.id LIMIT 100 OFFSET ?`).bind(...(configurationId?[configurationId]:[]),cursor,configurationId?(page-1)*100:0).all()).results});
 });
 app.post('/api/jobs',async c=>{ const job=await createJob(c.env,jobInput.parse(await boundedJson(c.req.raw))); return c.json({job},201); });
 app.get('/api/jobs/:id',async c=>{

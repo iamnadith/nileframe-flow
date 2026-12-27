@@ -1,3 +1,4 @@
+import {requireTransferConfiguration,linkConfigurationJob} from './transfer-configurations';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
@@ -60,6 +61,7 @@ uploadRoutes.post('/panels/:id/authorize',async c=>{
 });
 uploadRoutes.post('/uploads',async c=>{
   const input=fileInput.parse(await boundedJson(c.req.raw));
+  await requireTransferConfiguration(c.env,input.configurationId);
   input.referenceCode=referenceCode(input.referenceCode,input.name,input.title);
   const id=crypto.randomUUID(),uploadId=crypto.randomUUID();
   const spec=checkpointInput.shape.uploadInput.unwrap().parse({id:uploadId,title:input.title,originalName:input.name,type:'video',hidden:false,tags:[],albums:[],source:{size:input.size,mime:input.mime}});
@@ -72,6 +74,7 @@ uploadRoutes.post('/uploads',async c=>{
     WHERE jobs.status='manual_upload' AND jobs.reference_code=excluded.reference_code AND jobs.title=excluded.title RETURNING *`)
     .bind(id,crypto.randomUUID(),uploadId,input.sha256,input.title,input.referenceCode,input.panelId,input.size,input.sha256,JSON.stringify(spec),now(),now(),now()).first<FileJob>();
   if(!job)throw new HTTPException(409,{message:'This file already exists on this destination. Check Transfers or resume with the original title and code.'});
+  await linkConfigurationJob(c.env,input.configurationId,job.id);
   await appendEvent(c.env,job.id,'uploading',{generation:job.generation,sha256:job.sha256},'file:'+job.id+':'+job.generation);
   if(job.reference_code)await queueInitialMetadata(c.env,job.id);
   const receipt=await send(c.env,job,'',{workId:job.id,assetId:job.asset_id,generation:job.generation,sha256:job.sha256,upload:JSON.parse(job.upload_input)});

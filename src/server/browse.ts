@@ -1,3 +1,4 @@
+import {requireTransferConfiguration} from './transfer-configurations';
 import {Hono} from 'hono';
 import {HTTPException} from 'hono/http-exception';
 import {z} from 'zod';
@@ -144,8 +145,9 @@ browseRoutes.get('/browse/pages/:id',async c=>{
   return c.json({page:pageResponse(row)});
 });
 browseRoutes.post('/browse/transfers',async c=>{
-  const selection=z.object({panelId:jobInput.shape.panelId,quality:jobInput.shape.quality,
+  const selection=z.object({configurationId:z.uuid().optional(),panelId:jobInput.shape.panelId,quality:jobInput.shape.quality,
     items:z.array(z.object({pageId:z.uuid(),videoId:z.string().regex(/^[a-f0-9]{64}$/),quality:qualityInput.optional()})).min(1).max(50)}).parse(await boundedJson(c.req.raw));
+  await requireTransferConfiguration(c.env,selection.configurationId);
   const pages=(await c.env.DB.prepare('SELECT * FROM source_pages WHERE id=ANY(string_to_array(?,\',\')) AND fetched_at IS NOT NULL')
     .bind([...new Set(selection.items.map(item=>item.pageId))].join(',')).all<Page>()).results;
   const videos=new Map<string,{video:BrowseVideo;quality:z.infer<typeof jobInput.shape.quality>}>();
@@ -187,6 +189,10 @@ browseRoutes.post('/browse/transfers',async c=>{
     c.env.DB.prepare(`SELECT j.* FROM jobs j JOIN jsonb_to_recordset(?::text::jsonb) AS v(source_key text,quality text)
       ON j.source_key=v.source_key AND j.quality=v.quality WHERE j.panel_id=?`)
       .bind(JSON.stringify(rows),selection.panelId),
+    c.env.DB.prepare(`INSERT INTO transfer_configuration_jobs(configuration_id,job_id)
+      SELECT c.id,j.id FROM transfer_configurations c CROSS JOIN jobs j
+      JOIN jsonb_to_recordset(?::text::jsonb) AS v(source_key text,quality text) ON j.source_key=v.source_key AND j.quality=v.quality
+      WHERE c.id=? AND j.panel_id=? ON CONFLICT DO NOTHING`).bind(payload,selection.configurationId??null,selection.panelId),
   ]);
   if(!panel.results.length)throw new HTTPException(409,{message:'Choose a connected, accessible panel.'});
   return c.json({jobs:(jobs.results as unknown as Job[]).map(publicJob)},201);
