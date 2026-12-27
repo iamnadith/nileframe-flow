@@ -781,6 +781,18 @@ class JavTrailersContract(unittest.TestCase):
         self.assertIn('provider=javtrailers reference=ABC-001 HTTP 403',errors.getvalue())
         self.assertNotIn('PRIVATE_TOKEN',errors.getvalue());self.assertNotIn('https://',errors.getvalue())
 
+    def test_special_release_provider_names_are_preserved_in_warnings_and_summaries(self):
+        for provider in ['fc2','10musume','pacopacomama']:
+            with self.subTest(provider=provider):
+                with redirect_stderr(io.StringIO()) as warning:
+                    runner.provider_warning(provider,'ABC-001',TimeoutError())
+                self.assertIn('provider='+provider+' reference=ABC-001 TimeoutError',warning.getvalue())
+                candidate={'patch':{'title':'Fixture'},'projectData':{
+                    'fieldProvenance':{'title':{'provider':provider}},'completeness':{}}}
+                with redirect_stderr(io.StringIO()) as summary:
+                    runner.metadata_summary('ABC-001',[candidate],{'autoApproved':True})
+                self.assertIn('providers='+provider,summary.getvalue())
+
 
 class FullCastMetadataContract(unittest.TestCase):
     def records(self):

@@ -28,7 +28,7 @@ import uuid
 import unicodedata
 
 STAGES = ['queued', 'downloading', 'downloaded', 'uploading', 'uploaded', 'registering', 'registered', 'processing', 'completed']
-METADATA_PROVIDERS = frozenset({'avchecker','r18dev','libredmm','javtrailers','javlibrary','javdb','javbus','javguru','javdatabase','javmost','jav321','avdanyu'})
+METADATA_PROVIDERS = frozenset({'avchecker','r18dev','libredmm','javtrailers','javlibrary','javdb','javbus','javguru','javdatabase','javmost','jav321','avdanyu','fc2','10musume','pacopacomama'})
 _libredmm_request_lock=threading.Lock()
 _libredmm_last_request=None
 _metadata_deadline=ContextVar('flow_metadata_deadline',default=None)
