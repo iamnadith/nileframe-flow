@@ -3,7 +3,7 @@ import {currentCohortSnapshot,verifiedCohortCandidate,cohortIdentityConflict,mer
 import {metadataScopeHeader,metadataClaimableSql,metadataClaimableTimes,metadataRunningSql,metadataPublicStatusSql} from './metadata-scope';
 import {metadataSourceHints,metadataIdentityHints} from './metadata-source-hints';
 import {metadataTextHints} from './metadata-text-hints';
-import {inferReferenceCode} from '../lib/reference-code';
+import {catalogCode,inferReferenceCode,sourceReferenceCode} from '../lib/reference-code';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
@@ -14,7 +14,7 @@ import { boundedJson, digest, now, random, externalJson } from './security';
 import type { ContextEnv } from './types';
 import {indexMetadata} from './metadata-library';
 import {mappedGroups,assertGroupMapping} from './panel-groups';
-import {editorialPatch,metadataCandidate as candidate,metadataProvenance as provenance,verifiedCandidate,preserveVerifiedEnglish,mergeAutomaticMetadata,englishSupplement} from './metadata-auto-policy';
+import {automaticFields,editorialPatch,metadataCandidate as candidate,metadataProvenance as provenance,verifiedCandidate,preserveVerifiedEnglish,mergeAutomaticMetadata,englishSupplement} from './metadata-auto-policy';
 export {editorialPatch} from './metadata-auto-policy';
 import {metadataRetryAt,metadataRetryLimit} from './metadata-policy';
 
@@ -99,7 +99,9 @@ workerTasks.post('/metadata/claim',async c=>{
     ...(!repair?{textHints:metadataTextHints(job!.metadata,job!.reference_code),providerHints:metadataSourceHints(job!.metadata,job!.reference_code),identityHints:metadataIdentityHints(job!.metadata,job!.reference_code)}:{}),claimToken:token}});
 });
 workerTasks.post('/metadata/:id/reference',async c=>{
-  const input=z.object({claimToken:z.string().length(43),sourceUrl:z.string().url().max(2048),referenceCode:z.string().regex(/^(?:FC2-PPV-\d{5,10}|[A-Z]{2,12}-\d{2,8})$/),expectedReferenceCode:z.string().max(255),expectedVersion:z.number().int().nonnegative(),evidence:z.array(z.string().min(1).max(120)).min(1).max(20)}).strict().parse(await boundedJson(c.req.raw));
+  const input=z.object({claimToken:z.string().length(43),sourceUrl:z.string().url().max(2048),referenceCode:z.string().regex(catalogCode),expectedReferenceCode:z.string().max(255),expectedVersion:z.number().int().nonnegative(),evidence:z.array(z.string().min(1).max(120)).min(1).max(20)}).strict().parse(await boundedJson(c.req.raw));
+  const route=sourceReferenceCode(input.sourceUrl);
+  if((route||input.evidence.includes('source-route.missav'))&&route!==input.referenceCode)throw new HTTPException(409,{message:'Release code conflicts with the source address.'});
   const task=await c.env.DB.prepare("SELECT j.id,j.reference_code,j.metadata_version,j.source_url FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND t.provider_scope IS NULL AND t.status='running' AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?").bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{id:string;reference_code:string;metadata_version:number;source_url:string}>();
   if(!task||task.source_url!==input.sourceUrl||task.reference_code!==input.expectedReferenceCode||task.metadata_version!==input.expectedVersion)throw new HTTPException(409,{message:'The source identifier claim changed.'});
   if(normalized(task.reference_code)===input.referenceCode)return c.json({referenceCode:task.reference_code,changed:false});
@@ -114,8 +116,8 @@ workerTasks.post('/metadata/:id/reference',async c=>{
 });
 workerTasks.post('/metadata/:id/result',async c=>{
   const input=z.object({claimToken:z.string().length(43),candidates:z.array(candidate).max(10),errors:z.array(z.object({provider:z.string().max(100),error:z.string().max(200)})).max(16).default([])}).parse(await boundedJson(c.req.raw,1_000_000));
-  const task=await c.env.DB.prepare(`SELECT t.job_id,t.attempts,t.require_review,t.provider_scope,t.cohort_snapshot,t.created_at,j.reference_code,j.metadata,j.metadata_version,j.avdanyu_lookup_hash,j.cohort_lookup_hash,j.asset_id,j.upload_id,j.media_id,j.generation FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND ${metadataRunningSql(c.req.header(metadataScopeHeader))} AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?`)
-    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;metadata:string;metadata_version:number;require_review:number;provider_scope:string|null;avdanyu_lookup_hash:string|null;cohort_lookup_hash:string|null;cohort_snapshot:string|null;created_at:number;asset_id:string;upload_id:string;media_id:string|null;generation:number}>();
+  const task=await c.env.DB.prepare(`SELECT t.job_id,t.attempts,t.require_review,t.provider_scope,t.cohort_snapshot,t.created_at,j.source_url,j.reference_code,j.metadata,j.metadata_version,j.avdanyu_lookup_hash,j.cohort_lookup_hash,j.asset_id,j.upload_id,j.media_id,j.generation FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND ${metadataRunningSql(c.req.header(metadataScopeHeader))} AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?`)
+    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;source_url:string;metadata:string;metadata_version:number;require_review:number;provider_scope:string|null;avdanyu_lookup_hash:string|null;cohort_lookup_hash:string|null;cohort_snapshot:string|null;created_at:number;asset_id:string;upload_id:string;media_id:string|null;generation:number}>();
   if(!task)throw new HTTPException(409,{message:'The metadata claim expired.'});
   // The preference controls initiating lookups. A requested full lookup always
   // merges verified fields, even if automatic first fetch is disabled.
@@ -145,8 +147,9 @@ workerTasks.post('/metadata/:id/result',async c=>{
   const status=accepted.length?'review':!staleContent&&input.errors.length?'lookup_failed':'no_match';
   const editable="(metadata::jsonb->>'automatic'='true' OR ((metadata_version=0 OR metadata::jsonb->>'referenceOnly'='true') AND (metadata::jsonb->'patch' IS NULL OR metadata::jsonb->'patch'='{}'::jsonb)))";
   statements.push(c.env.DB.prepare(`UPDATE jobs SET metadata_status=? WHERE id=(SELECT job_id FROM metadata_tasks WHERE ${fence}) AND metadata_status NOT IN ('approved','synced','conflict','partial') AND ${editable}`).bind(status,...args));
-  const usable=candidates.length===1?{...candidates[0],value:task.provider_scope?englishSupplement(candidates[0].value):candidates[0].value}:null;
-  const identityConflict=accepted.some(cohortIdentityConflict);
+  const usable=candidates.length===1?{...candidates[0],value:automaticFields(task.provider_scope?englishSupplement(candidates[0].value):candidates[0].value)}:null;
+  const route=sourceReferenceCode(task.source_url);
+  const identityConflict=accepted.some(cohortIdentityConflict)||!!route&&route!==normalized(task.reference_code);
   let reviewRequired=identityConflict;
   let exact=!identityConflict&&(automatic||task.require_review===0)&&usable&&verifiedCandidate(usable.value,task.reference_code)?usable:null;
   if(exact&&automatic){

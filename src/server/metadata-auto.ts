@@ -1,8 +1,8 @@
-import {normalizeReferenceCode} from '../lib/reference-code';
+import {normalizeReferenceCode,sourceReferenceCode} from '../lib/reference-code';
 import {metadataContentIdentity,metadataContentIdentityHash} from './metadata-content-identity';
 import {currentCohortSnapshot,verifiedCohortCandidate,cohortIdentityConflict,mergeCohortRepair} from './metadata-cohort-repair';
 import {indexMetadata} from './metadata-library';
-import {metadataCandidate,verifiedCandidate,mergeAutomaticMetadata,englishSupplement} from './metadata-auto-policy';
+import {automaticFields,metadataCandidate,verifiedCandidate,mergeAutomaticMetadata,englishSupplement} from './metadata-auto-policy';
 import {now} from './security';
 import type {Env} from './types';
 
@@ -12,13 +12,13 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
   if(await env.DB.prepare('SELECT auto_fetch_new FROM metadata_preferences WHERE id=1').first<number>('auto_fetch_new')!==1)return {reviewed:0,approved:0};
   const count=Math.max(0,Math.min(50,Math.trunc(limit)));
   if(!count||!Number.isFinite(count))return {reviewed:0,approved:0};
-  const tasks=(await env.DB.prepare(`SELECT t.id AS task_id,t.created_at AS task_created_at,t.provider_scope,t.cohort_snapshot,j.id AS job_id,j.reference_code,j.metadata,j.metadata_version,j.avdanyu_lookup_hash,j.cohort_lookup_hash,j.asset_id,j.upload_id,j.media_id,j.generation
+  const tasks=(await env.DB.prepare(`SELECT t.id AS task_id,t.created_at AS task_created_at,t.provider_scope,t.cohort_snapshot,j.id AS job_id,j.source_url,j.reference_code,j.metadata,j.metadata_version,j.avdanyu_lookup_hash,j.cohort_lookup_hash,j.asset_id,j.upload_id,j.media_id,j.generation
     FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.status IN ('review','scoped_review') AND j.panel_deleted_at=0
     AND j.status NOT IN ('cancelled','cancel_requested')
     AND ((t.provider_scope IS DISTINCT FROM 'avdanyu' AND t.provider_scope IS DISTINCT FROM 'release-cohort') OR (t.require_review=0 AND j.status='completed' AND j.metadata_status IN ('synced','partial') AND j.metadata_version=j.metadata_synced_version AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed') AND j.metadata::jsonb->>'automatic'='true' AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)))
     AND EXISTS(SELECT 1 FROM metadata_candidates c WHERE c.job_id=j.id AND c.status='review' AND c.created_at>=t.created_at)
     ORDER BY t.auto_checked_at,t.created_at DESC,t.id LIMIT ?`).bind(count).all<{
-      task_id:string;task_created_at:number;provider_scope:string|null;job_id:string;reference_code:string;metadata:string;metadata_version:number;avdanyu_lookup_hash:string|null;cohort_snapshot:string|null;cohort_lookup_hash:string|null;asset_id:string;upload_id:string;media_id:string|null;generation:number;
+      task_id:string;task_created_at:number;provider_scope:string|null;job_id:string;source_url:string;reference_code:string;metadata:string;metadata_version:number;avdanyu_lookup_hash:string|null;cohort_snapshot:string|null;cohort_lookup_hash:string|null;asset_id:string;upload_id:string;media_id:string|null;generation:number;
     }>()).results;
   let approved=0;
   for(const task of tasks){
@@ -28,6 +28,8 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
       AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)`)
       .bind(now(),task.task_id,task.task_created_at).run();
     if(!checked.meta.changes)continue;
+    const route=sourceReferenceCode(task.source_url);
+    if(route&&route!==normalizeReferenceCode(task.reference_code))continue;
     const contentIdentity=task.provider_scope==='avdanyu'?metadataContentIdentity(task.metadata,task.reference_code):null;
     const repair=task.provider_scope==='release-cohort',cohortJob={...task,id:task.job_id};
     const settleStale=(review=false)=>env.DB.batch([
@@ -61,6 +63,7 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
     }
     if(task.provider_scope==='avdanyu'&&value.success&&value.data.projectData.contentId!==contentIdentity?.contentId){await settleStale();continue;}
     if(value.success&&task.provider_scope)value={...value,data:englishSupplement(value.data)};
+    if(value.success)value={...value,data:automaticFields(value.data)};
     if(!value.success||task.provider_scope==='avdanyu'&&value.data.provider!=='avdanyu'||!verifiedCandidate(value.data,task.reference_code)||value.data.patch.referenceCode&&normalizeReferenceCode(value.data.patch.referenceCode)!==normalizeReferenceCode(task.reference_code))continue;
     const merged=repair?mergeCohortRepair(value.data,task.metadata):mergeAutomaticMetadata(value.data,task.metadata,task.reference_code,{supplemental:task.provider_scope==='jav321'||task.provider_scope==='saved-text'||task.provider_scope==='avdanyu'});
     if(!merged){if(repair)await settleStale(true);continue;}

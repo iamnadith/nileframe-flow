@@ -19,6 +19,17 @@ function candidate(title='Published English title',formatVersion=7){
     projectData:{presentation:{language:'en',formatVersion},tagPolicyVersion:1}});
 }
 
+test('a display preview never downgrades a full title and a full title clears the preview',()=>{
+  const next=candidate('Short preview ...');
+  next.projectData.titleDisplay={method:'panel-preview',fullTitle:'Example '.repeat(40)};
+  const current=candidate('Full release title');
+  for(const [a,b] of [[current,next],[next,current]]){
+    const value=mergeAutomaticMetadata(a,JSON.stringify({...b,automatic:true}),code);
+    assert.equal(value?.patch.title,current.patch.title);
+    assert.equal(value?.projectData.titleDisplay,undefined);
+  }
+});
+
 test('fresh verified fields clear stale pending flags before the first sync',()=>{
   const saved=candidate();
   saved.projectData.translationPending=['title','semanticDescription','caption'];

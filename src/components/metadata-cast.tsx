@@ -4,7 +4,7 @@ import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from './ui/tab
 
 type CastSource={provider:string;sourceId?:string;sourceUrl?:string;referenceCode?:string;fetchedAt?:string};
 type CastMember={name:string;originalNames:string[];aliases:string[];englishAvailable:boolean;sources:CastSource[];nameProvenance?:CastSource};
-const providerHosts:Record<string,string>={avdanyu:'avdanyuwiki.com',jav321:'jav321.com',wikidata:'wikidata.org',avchecker:'av-checker.com',releaseindex:'releaseindex.app',javdatabase:'javdatabase.com',javmost:'javmost.ws',javguru:'jav.guru',r18dev:'r18.dev',libredmm:'libredmm.com',javtrailers:'javtrailers.com',javlibrary:'javlibrary.com',javdb:'javdb.com',javbus:'javbus.com'};
+const providerHosts:Record<string,string>={fc2:'adult.contents.fc2.com','10musume':'10musume.com',pacopacomama:'pacopacomama.com',avdanyu:'avdanyuwiki.com',jav321:'jav321.com',wikidata:'wikidata.org',avchecker:'av-checker.com',releaseindex:'releaseindex.app',javdatabase:'javdatabase.com',javmost:'javmost.ws',javguru:'jav.guru',r18dev:'r18.dev',libredmm:'libredmm.com',javtrailers:'javtrailers.com',javlibrary:'javlibrary.com',javdb:'javdb.com',javbus:'javbus.com'};
 const record=(value:unknown):Record<string,unknown>|null=>value!==null&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:null;
 const string=(value:unknown):string|null=>typeof value==='string'&&value.trim()?value.trim():null;
 const strings=(value:unknown):string[]=>Array.isArray(value)?value.map(string).filter((item):item is string=>item!==null):[];
@@ -36,7 +36,7 @@ export function MetadataCast({projectData}:{projectData?:Record<string,unknown>}
   const unresolved=members(project?.unresolvedCastCredits);
   const unidentifiedRaw=project?.unidentifiedCastCredits;
   const unidentified=(Array.isArray(unidentifiedRaw)?unidentifiedRaw:[]).slice(0,1024).flatMap(value=>{const row=record(value),marker=string(row?.marker);return marker?[{marker:marker.slice(0,80),gender:row?.gender==='male'?'Male':row?.gender==='female'?'Female':'Unspecified',proof:source(row?.provenance)}]:[];});
-  const titleDisplay=record(project?.titleDisplay),fullTitle=titleDisplay?.method==='source-excerpt'?string(titleDisplay.fullTitle):null;
+  const titleDisplay=record(project?.titleDisplay),fullTitle=titleDisplay?.method==='source-excerpt'||titleDisplay?.method==='panel-preview'?string(titleDisplay.fullTitle):null;
   const sourceTitle=fullTitle?<details className="rounded-md border p-3"><summary className="cursor-pointer text-xs font-medium">Full provider title</summary><p className="mt-2 break-words text-sm">{fullTitle}</p><p className="mt-2 text-xs text-muted-foreground">The display title is a shortened excerpt of this source title.</p></details>:null;
   if(!cast.length&&!unresolved.length&&!unidentified.length)return sourceTitle;
   const summary=record(project?.castSummary),needsReview=summary?.needsIdentityReview===true||cast.length>128;

@@ -3,6 +3,7 @@ import {useState,type FormEvent} from 'react';
 import {BookOpen,ExternalLink,Languages,LoaderCircle,RefreshCw} from 'lucide-react';
 import {api,type Job,useResource} from '@/lib/api';
 import {normalizeReferenceCode} from '@/lib/reference-code';
+import {conflictingRoute} from '@/lib/metadata-state';
 import {Status} from './transfer-table';
 import {Alert,AlertDescription,AlertTitle} from './ui/alert';
 import {Button} from './ui/button';
@@ -48,6 +49,7 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
   const [source,setSource]=useState<string|null>(null),[saving,setSaving]=useState(false),[failure,setFailure]=useState('');
   const [draft,setDraft]=useState<Snapshot|null>(null);
   const [code,setCode]=useState(data.job.reference_code);
+  const mismatch=conflictingRoute({...job,reference_code:data.job.reference_code});
   const active=data.candidates.filter(value=>value.status!=='rejected'&&normalizeReferenceCode(value.reference_code)===normalizeReferenceCode(data.job.reference_code));
   const previous=parsed<RecordData>(data.job.metadata,{});
   const currentFields=Object.keys(previous.patch??{}).filter(field=>field!=='referenceCode');
@@ -110,6 +112,7 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
     return <Field key={key} className={key==='title'?'sm:col-span-2':undefined}><FieldLabel htmlFor={props.id}>{label}</FieldLabel>{['caption','semanticDescription','performers','title'].includes(key)?<Textarea {...props} rows={key==='title'?2:3} maxLength={key==='performers'?128*82:key==='title'?255:1000}/>:<Input {...props} maxLength={key==='studio'?255:1000}/>}</Field>;
   }
   return <>
+    {mismatch&&<Alert><AlertTitle>Check the release code</AlertTitle><AlertDescription>The source address identifies {mismatch}. This record uses {data.job.reference_code}. Verify the video before changing its code. Automatic approval is paused for this mismatch.</AlertDescription></Alert>}
     <div className="flex flex-wrap items-center gap-2"><Status value={freshReview?'review':data.job.metadata_status}/>{data.task&&<span className="text-xs text-muted-foreground">Lookup / {data.task.status}</span>}{presentation.language==='en'&&<Badge variant="outline"><Languages data-icon="inline-start"/>English</Badge>}</div>
     <form onSubmit={lookup} className="rounded-md border bg-muted/20 p-3"><FieldSet><FieldLegend variant="label">Metadata lookup</FieldLegend><FieldGroup className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end"><Field><FieldLabel htmlFor="metadata-reference">Reference code</FieldLabel><Input id="metadata-reference" value={code} onChange={event=>setCode(event.target.value)} maxLength={255} placeholder="Leave blank to resolve from the source"/></Field><Button variant="outline" disabled={saving}>{pending?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<RefreshCw data-icon="inline-start"/>}{!code.trim()?'Resolve source and fetch':code.trim()===data.job.reference_code?'Fetch metadata':'Save code and fetch'}</Button></FieldGroup><FieldDescription>Changing the code clears earlier Flow approvals and requests fresh metadata for this exact asset.</FieldDescription></FieldSet></form>
     {pending&&<p role="status" className="text-sm text-muted-foreground">A GitHub worker will fetch metadata for this reference code. Results appear here automatically.</p>}

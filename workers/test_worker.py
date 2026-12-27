@@ -1132,6 +1132,11 @@ class BrowseContract(unittest.TestCase):
         self.assertEqual(worker.api.call_args.args[1]['candidates'],[])
 
     def test_source_identifier_does_not_depend_on_title_or_url(self):
+        for slug,expected in [('c-3005','C-3005'),('musume-122526_01','MUSUME-122526-01'),('pacopacomama-122526_100','PACOPACOMAMA-122526-100'),('roe-536-uncensored-leak','ROE-536')]:
+            self.assertEqual(runner.reference_from_source_record('https://missav.ai/'+slug,'')['referenceCode'],expected)
+            self.assertEqual(runner.infer_reference_code(slug+' Example'),expected)
+        for malformed in ['musume-122526','musume-122526_012','pacopacomama-122526_10','C-3005 ABC-001']:
+            self.assertEqual(runner.infer_reference_code(malformed),'')
         source='https://jable.tv/videos/dm-13/'
         for markup in ['<h1>Unrelated title</h1><dl><dt>\u54c1\u756a</dt><dd>IPTD-318</dd></dl>', '<meta itemprop="productID" content="IPTD-318">', '<script type="application/ld+json">{"@type":"VideoObject","identifier":"IPTD-318"}</script>']:
             result=runner.reference_from_source_record(source, markup)

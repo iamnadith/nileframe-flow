@@ -8,8 +8,8 @@ import type {ContextEnv,Env} from './types';
 import {metadataVideoRoutes} from './metadata-videos';
 
 const kinds=['performer','studio','series','tag','director','label'] as const;
-const providers=['avdanyu','jav321','wikidata','avchecker','releaseindex','javdatabase','javmost','javguru','javbus','javdb','javlibrary','libredmm','javtrailers','dmm','r18','r18dev','manual'] as const;
-const sourceHosts:Record<string,string[]>={avdanyu:['avdanyuwiki.com'],jav321:['jav321.com','jp.jav321.com'],wikidata:['wikidata.org'],avchecker:['av-checker.com'],releaseindex:['releaseindex.app'],javdatabase:['javdatabase.com'],javmost:['javmost.ws','javmost.com'],javguru:['jav.guru'],javbus:['javbus.com'],javdb:['javdb.com'],javlibrary:['javlibrary.com'],libredmm:['libredmm.com'],javtrailers:['javtrailers.com'],dmm:['dmm.co.jp','dmm.com'],r18:['r18.com'],r18dev:['r18.dev'],manual:[]};
+const providers=['fc2','10musume','pacopacomama','avdanyu','jav321','wikidata','avchecker','releaseindex','javdatabase','javmost','javguru','javbus','javdb','javlibrary','libredmm','javtrailers','dmm','r18','r18dev','manual'] as const;
+const sourceHosts:Record<string,string[]>={fc2:['adult.contents.fc2.com'],'10musume':['10musume.com'],pacopacomama:['pacopacomama.com'],avdanyu:['avdanyuwiki.com'],jav321:['jav321.com','jp.jav321.com'],wikidata:['wikidata.org'],avchecker:['av-checker.com'],releaseindex:['releaseindex.app'],javdatabase:['javdatabase.com'],javmost:['javmost.ws','javmost.com'],javguru:['jav.guru'],javbus:['javbus.com'],javdb:['javdb.com'],javlibrary:['javlibrary.com'],libredmm:['libredmm.com'],javtrailers:['javtrailers.com'],dmm:['dmm.co.jp','dmm.com'],r18:['r18.com'],r18dev:['r18.dev'],manual:[]};
 const entityInput=z.object({kind:z.enum(kinds),provider:z.enum(providers),sourceId:z.string().trim().min(1).max(255),
   name:z.string().trim().min(1).max(255),originalName:z.string().trim().max(255).optional(),aliases:z.array(z.string().trim().min(1).max(255)).max(30).default([]),
   sourceUrl:z.string().max(2048).optional(),imageUrl:z.string().max(2048).optional()});
@@ -147,6 +147,7 @@ function projectRecord(project:Record<string,unknown>){
   if(project.titleDisplay&&typeof project.titleDisplay==='object'&&!Array.isArray(project.titleDisplay)){
     const display=project.titleDisplay as Record<string,unknown>;
     if(display.method==='source-excerpt')output.titleDisplay={method:'source-excerpt',fullTitle:text(display.fullTitle,1000),maxLength:120};
+    if(display.method==='panel-preview')output.titleDisplay={method:'panel-preview',fullTitle:text(display.fullTitle,4096),maxLength:255};
   }
   for(const field of ['unresolvedCastCredits','unidentifiedCastCredits','tagSources','unsyncedTags','textAvailability','translations','translationPending'])if(project[field]!==undefined)output[field]=boundedValue(project[field]);
   if(project.providerData&&typeof project.providerData==='object'&&!Array.isArray(project.providerData)){

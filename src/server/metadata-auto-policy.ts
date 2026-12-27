@@ -10,9 +10,27 @@ export const metadataProvenance=z.record(z.string().max(100),z.object({provider:
 export const metadataCandidate=z.object({provider:z.string().min(1).max(100),referenceCode:z.string().min(1).max(255),patch:editorialPatch,provenance:metadataProvenance,projectData:z.record(z.string().max(100),z.unknown()).default({})});
 export type MetadataCandidate=z.infer<typeof metadataCandidate>;
 const normalized=normalizeReferenceCode;
+function distributorProof(provider:string,code:string,url:URL){
+  if(url.search||url.hash)return false;
+  if(provider==='fc2'){
+    const id=/^FC2-PPV-(\d{5,10})$/.exec(code)?.[1];
+    return !!id&&url.pathname==='/article/'+id+'/';
+  }
+  const match=(provider==='10musume'?/^MUSUME-(\d{6})-(\d{2})$/:/^PACOPACOMAMA-(\d{6})-(\d{3})$/).exec(code);
+  return !!match&&url.pathname==='/dyn/phpauto/movie_details/movie_id/'+match[1]+'_'+match[2]+'.json';
+}
+// Keep the raw candidate intact. An empty unproven list is absence of
+// evidence, not a request to erase an existing Panel field.
+export function automaticFields(value:MetadataCandidate):MetadataCandidate{
+  if(value.patch.tags?.length!==0||value.provenance.tags)return value;
+  const patch={...value.patch};delete patch.tags;
+  return {...value,patch};
+}
 export function verifiedCandidate(value:z.infer<typeof metadataCandidate>,referenceCode:string){
   const provider=value.provider.trim().toLowerCase();
   const providers:Record<string,string[]>={avdanyu:['avdanyuwiki.com','www.avdanyuwiki.com'],jav321:['jav321.com','www.jav321.com','jp.jav321.com'],avchecker:['av-checker.com','www.av-checker.com'],javdatabase:['javdatabase.com','www.javdatabase.com'],javmost:['javmost.ws','www.javmost.ws','javmost.com','www.javmost.com'],javguru:['jav.guru','www.jav.guru'],javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
+  const distributors:Record<string,string[]>={fc2:['adult.contents.fc2.com'],'10musume':['www.10musume.com'],pacopacomama:['www.pacopacomama.com']};
+  Object.assign(providers,distributors);
   const presentation=value.projectData.presentation as {language?:string;formatVersion?:number;untranslatedFields?:unknown}|undefined;
   if(presentation?.language!=='en'||![2,3,4,5,6,7].includes(presentation.formatVersion??0))return false;
   if(Number(presentation.formatVersion)>=6&&[...JSON.stringify(value.patch)].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character)))return false;
@@ -20,7 +38,7 @@ export function verifiedCandidate(value:z.infer<typeof metadataCandidate>,refere
   // Romanized alias exists. Narrative and taxonomy fields still use English.
   const english={...value.patch};delete english.performers;delete english.studio;
   if(Array.isArray(presentation.untranslatedFields)&&presentation.untranslatedFields.includes('title'))delete english.title;
-  if(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(JSON.stringify(english)))return false;
+  if(/[\u3040-\u30fa\u30fc-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(JSON.stringify(english)))return false;
   const fields=Object.keys(value.patch);
   if((!providers[provider]&&provider!=='multi-source')||!fields.some(field=>field!=='referenceCode')||normalized(value.referenceCode)!==normalized(referenceCode))return false;
   return fields.every(field=>{
@@ -32,7 +50,8 @@ export function verifiedCandidate(value:z.infer<typeof metadataCandidate>,refere
     if(!Number.isFinite(time)||time>Date.now())return false;
     try{
       const url=new URL(source.sourceUrl);
-      return url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&hosts.includes(url.hostname);
+      return url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&hosts.includes(url.hostname)&&
+        (!Object.hasOwn(distributors,sourceProvider)||distributorProof(sourceProvider,normalized(referenceCode),url));
     }catch{return false;}
   });
 }
@@ -145,7 +164,7 @@ export function preserveVerifiedEnglish(incoming:z.infer<typeof metadataCandidat
   }
   mergedProject.translationPending=(Array.isArray(incoming.projectData.translationPending)?incoming.projectData.translationPending:[])
     .filter(field=>typeof field==='string'&&(!kept.has(field)||missing.has(field)));
-  if(repairingExcerpt)delete mergedProject.titleDisplay;
+  if((repairingExcerpt||incoming.patch.title&&!kept.has('title'))&&!incoming.projectData.titleDisplay)delete mergedProject.titleDisplay;
   return metadataCandidate.parse({...incoming,provider:'multi-source',patch,provenance:proof,projectData:{...mergedProject,
     ...(summary?{completeness:summary}:{}),entities:[...entities.values()].slice(0,1024),presentation:{...presentation,untranslatedFields:[...missing],
       notes:(Array.isArray(presentation.notes)?presentation.notes:[]).filter(note=>typeof note==='string'&&(!kept.has('title')||!/(?:English.*title.*unavailable|retains the original source video title)/i.test(note))&&(!kept.has('semanticDescription')||!/^English semanticDescription is pending/i.test(note)))}}});
@@ -173,10 +192,13 @@ export function mergeAutomaticMetadata(incoming:MetadataCandidate,saved:string,r
   }
   const retained=preserveVerifiedEnglish(incoming,JSON.stringify({automatic:true,patch:automaticPatch,provenance:automaticProof,projectData:project}),referenceCode);
   const patch:Record<string,unknown>={...retained.patch},provenance={...retained.provenance};
+  const retainTitle=!!priorPatch.title&&normalized(priorPatch.title)!==normalized(referenceCode)&&
+    (retained.projectData.titleDisplay as {method?:string})?.method==='panel-preview'&&
+    !['source-excerpt','panel-preview'].includes((project.titleDisplay as {method?:string})?.method??'');
   const preview=(retained.projectData.translations as {semanticDescription?:{panelPreview?:unknown}}|undefined)?.semanticDescription?.panelPreview;
   for(const [field,value] of Object.entries(priorPatch)){
     const keepDescription=field==='semanticDescription'&&!!value&&typeof preview==='string'&&preview===patch[field];
-    if(keepDescription||!proof[field]||proof[field].provider.trim().toLowerCase()==='manual'||patch[field]===undefined){
+    if(retainTitle&&field==='title'||keepDescription||!proof[field]||proof[field].provider.trim().toLowerCase()==='manual'||patch[field]===undefined){
       patch[field]=value;
       if(proof[field])provenance[field]=proof[field];else delete provenance[field];
     }
@@ -195,6 +217,12 @@ export function mergeAutomaticMetadata(incoming:MetadataCandidate,saved:string,r
     return output;
   };
   const projectData=mergeProject(project,retained.projectData);
+  if(retainTitle){
+    delete projectData.titleDisplay;
+    for(const key of ['englishTitleSource','titleTranslationStatus','titleCleanup']){
+      if(key in project)projectData[key]=project[key];else delete projectData[key];
+    }
+  }
   // Complete lookups can omit the empty pending list. Do not reintroduce
   // resolved language flags from the previous version and trigger a second sync.
   if(Array.isArray(projectData.translationPending)){
@@ -218,7 +246,7 @@ export function mergeAutomaticMetadata(incoming:MetadataCandidate,saved:string,r
   }
   // The explicit title-excerpt repair intentionally removes this obsolete
   // display derivation; preserving unrelated missing fields must not revive it.
-  if(Array.isArray(retained.projectData.repairedFields)&&retained.projectData.repairedFields.includes('semanticDescription'))delete projectData.titleDisplay;
+  if(!retained.projectData.titleDisplay&&(retained.patch.title||Array.isArray(retained.projectData.repairedFields)&&retained.projectData.repairedFields.includes('semanticDescription')))delete projectData.titleDisplay;
   return metadataCandidate.parse({...retained,patch,provenance,projectData});
 }
 

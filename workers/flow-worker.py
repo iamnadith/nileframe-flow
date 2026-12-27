@@ -40,7 +40,8 @@ def source_url_reference_code(value):
             return ''
         match = re.fullmatch(r'/(?:dm\d+/)?(?:(?:en|ja|zh|cn|tw)/)?([^/]+)/?', parts.path)
         leaf = unicodedata.normalize('NFKC', urllib.parse.unquote(match.group(1))).upper() if match else ''
-        if not re.fullmatch(r'(?:FC2-(?:PPV-)?\d{5,10}|[A-Z]{2,12}-?\d{2,8})', leaf): return ''
+        leaf=leaf.replace('_','-').removesuffix('-UNCENSORED-LEAK')
+        if not re.fullmatch(r'(?:C-\d{4}|(?:MUSUME-\d{6}-\d{2}|PACOPACOMAMA-\d{6}-\d{3})|FC2-(?:PPV-)?\d{5,10}|[A-Z]{2,12}-?\d{2,8})', leaf): return ''
         return infer_reference_code(leaf)
     except ValueError:
         return ''
@@ -56,9 +57,12 @@ def infer_reference_code(*values):
         if re.match(r'https?://', value, re.I):
             value = urllib.parse.urlsplit(value).path
         text = re.sub('[\u2010\u2011\u2013\u2014_]', '-', unicodedata.normalize('NFKC', urllib.parse.unquote(value)).upper())
-        codes = {'FC2-PPV-' + match for match in re.findall(r'(?:^|[^A-Z0-9])FC2[-\s]*(?:PPV[-\s]*)?(\d{5,10})(?![A-Z0-9])', text)}
+        special=r'(?:^|[^A-Z0-9])((?:MUSUME-\d{6}-\d{2}|PACOPACOMAMA-\d{6}-\d{3})|C-\d{4})(?![A-Z0-9]|-\d)'
+        codes=set(re.findall(special,text))
+        text=re.sub(special,' ',text)
+        codes.update('FC2-PPV-' + match for match in re.findall(r'(?:^|[^A-Z0-9])FC2[-\s]*(?:PPV[-\s]*)?(\d{5,10})(?![A-Z0-9])', text))
         text = re.sub(r'(?:^|[^A-Z0-9])FC2[-\s]*(?:PPV[-\s]*)?(\d{5,10})(?![A-Z0-9])', ' ', text)
-        codes.update({prefix + '-' + number for prefix, number in re.findall(r'(?:^|[^A-Z0-9])([A-Z]{2,12})[-\s]?(\d{2,8})(?![A-Z0-9])', text) if prefix not in {'HD','UHD','FHD','EP','VOL','PART','VIDEO','HEVC','AVC','MP'}})
+        codes.update({prefix + '-' + number for prefix, number in re.findall(r'(?:^|[^A-Z0-9])([A-Z]{2,12})[-\s]?(\d{2,8})(?![A-Z0-9])', text) if prefix not in {'MUSUME','PACOPACOMAMA','HD','UHD','FHD','EP','VOL','PART','VIDEO','HEVC','AVC','MP'}})
         if codes:
             return next(iter(codes)) if len(codes) == 1 else ''
     return ''
@@ -77,7 +81,7 @@ def reference_from_source_record(url, html):
             return
         normalized = re.sub('[\u2010\u2011\u2013\u2014_]', '-', unicodedata.normalize('NFKC', value)).strip()
         code = infer_reference_code(normalized)
-        if code and re.fullmatch(r'(?:FC2[-\s]*(?:PPV[-\s]*)?\d{5,10}|[A-Z]{2,12}[-\s]?\d{2,8})', normalized, re.I):
+        if code and re.fullmatch(r'(?:C-\d{4}|(?:MUSUME-\d{6}-\d{2}|PACOPACOMAMA-\d{6}-\d{3})|FC2[-\s]*(?:PPV[-\s]*)?\d{5,10}|[A-Z]{2,12}[-\s]?\d{2,8})', normalized, re.I):
             found.setdefault(code, []).append(location)
     for selector in ['[itemprop="sku"]', '[itemprop="productID"]', '[itemprop="identifier"]']:
         for node in soup.select(selector):
@@ -913,6 +917,102 @@ def javguru_metadata(code, html=None, source_url=None):
     return {'provider':'javguru','referenceCode':requested,'patch':patch,'provenance':{field:proof.copy() for field in patch},'projectData':project}
 
 
+def _publisher_candidate(provider,code,url,patch,data):
+    proof={'provider':provider,'referenceCode':code,'sourceUrl':url,
+           'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
+    data['referenceCode']=code
+    data['fieldProvenance']={key:proof.copy() for key in ('releaseDate','durationMinutes','series','duration') if data.get(key)}
+    return {'provider':provider,'referenceCode':code,'patch':patch,
+            'provenance':{key:proof.copy() for key in patch},'projectData':data}
+
+
+def fc2_metadata(code,html=None):
+    """An FC2 seller is not an actor. Accept only the product's own structured metadata."""
+    from bs4 import BeautifulSoup
+    code=code.upper()
+    match=re.fullmatch(r'FC2-PPV-(\d{5,10})',code)
+    if not match:raise ValueError('This code format needs a configured metadata provider')
+    number=match[1];host='adult.contents.fc2.com'
+    url='https://'+host+'/article/'+number+'/'
+    page=public_html(url,allowed_hosts={host},language='en') if html is None else BeautifulSoup(html,'html.parser')
+    if (getattr(page,'_flow_source_url',None) or url)!=url or [m.get('content') for m in page.select('meta[property="og:url"]')]!=[url]:
+        raise ValueError('The provider returned a different reference code')
+    products=[]
+    for script in page.select('script[type="application/ld+json"]'):
+        try:record=json.loads(script.string or '')
+        except ValueError:continue
+        if isinstance(record,dict) and record.get('@type')=='Product':products.append(record)
+    if len(products)!=1:raise ValueError('The provider did not return one exact reference-code match')
+    product=products[0]
+    if str(product.get('sku'))!=number or str(product.get('productID'))!=number or product.get('@id')!='article:'+number:
+        raise ValueError('The provider returned a different reference code')
+    title=source_text(product.get('name'))
+    if not title or title.upper()==code:raise ValueError('The provider returned no title')
+    patch={'referenceCode':code,'title':title}
+    original={'title':title};data={'original':original,'locale':'ja'}
+    description=source_text(product.get('description'))
+    if description and description.upper()!=code and description!=title:
+        original['semanticDescription']=description
+        if latin_text(description):patch['semanticDescription']=description
+    tags=list(dict.fromkeys(n.get_text(' ',strip=True) for n in page.select('.items_article_TagArea a.tag')))
+    tags=[t for t in tags if 0<len(t)<=80]
+    if tags:
+        original['tags']=tags
+        # Translate only unambiguous terms. Keep other originals as source evidence.
+        aliases={'素人':'Amateur','人妻':'Married Woman','熟女':'Mature Woman','美脚':'Beautiful Legs','スレンダー':'Slender',
+                 '巨乳':'Big Tits','美乳':'Beautiful Tits','美尻':'Beautiful Ass','フェラ':'Blowjob','口内発射':'Cum in Mouth',
+                 'ごっくん':'Swallowing','ぶっかけ':'Bukkake','中出し':'Creampie','顔射':'Facial','手コキ':'Handjob',
+                 'パイパン':'Shaved','野外':'Outdoors','個人撮影':'Amateur Filming','コスプレ':'Cosplay'}
+        patch['tags']=[aliases.get(t,t) for t in tags]
+    runtime=page.select_one('.items_article_info')
+    duration=runtime.get_text(' ',strip=True) if runtime else ''
+    if re.fullmatch(r'(?:\d{1,2}:)?[0-5]?\d:[0-5]\d',duration):
+        seconds=sum(int(value)*60**i for i,value in enumerate(reversed(duration.split(':'))))
+        if seconds:data.update(duration=duration,durationMinutes=max(1,round(seconds/60)))
+    return _publisher_candidate('fc2',code,url,patch,data)
+
+
+def studio_release_metadata(code,payload=None):
+    """Use the distributor's entire date + release sequence, including leading zeroes."""
+    code=code.upper()
+    match=re.fullmatch(r'(MUSUME|PACOPACOMAMA)-(\d{6})-(\d{2,3})',code)
+    if not match or len(match[3])!=(2 if match[1]=='MUSUME' else 3):
+        raise ValueError('This code format needs a configured metadata provider')
+    provider,studio=('10musume','10Musume') if match[1]=='MUSUME' else ('pacopacomama','PacoPacoMama')
+    movie=match[2]+'_'+match[3];host='www.'+provider+'.com'
+    url='https://'+host+'/dyn/phpauto/movie_details/movie_id/'+movie+'.json'
+    if payload is None:payload=public_html(url,allowed_hosts={host},as_json=True)
+    if not isinstance(payload,dict) or payload.get('MovieID')!=movie or payload.get('Status') is not True:
+        raise ValueError('The provider returned a different reference code')
+    release=datetime.strptime(payload['Release'],'%Y-%m-%d')
+    if release.strftime('%m%d%y')!=match[2]:raise ValueError('The provider returned a different reference code')
+    native=source_text(payload.get('Title'));english=source_text(payload.get('TitleEn'))
+    if not (native or english):raise ValueError('The provider returned no title')
+    patch={'referenceCode':code,'title':english or native,'studio':studio}
+    original={'title':native or english,'studio':studio}
+    data={'original':original,'locale':'ja','releaseDate':release.date().isoformat(),'entities':[],'englishTitleVerified':latin_text(english)}
+    for field,source in [('semanticDescription','Desc'),('series','Series')]:
+        ja=source_text(payload.get(source));en=source_text(payload.get(source+'En'))
+        if ja and ja!=native:original[field]=ja
+        if field=='series' and (en or ja):data[field]=en or ja
+        if field=='semanticDescription' and en and en!=english:patch[field]=en
+    if type(payload.get('Duration')) is int and payload['Duration']>0:
+        data['durationMinutes']=max(1,round(payload['Duration']/60))
+    for field,key in [('performers','Actresses'),('tags','UCNAME')]:
+        for destination,suffix in [(original,'Ja' if field=='performers' else ''),(patch,'En')]:
+            values=payload.get(key+suffix)
+            if isinstance(values,list):
+                names=[n.strip() for n in values if isinstance(n,str) and n.strip()]
+                if names:destination[field]=list(dict.fromkeys(names))
+    for key,person in (payload.get('ActressesList') or {}).items():
+        if not re.fullmatch(r'\d+',key) or not isinstance(person,dict):continue
+        name=source_text(person.get('NameEn'));native_name=source_text(person.get('NameJa'))
+        if not (name or native_name):continue
+        data['entities'].append({'kind':'performer','provider':provider,'sourceId':key,'name':name or native_name,
+                                 'originalName':native_name,'aliases':[native_name] if native_name and name else [],'sourceUrl':url})
+    return _publisher_candidate(provider,code,url,patch,data)
+
+
 def javbus_metadata(code, html=None, source_url=None):
     if not re.fullmatch(r'[A-Za-z0-9_-]{2,80}', code):
         raise ValueError('This code format needs a configured metadata provider')
@@ -1686,6 +1786,28 @@ def synopsis_preview(text):
     return text[:ends[-1]]+' …'
 
 
+def panel_title_preview(title):
+    """Show a visibly shortened label without replacing the complete title evidence."""
+    if len(title.encode('utf-16-le'))<=510:return title
+    prefix=bounded_text(title,253)
+    boundaries=[match.start() for match in re.finditer(r'\s+',title) if match.start()<=len(prefix)]
+    if not boundaries or boundaries[-1]<len(prefix)//2:raise TranslationValidationError('field_limit')
+    sentences=[end for end in boundaries if end>=len(prefix)//2 and title[end-1] in '.!?']
+    end=(sentences or boundaries)[-1]
+    return title[:end].rstrip(' ,:;-')+' …'
+
+
+def kana_name_title(title,synopsis):
+    # A short title also addressed by an honorific in this release's synopsis
+    # can be romanized locally. This never identifies a credited performer.
+    if not isinstance(synopsis,str) or not re.fullmatch(r'[ぁ-ん]{2,5}',title):return ''
+    if not re.search(re.escape(title)+r'(?:さん|ちゃん|君)',synopsis):return ''
+    syllables=dict(zip('あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわがぎぐげござじずぜぞだでどばびぶべぼぱぴぷぺぽ',
+                       'a i u e o ka ki ku ke ko sa shi su se so ta chi tsu te to na ni nu ne no ha hi fu he ho ma mi mu me mo ya yu yo ra ri ru re ro wa ga gi gu ge go za ji zu ze zo da de do ba bi bu be bo pa pi pu pe po'.split(),strict=True))
+    if not all(letter in syllables for letter in title):return ''
+    return ''.join(syllables[letter] for letter in title).capitalize()
+
+
 def translate_source_text(code,value,cast):
     source=source_text(value);protected=source;tokens={}
     for person in cast:
@@ -1711,7 +1833,7 @@ def translate_source_text(code,value,cast):
         if end<=0:raise TranslationValidationError('input_limit')
         chunks.append(remaining[:end]);remaining=remaining[end:]
     if not chunks or len(chunks)>12:raise TranslationValidationError('input_limit')
-    output=[]
+    output=[];omitted_faces=[]
     for chunk in chunks:
         url='https://api.mymemory.translated.net/get?'+urllib.parse.urlencode({'q':chunk,'langpair':'ja|en'})
         data=public_html(url,allowed_hosts={'api.mymemory.translated.net'},as_json=True,timeout=8)
@@ -1719,6 +1841,11 @@ def translate_source_text(code,value,cast):
         text=data.get('responseData',{}).get('translatedText')
         if not isinstance(text,str) or not text.strip():raise TranslationValidationError('empty')
         cleaned=source_text(text,4096)
+        # The Greek omega in a Japanese emoticon is not untranslated prose.
+        # Only omit this exact ornament if it also occurs in the source chunk.
+        if '(/ω¥)' in unicodedata.normalize('NFKC',chunk):
+            cleaned,count=re.subn(r'[(（]/ω[¥￥][)）]','',cleaned)
+            if count:omitted_faces.append('(/ω¥)')
         if not latin_text(cleaned):raise TranslationValidationError('non_English')
         if len(cleaned.encode('utf-16-le'))>=8192:raise TranslationValidationError('field_limit')
         output.append(cleaned)
@@ -1730,6 +1857,7 @@ def translate_source_text(code,value,cast):
     if not latin_text(english):raise TranslationValidationError('non_English')
     result={'text':english,'engine':'mymemory','sourceHash':source_hash,'sourceLanguage':'ja','targetLanguage':'en',
             'sourceUrl':'https://api.mymemory.translated.net/get','fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z'),'reviewed':False}
+    if omitted_faces:result['omittedEmoticons']=omitted_faces
     if len(_translation_cache)>=128:_translation_cache.pop(next(iter(_translation_cache)))
     _translation_cache[key]=result.copy();return result
 
@@ -1992,11 +2120,12 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
             notes.append('Full cast credits are retained. Review cast identity or the panel performer limit before synchronization.')
     machine_titles={source_text(item.get('value')).casefold() for candidate in candidates for item in candidate.get('projectData',{}).get('textSources',[]) if isinstance(item,dict) and item.get('field')=='title' and item.get('translationStatus')=='declared-machine'}
     title_candidates.sort(key=lambda item:2 if item[0].get('projectData',{}).get('titleTranslationStatus')=='declared-machine' else 0 if item[0].get('projectData',{}).get('englishTitleVerified') is True else 1)
+    long_titles=[]
     for candidate,source in title_candidates:
         title,removed=clean_cast_title(source,cast)
         if not latin_text(title) or title.upper()==code.upper() or physical_edition_title(source) or re.search(r'\*{2,}|[\u25cf\u25a0]{2,}|\[(?:censored|redacted)\]',title,re.I):continue
         if len(title.encode('utf-16-le'))//2>255:
-            notes.append('A source English title exceeds the panel title limit; the complete source text is retained for review.')
+            long_titles.append((candidate,source,title,removed))
             continue
         patch['title']=title;provenance['title']=candidate['provenance']['title'];untranslated.discard('title')
         if removed:extras['titleCleanup']={'originalTitle':source,'removedNames':removed,'method':'verified-cast-names'}
@@ -2005,6 +2134,18 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
         extras['titleTranslationStatus']=title_source.get('titleTranslationStatus','declared-non-machine' if title_source.get('englishTitleVerified') is True else 'not-declared')
         break
     if translate_missing:
+        if not patch.get('title'):
+            for candidate,source,title,removed in long_titles:
+                try:preview=panel_title_preview(title)
+                except TranslationValidationError:continue
+                patch['title']=preview;provenance['title']=candidate['provenance']['title'];untranslated.discard('title')
+                extras['titleDisplay']={'method':'panel-preview','fullTitle':title,'maxLength':255}
+                data=candidate.get('projectData',{})
+                extras['englishTitleSource']=data.get('englishTitleSource','provider-english')
+                extras['titleTranslationStatus']=data.get('titleTranslationStatus','not-declared')
+                if removed:extras['titleCleanup']={'originalTitle':source,'removedNames':removed,'method':'verified-cast-names'}
+                notes.append('The panel shows a shortened title. The full English title is saved for review.')
+                break
         for field in ['title','semanticDescription','caption']:
             native=original.get(field)
             if patch.get(field) or not isinstance(native,str) or not native.strip() or latin_text(native):continue
@@ -2013,17 +2154,29 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
             if not owner:continue
             proof=owner.get('provenance',{}).get(field) or owner.get('provenance',{}).get('referenceCode')
             if not proof:continue
+            if field=='title':
+                romanized=kana_name_title(native,owner.get('projectData',{}).get('original',{}).get('semanticDescription'))
+                if romanized:
+                    patch[field]=romanized;provenance[field]=proof;translated.add(field);untranslated.discard(field)
+                    extras['englishTitleSource']='kana-romanization';extras['titleTranslationStatus']='kana-romanized'
+                    notes.append('The title is romanized from Japanese kana. It is not a performer credit.')
+                    continue
             try:
                 try:translation=translate_source_text(code,native,cast+(protected_cast or []))
                 except TranslationValidationError as error:
                     # One in-request retry for an invalid synopsis. Never retry quota failures.
                     if field!='semanticDescription' or error.reason!='non_English':raise
                     translation=translate_source_text(code,native,cast+(protected_cast or []))
-                display=synopsis_preview(translation['text']) if field=='semanticDescription' else translation['text']
+                display=synopsis_preview(translation['text']) if field=='semanticDescription' else panel_title_preview(translation['text']) if field=='title' else translation['text']
                 if len(display.encode('utf-16-le'))//2>(255 if field=='title' else 1000):raise TranslationValidationError('field_limit')
                 if display!=translation['text']:
                     translation={**translation,'panelPreview':display}
-                    notes.append('The English synopsis exceeds the panel limit. Flow keeps the full translation and sends a sentence preview when the description is empty.')
+                    if field=='title':
+                        extras['titleDisplay']={'method':'panel-preview','fullTitle':translation['text'],'maxLength':255}
+                        notes.append('The panel shows a shortened title. The full English title is saved for review.')
+                    else:notes.append('The English synopsis exceeds the panel limit. Flow keeps the full translation and sends a sentence preview when the description is empty.')
+                if field=='title':
+                    extras['englishTitleSource']='machine-translation';extras['titleTranslationStatus']='machine-translated'
                 patch[field]=display;provenance[field]=proof;translated.add(field);untranslated.discard(field)
                 extras.setdefault('translations',{})[field]=translation
             except Exception as error:
@@ -2113,6 +2266,8 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
                         'translationStatus':data.get('titleTranslationStatus','not-declared') if field=='title' else 'not-declared',**proof}
                 if field=='title' and record['value'].casefold() in machine_titles:record['translationStatus']='matches-declared-machine'
                 if not any(item.get('field')==field and item.get('value')==record['value'] and item.get('provider')==record['provider'] for item in text_sources):text_sources.append(record)
+    if extras.get('titleTranslationStatus')=='kana-romanized':
+        text_sources.append({'field':'title','language':'en','value':patch['title'],'sourceField':'title','translationStatus':'kana-romanized',**provenance['title']})
     extras['textSources']=text_sources[:60]
     for field,translation in extras.get('translations',{}).items():
         text_sources.append({'field':field,'language':'en','value':translation['text'],'sourceField':field,'translationStatus':'machine-translated',
@@ -2770,11 +2925,22 @@ class Worker:
         # Slow optional catalogs must not consume the time needed to resolve
         # credited identities and translate an already fetched synopsis.
         provider_deadline = min(time.monotonic() + 135, overall_deadline - 65) if overall_deadline is not None else time.monotonic() + 135
-        for provider, lookup in [('libredmm', libredmm_metadata),('r18dev',lambda code:r18dev_metadata(code,lookup={'content_id':target['contentId']}) if repair else r18dev_metadata(code,identity=next((item for item in candidates if item['provider']=='libredmm'),None))),
+        lookups=[('libredmm', libredmm_metadata),('r18dev',lambda code:r18dev_metadata(code,lookup={'content_id':target['contentId']}) if repair else r18dev_metadata(code,identity=next((item for item in candidates if item['provider']=='libredmm'),None))),
                                  ('avdanyu',lambda code:avdanyu_metadata(code,content_identity=task.get('contentIdentity')) if scope==['avdanyu'] else avdanyu_metadata(code,identity=avdanyu_identity_candidate(code,candidates))),
                                  ('jav321',jav321_metadata),('javdatabase',lambda code:english_catalog_metadata(code,'javdatabase')),('javmost',lambda code:english_catalog_metadata(code,'javmost')),('avchecker',avchecker_metadata),
                                  ('javtrailers',lambda code:javtrailers_metadata(code,next((item for item in candidates if item['provider']=='libredmm'),None))),
-                                 ('javlibrary', javlibrary_metadata), ('javdb', lambda code:javdb_with_hints(code,[] if repair else task.get('providerHints',{}).get('javdb',[]))), ('javbus', javbus_metadata),('javguru',javguru_metadata)]:
+                                 ('javlibrary', javlibrary_metadata), ('javdb', lambda code:javdb_with_hints(code,[] if repair else task.get('providerHints',{}).get('javdb',[]))), ('javbus', javbus_metadata),('javguru',javguru_metadata)]
+        # These identifiers have dedicated catalogs. A partial match on the
+        # date or product number in an unrelated catalog is not evidence.
+        if scope is None:
+            requested=task['referenceCode'].upper()
+            if re.fullmatch(r'FC2-PPV-\d{5,10}',requested):
+                candidates=[]
+                lookups=[('fc2',fc2_metadata)]
+            elif re.fullmatch(r'(?:MUSUME-\d{6}-\d{2}|PACOPACOMAMA-\d{6}-\d{3})',requested):
+                candidates=[]
+                lookups=[('10musume' if requested.startswith('MUSUME-') else 'pacopacomama',studio_release_metadata)]
+        for provider, lookup in lookups:
             if scope is not None and not repair and provider not in scope:continue
             if provider=='avdanyu' and scope is None and avdanyu_identity_candidate(task['referenceCode'],candidates) is None:continue
             phase_budget = _metadata_deadline.set(provider_deadline)

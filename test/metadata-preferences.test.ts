@@ -121,6 +121,23 @@ test('metadata collection defaults to automatic verified sync and preserves exac
    assert.equal(task?.status,'approved');assert.equal(task?.next_retry_at,0);assert.equal(task?.attempts,1);
   }
  });
+ await t.test('watcher corrections need both proofs, never change reviewed records or refetch',async()=>{
+  const fix=await readFile(new URL('../migrations/0039_watcher_reference_correction.sql',import.meta.url),'utf8');
+  await db.prepare("INSERT INTO watchers(id,name,provider,category,panel_id,baseline,created_at) VALUES('audit','Fixture','missav','latest','panel',0,0)").run();
+  for(const [slug,heading,previous,version,expected] of [
+    ['c-3004','C-3004','','0','C-3004'],['musume-122526_01','MUSUME-122526_01','MUSUME-122526','0','MUSUME-122526-01'],
+    ['pacopacomama-122526_100','PACOPACOMAMA-122526_100','PACOPACOMAMA-122526','0','PACOPACOMAMA-122526-100'],
+    ['c-3006','C-3005','','0',''],['c-3007','C-3007','CUSTOM','0','CUSTOM'],['c-3008','C-3008','','2','']]){
+    await db.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,title,reference_code,watcher_id,quality,panel_id,status,stage,media_id,metadata_revision,metadata_version,available_at,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,'audit','highest','panel','completed','completed',?,1,?,0,0,0)`).bind(slug,slug,slug,slug,'https://missav.ai/'+slug,heading+' Example',previous,slug,Number(version)).run();
+    await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,created_at) VALUES(?,?,'lookup_failed',0)").bind(slug,slug).run();
+    await migration.unsafe(fix).simple();await migration.unsafe(fix).simple();
+    const saved=await db.prepare('SELECT reference_code,metadata_version,status,media_id FROM jobs WHERE id=?').bind(slug).first();
+    assert.deepEqual({...saved},{reference_code:expected,metadata_version:expected===previous?Number(version):1,status:expected===previous?'completed':'queued',media_id:slug});
+    assert.equal((await tasks(slug))?.status,'lookup_failed');
+  }
+  await db.prepare("UPDATE jobs SET status='completed' WHERE watcher_id='audit'").run();
+ });
  await t.test('workspace clear preserves the preference and factory reset restores automatic mode atomically',async()=>{
   await call('PUT',{autoFetchNew:true});
   await db.prepare("INSERT INTO flow_operator VALUES(1,'fixture','fixture-hash','fixture-salt')").run();

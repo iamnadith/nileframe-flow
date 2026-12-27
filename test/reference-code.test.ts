@@ -1,6 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {inferReferenceCode,normalizeReferenceCode,referenceCode} from '../src/lib/reference-code';
+import {sourceReferenceCode,catalogCode} from '../src/lib/reference-code';
+
+test('watcher and manual inference retain the complete distributor identifier',()=>{
+  for(const [slug,expected] of [['c-3005','C-3005'],['musume-122526_01','MUSUME-122526-01'],['pacopacomama-122526_100','PACOPACOMAMA-122526-100'],['roe-536-uncensored-leak','ROE-536']]){
+    assert.equal(sourceReferenceCode('https://missav.ai/en/'+slug),expected);
+    assert.equal(inferReferenceCode(slug+' Example'),expected);
+    assert.ok(catalogCode.test(expected));
+  }
+  for(const bad of ['musume-122526','pacopacomama-122526_1000','C-30045','C-3004 ABC-002'])assert.equal(inferReferenceCode(bad),'');
+  assert.equal(sourceReferenceCode('https://missav.ai/abc-123-xyz-456'),'');
+});
 
 test('reference inference recognizes release URLs and filenames without joining separate assets',()=>{
   assert.equal(inferReferenceCode('https://missav.ws/en/ssis-123/'),'SSIS-123');

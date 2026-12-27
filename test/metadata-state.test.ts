@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {metadataState,metadataLabel} from '../src/lib/metadata-state';
+test('source mismatch and absent title remain visible on synced records',()=>{
+  const row={reference_code:'EXAMPLE-001',source_url:'https://missav.ws/en/example-002-uncensored-leak',metadata_status:'synced'};
+  assert.equal(metadataState(row),'code_conflict');
+  assert.equal(metadataLabel(row),'Source shows EXAMPLE-002');
+  assert.equal(metadataLabel({...row,reference_code:'example-002',metadata_title:null}),'Title missing');
+});
 
 test('the list and filter reflect the latest request even with an older receipt',()=>{
   for(const metadata_status of ['synced','partial']){
