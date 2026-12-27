@@ -2457,7 +2457,7 @@ def checked_url(value, allow_loopback=False):
 
 CUSTOM_SOURCE_SITES = {
     'JOSPorn': {'hosts': {'josporn.club', 'www.josporn.club'}, 'root': 'https://josporn.club/',
-                'detail': re.compile(r'^/videos/[0-9]+/?$'), 'button': None, 'script_hosts': set(),
+                'detail': re.compile(r'^/videos/[0-9]+(?:-[a-z0-9-]+)?/?$'), 'button': None, 'script_hosts': set(),
                 'encodings': {'utf-8'}},
     'JoysPorn': {'hosts': {'joysporn.com', 'www.joysporn.com'}, 'root': 'https://joysporn.com/',
                  'detail': re.compile(r'^/view/[0-9]+/?$'), 'button': '#dlink',
@@ -2503,7 +2503,7 @@ def custom_source_url(provider, value, *, kind='detail'):
     elif kind == 'listing':
         valid = False
         if provider == 'JOSPorn':
-            valid = path == '/'
+            valid = bool(re.fullmatch(r'/(?:|[a-z][a-z0-9-]*(?:/page/[0-9]+)?|search)/?', path))
         elif provider == 'JoysPorn':
             valid = bool(re.fullmatch(r'/(?:|ilisting\.html|cat/[0-9]+(?:/page/[0-9]+)?|(?:latest|most-popular|top-rated)(?:/page/[0-9]+)?|search(?:/page/[0-9]+)?|page/[0-9]+)/?', path))
         elif provider == 'RexPorn':
@@ -2515,7 +2515,8 @@ def custom_source_url(provider, value, *, kind='detail'):
     elif kind == 'media':
         host = (parts.hostname or '').lower()
         allowed_media = ((host == 'vstor.top' or host.endswith('.vstor.top'))
-                         if provider in {'JoysPorn', 'RexPorn'} else host == 'www.fullporn.to' if provider == 'FullPorn' else False)
+                         if provider in {'JoysPorn', 'RexPorn'} else host == 'www.fullporn.to' if provider == 'FullPorn' else
+                         host in {'josporn.club','josporn.red','servisehost.com'} or host.endswith('.josporn.red') or host.endswith('.servisehost.com') if provider == 'JOSPorn' else False)
         if (parts.scheme != 'https' or parts.username or parts.password or parts.port not in (None, 443)
                 or parts.fragment or not allowed_media or not path.startswith('/')
                 or not re.search(r'\.mp4(?:/|$)', path, re.I)):
@@ -2549,6 +2550,42 @@ def _custom_is_challenge(title, html, has_content=False):
     return not has_content and bool(re.search(r'cf-chl-|challenge-platform|checking your browser', str(html), re.I))
 
 
+def _jos_rendered_html(address, *, cancel_check=None, deadline=None):
+    from bs4 import BeautifulSoup
+    if not custom_playwright_available():
+        raise ValueError('The standard browser runtime is required for JOSPorn')
+    from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
+    timeout = min(25000, max(1, int((deadline-time.monotonic())*1000))) if deadline else 25000
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, timeout=timeout)
+        try:
+            context = browser.new_context(accept_downloads=False)
+            page = context.new_page()
+            def route_request(route):
+                parts = urllib.parse.urlsplit(route.request.url)
+                if (parts.scheme == 'https' and parts.hostname in {'josporn.club','www.josporn.club','static.cloudflareinsights.com'}
+                        and route.request.resource_type not in {'image','media','font'}):
+                    route.continue_()
+                else:
+                    route.abort()
+            context.route('**/*', route_request)
+            response = page.goto(address, wait_until='domcontentloaded', timeout=timeout)
+            if response is None or not 200 <= response.status < 300:
+                raise ValueError('Provider rendered page was not available')
+            # Wait for the site's normal rendered navigation, as an ordinary
+            # browser does. No CAPTCHA interaction or fingerprint override.
+            try:
+                page.locator('#leftcategories a').first.wait_for(state='attached', timeout=timeout)
+            except BrowserTimeout:
+                raise ValueError('Provider page did not render its category navigation') from None
+            if _custom_cancelled(cancel_check, deadline):
+                raise StopWork()
+            custom_source_url('JOSPorn', page.url, kind='detail' if '/videos/' in urllib.parse.urlsplit(address).path else 'listing')
+            return BeautifulSoup(page.content(), 'html.parser')
+        finally:
+            browser.close()
+
+
 def _custom_fetch_html(provider, url, *, kind='listing', form=None, cancel_check=None, deadline=None):
     config = CUSTOM_SOURCE_SITES.get(provider)
     if not config:
@@ -2579,7 +2616,8 @@ def _custom_fetch_html(provider, url, *, kind='listing', form=None, cancel_check
         remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
         if remaining <= 0:
             raise StopWork()
-        soup = public_html(address, allowed_hosts=hosts, timeout=max(.2, remaining), form=form)
+        soup = (_jos_rendered_html(address, cancel_check=cancel_check, deadline=deadline) if provider == 'JOSPorn'
+                else public_html(address, allowed_hosts=hosts, timeout=max(.2, remaining), form=form))
         _CUSTOM_REQUEST_LAST[parts.hostname] = time.monotonic()
     if _custom_cancelled(cancel_check, deadline):
         raise StopWork()
@@ -2611,8 +2649,9 @@ def _custom_categories(provider, *, cancel_check=None, deadline=None):
     soup = _custom_fetch_html(provider, url, kind='listing', cancel_check=cancel_check, deadline=deadline)
     found = {}
     if provider == 'JOSPorn':
-        raise ValueError('Provider access challenge; automatic browsing is disabled')
-    if provider == 'JoysPorn':
+        anchors = soup.select('#leftcategories a[href]')
+        pattern = re.compile(r'^/([a-z][a-z0-9-]+)/?$')
+    elif provider == 'JoysPorn':
         anchors = soup.select('a[href]')
         pattern = re.compile(r'^/cat/([0-9]+)/?$')
     elif provider == 'RexPorn':
@@ -2650,6 +2689,8 @@ def _custom_base(provider, category, query, category_url=None):
             raise ValueError('A verified category URL is required')
         return custom_source_url(provider, category_url, kind='listing'), None
     if query:
+        if provider == 'JOSPorn':
+            return root + 'search/?text=' + urllib.parse.quote(query, safe=''), None
         if provider == 'JoysPorn':
             return root, {'story': query, 'do': 'search', 'subaction': 'search'}
         if provider == 'RexPorn':
@@ -2658,6 +2699,7 @@ def _custom_base(provider, category, query, category_url=None):
             return root + 'search/?q=' + urllib.parse.quote(query, safe=''), None
         raise ValueError('Search is unavailable for this source')
     feeds = {
+        'JOSPorn': {'feed:latest': root, 'feed:popular': root + 'most-popular-xxx/', 'feed:top-rated': root + 'top-rated-xxx/'},
         'JoysPorn': {'feed:latest': root, 'feed:popular': root + 'most-popular/', 'feed:top-rated': root + 'top-rated/'},
         'RexPorn': {'feed:latest': root, 'feed:popular': root + 'most-popular', 'feed:top-rated': root + 'top-rated'},
         'FullPorn': {'feed:latest': root, 'feed:popular': root + 'most-popular/', 'feed:top-rated': root + 'top-rated/'},
@@ -2671,6 +2713,9 @@ def _custom_page_url(provider, base, page):
     if page == 1:
         return base
     parts, path = _custom_path(base)
+    if provider == 'JOSPorn':
+        base_path = path.rstrip('/') or '/latest-updates-video'
+        return urllib.parse.urlunsplit((parts.scheme,parts.netloc,base_path+'/page/'+str(page)+'/',parts.query,''))
     if provider == 'JoysPorn':
         base_path = path.rstrip('/')
         if base_path == '':
@@ -2688,7 +2733,10 @@ def _custom_page_url(provider, base, page):
 
 
 def _custom_video_rows(provider, soup, base_url):
-    if provider == 'JoysPorn':
+    if provider == 'JOSPorn':
+        pattern = re.compile(r'^/videos/[0-9]+(?:-[a-z0-9-]+)?/?$')
+        image_hosts = {'josporn.club','www.josporn.club','josporn.red'}
+    elif provider == 'JoysPorn':
         pattern = re.compile(r'^/view/[0-9]+/?$')
         image_hosts = {'joysporn.com', 'www.joysporn.com', 'img.joysporn.com'}
     elif provider == 'RexPorn':
@@ -2759,7 +2807,7 @@ def _custom_has_next(provider, soup, base, page):
             _, path = _custom_path(absolute)
         except (TypeError, ValueError):
             continue
-        if provider == 'JoysPorn':
+        if provider in {'JoysPorn','JOSPorn'}:
             match = re.search(r'/page/([0-9]+)/?$', path)
         elif provider == 'RexPorn':
             match = re.search(r'/page-([0-9]+)\.html$', path)
@@ -2953,12 +3001,23 @@ def _custom_detail(provider, page_url, *, cancel_check=None, deadline=None):
     return _custom_fetch_html(provider, page_url, kind='detail', cancel_check=cancel_check, deadline=deadline)
 
 
+def _jos_quality_sources(soup, page_url):
+    sources = {}
+    for script in soup.select('script'):
+        for match in re.finditer(r'\[(\d{3,4})p\]\s*(https://[^"\'\s,]+?\.mp4(?:\?[^"\',\s]*)?)', script.get_text()):
+            try:
+                sources[match.group(1)] = custom_source_url('JOSPorn', match.group(2), kind='media')
+            except ValueError:
+                continue
+    return sources
+
+
 def custom_quality(provider, page_url, *, cancel_check=None, deadline=None, detail_soup=None):
     """Resolve truthful quality options without returning signed media URLs."""
     page_url = custom_source_url(provider, page_url, kind='detail')
-    if provider == 'FullPorn':
+    if provider in {'FullPorn','JOSPorn'}:
         soup = detail_soup or _custom_detail(provider, page_url, cancel_check=cancel_check, deadline=deadline)
-        sources = _full_quality_sources(provider, page_url, soup)
+        sources = _jos_quality_sources(soup,page_url) if provider == 'JOSPorn' else _full_quality_sources(provider, page_url, soup)
         options = sorted(sources, key=int, reverse=True)
         return {'status': 'available' if options else 'unavailable', 'options': options}
     if provider in {'JoysPorn', 'RexPorn'}:
@@ -2985,7 +3044,7 @@ def resolve_custom_media_source(provider, page_url, quality, *, cancel_check=Non
         custom_source_url(provider, source_url, kind='media')
         return {'url': source_url, 'quality': quality, 'referer': page_url, 'provider': provider}
     soup = _custom_detail(provider, page_url, cancel_check=cancel_check, deadline=deadline)
-    sources = _full_quality_sources(provider, page_url, soup)
+    sources = _jos_quality_sources(soup,page_url) if provider == 'JOSPorn' else _full_quality_sources(provider, page_url, soup)
     if not sources:
         raise ValueError('Provider detail page did not expose a direct MP4 source')
     available = sorted(sources, key=int)
@@ -3005,7 +3064,7 @@ def download_custom_media_source(provider, page_url, quality, folder, cancel, pr
     """Stream one validated public source to a private temporary file with cancellation."""
     resolved = resolve_custom_media_source(provider, page_url, quality, cancel_check=cancel.is_set, deadline=deadline)
     source_url = resolved['url']
-    if provider in {'JoysPorn', 'RexPorn'}:
+    if provider in {'JoysPorn', 'RexPorn','JOSPorn'}:
         custom_source_url(provider, source_url, kind='media')
     else:
         parts = urllib.parse.urlsplit(source_url)
@@ -3019,7 +3078,9 @@ def download_custom_media_source(provider, page_url, quality, folder, cancel, pr
         max_redirections = 3
         max_repeats = 3
         def redirect_request(self, req, fp, code, msg, headers, newurl):
-            if provider in {'JoysPorn', 'RexPorn'}:
+            if provider == 'JOSPorn':
+                custom_source_url(provider,newurl,kind='media')
+            elif provider in {'JoysPorn', 'RexPorn'}:
                 if not _is_vstor_url(newurl):
                     raise ValueError('Provider source redirected outside the media allowlist')
             else:

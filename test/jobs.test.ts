@@ -590,11 +590,10 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal(catalog.sites.find((site:{id:string})=>site.id==='JoysPorn')?.available,true);
     assert.equal(catalog.sites.find((site:{id:string})=>site.id==='FullPorn')?.qualityMode,'variants');
     assert.ok(catalog.sites.find((site:{id:string})=>site.id==='FullPorn')?.groups.some((group:{targets:{id:string}[]})=>group.targets.some(target=>target.id==='feed:top-rated')));
-    assert.equal(catalog.sites.find((site:{id:string})=>site.id==='JOSPorn')?.available,false);
+    assert.equal(catalog.sites.find((site:{id:string})=>site.id==='JOSPorn')?.available,true);
     assert.equal(catalog.sites.find((site:{id:string})=>site.id==='HQPorner')?.available,false);
-    await expect(await call('/browse/pages',{provider:'JOSPorn',category:'feed:latest',page:1}),503);
     await expect(await call('/browse/pages',{provider:'HQPorner',category:'feed:latest',page:1}),503);
-    await expect(await call('/watchers',{name:'Unavailable fixture',provider:'JOSPorn',category:'feed:latest',panelId:'panel'}),400);
+    await expect(await call('/watchers',{name:'JOS fixture',provider:'JOSPorn',category:'feed:latest',panelId:'panel'}),201);
     assert.equal(catalog.workerReady,false);
     await expect(await call('/browse/pages',value),409);
     await db.prepare("UPDATE accounts SET enabled=1,state='ready',repository_id='listing-fixture' WHERE id='account'").run();

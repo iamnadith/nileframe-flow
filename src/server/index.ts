@@ -202,7 +202,7 @@ app.get('/api/worker/work-state',async c=>{
   if(c.get('workerPurpose')==='browse'){
     const ready=await c.env.DB.prepare(`SELECT active_until AS "idleUntil",active_until>? OR EXISTS(
       SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?)) AS "hasWork",
-      EXISTS(SELECT 1 FROM source_pages WHERE provider IN ('JoysPorn','RexPorn') AND category='__quality__' AND attempts<3
+      EXISTS(SELECT 1 FROM source_pages WHERE (provider='JOSPorn' OR provider IN ('JoysPorn','RexPorn') AND category='__quality__') AND attempts<3
         AND (status='queued' OR status='running' AND lease_until<?)) AS "browserRequired"
       FROM browse_runtime WHERE id=1`)
       .bind(now(),now(),now()).first<{idleUntil:number;hasWork:boolean;browserRequired:boolean}>();

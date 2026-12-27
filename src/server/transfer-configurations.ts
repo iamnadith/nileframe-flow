@@ -6,7 +6,7 @@ import {sourceCatalog} from '../lib/source-catalog';
 import type {ContextEnv,Env} from './types';
 const input=z.object({name:z.string().trim().min(1).max(120),settings:z.object({
   siteMode:z.enum(['selected','ask']),sites:z.array(z.string()).max(20),
-  quality:z.enum(['ask','highest','2160','1080','720','480','360','lowest','provider-default']),
+  quality:z.enum(['ask','highest','2160','1080','720','480','360','240','lowest','provider-default']),
   panelIds:z.array(z.string().min(1).max(200)).min(1).max(50),
 }).superRefine((value,ctx)=>{
   if(value.siteMode==='selected'&&!value.sites.length)ctx.addIssue({code:'custom',message:'Select at least one site.',path:['sites']});

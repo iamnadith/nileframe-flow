@@ -1998,11 +1998,24 @@ class CustomSourceAdapterContract(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'not enabled'):
                     runner.resolve_custom_media_source(provider, page, 'provider-default')
 
+    def test_josporn_rendered_categories_slugged_videos_and_quality_sources(self):
+        fixture = self.soup('<div id="leftcategories"><a href="/amateur/">Amateur</a></div><div class="preview_screen"><a href="/videos/123-a-valid-title"><img alt="Fixture title" src="/poster.jpg"></a></div>')
+        with patch.object(runner, '_jos_rendered_html', return_value=fixture):
+            self.assertEqual(runner._custom_categories('JOSPorn')[0]['id'], 'category:amateur')
+            listing = runner.custom_browse_listing({'provider':'JOSPorn','category':'feed:latest','page':1,'offset':0})
+            self.assertEqual(len(listing['items']),1)
+            self.assertEqual(listing['items'][0]['title'],'Fixture title')
+        sources = runner._jos_quality_sources(self.soup('<script>var files="[360p] https://cdn8.servisehost.com/a.mp4,[720p] https://evil.example/no.mp4"</script>'), 'https://josporn.club/videos/123-a-valid-title')
+        self.assertEqual(list(sources), ['360'])
+        self.assertEqual(runner._custom_page_url('JOSPorn','https://josporn.club/',2),'https://josporn.club/latest-updates-video/page/2/')
+        with self.assertRaises(ValueError):
+            runner.custom_source_url('JOSPorn','https://josporn.club/videos/../admin',kind='detail')
+
     def test_josporn_challenge_fails_closed(self):
         challenge = self.soup('<title>Just a moment...</title><p>Checking your browser</p>')
-        with patch.object(runner, 'public_html', return_value=challenge), self.assertRaisesRegex(ValueError, 'challenge'):
+        with patch.object(runner, '_jos_rendered_html', return_value=challenge), self.assertRaisesRegex(ValueError, 'challenge'):
             runner._custom_categories('JOSPorn')
-        with patch.object(runner, '_custom_detail', side_effect=AssertionError('detail must not be attempted')):
+        with patch.object(runner, '_jos_rendered_html', return_value=challenge):
             with self.assertRaises(ValueError):
                 runner.custom_browse_listing({'provider': 'JOSPorn', 'category': 'feed:latest', 'page': 1, 'offset': 0})
 

@@ -933,11 +933,10 @@ export const sourceCatalog:SourceSite[] = [
     "id": "JOSPorn",
     "name": "JOSPorn",
     "type": "other",
-    "available": false,
-    "availabilityReason": "JOSPorn browsing, downloads and watchers are not enabled in Flow. Its adapter is incomplete; an earlier direct request received a challenge page. This is a saved integration status, not a live site check.",
-    "dynamicCategories": false,
-    "qualityMode": "none",
-    "watchable": false,
+    "available": true,
+    "dynamicCategories": true,
+    "qualityMode": "variants",
+    "watchable": true,
     "groups": [
       {
         "id": "feeds",

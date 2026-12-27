@@ -76,8 +76,8 @@ jobs:
             sudo apt-get install -y -qq ffmpeg
           fi
           python -m pip install 'uav-downloader @ git+https://github.com/Alos21750/UAV-Downloader.git@8d3fdda8da310d0dc597991a0bb6b93961d2f7c7'
-      - name: Install browser runtime for confirmed source work
-        if: steps.probe.outputs.browser_required == 'true'
+      - name: Install browser runtime for reusable workers
+        if: steps.probe.outputs.browser_required == 'true' || steps.probe.outputs.has_work == 'true'
         run: |
           python -m pip install --disable-pip-version-check 'playwright==1.66.1'
           python -m playwright install --with-deps chromium
