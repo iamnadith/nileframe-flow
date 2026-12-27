@@ -2516,7 +2516,7 @@ def custom_source_url(provider, value, *, kind='detail'):
     elif kind == 'media':
         host = (parts.hostname or '').lower()
         allowed_media = ((host == 'vstor.top' or host.endswith('.vstor.top'))
-                         if provider in {'JoysPorn', 'RexPorn'} else host == 'www.fullporn.to' if provider == 'FullPorn' else
+                         if provider in {'JoysPorn', 'RexPorn'} else host == 'www.fullporn.to' or host.endswith('.fpvcdn.com') if provider == 'FullPorn' else
                          host in {'josporn.club','josporn.red','servisehost.com'} or host.endswith('.josporn.red') or host.endswith('.servisehost.com') if provider == 'JOSPorn' else False)
         if (parts.scheme != 'https' or parts.username or parts.password or parts.port not in (None, 443)
                 or parts.fragment or not allowed_media or not path.startswith('/')
@@ -2890,7 +2890,7 @@ def _playwright_provider_default(provider, page_url, *, cancel_check=None, deadl
         timeout = min(timeout, max(1, int((deadline - time.monotonic()) * 1000)))
     direct = []
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, timeout=timeout)
+        browser = playwright.chromium.launch(headless=True, channel='chromium', timeout=timeout)
         try:
             context = browser.new_context(accept_downloads=False)
 
@@ -2916,8 +2916,10 @@ def _playwright_provider_default(provider, page_url, *, cancel_check=None, deadl
             context.route('**/*', filter_request)
             page = context.new_page()
             response = page.goto(page_url, wait_until='domcontentloaded', timeout=timeout)
-            if response is None or not 200 <= response.status < 300:
+            if response is None:
                 raise ValueError('Provider detail page was not available')
+            if not 200 <= response.status < 300:
+                raise urllib.error.HTTPError(page_url,response.status,'Provider page request failed',{},None)
             try:
                 page.locator(config['button']).first.wait_for(state='visible', timeout=timeout)
             except Exception:
@@ -3008,49 +3010,34 @@ def _custom_detail(provider, page_url, *, cancel_check=None, deadline=None):
 
 def _custom_metadata_detail(provider, page_url, *, deadline=None):
     soup = _custom_detail(provider, page_url, deadline=deadline)
-    # Some providers render credited labels with their ordinary page scripts.
-    # Read the rendered labels instead of persisting their encoded placeholders
-    # or guessing names from a URL. Restrict navigation to the same source.
-    pending = [node.get_text(' ', strip=True) for node in soup.select('#info_v .rtt')]
-    if not pending:
+    labels = soup.select('#info_v .rtt')
+    if not labels:
         return soup
-    if not custom_playwright_available():
-        raise ValueError('Provider default download is not enabled on this runner')
-    from bs4 import BeautifulSoup
-    from playwright.sync_api import sync_playwright
-    config = CUSTOM_SOURCE_SITES[provider]
-    timeout = 12000 if deadline is None else min(12000, max(1, int((deadline-time.monotonic())*1000)))
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, timeout=timeout)
-        try:
-            context = browser.new_context()
-            def route(request):
-                parts = urllib.parse.urlsplit(request.request.url)
-                if (parts.scheme == 'https' and parts.hostname in config['hosts'] | config['script_hosts']
-                        and parts.port in (None,443) and not parts.username and not parts.password
-                        and request.request.resource_type not in {'media','image','font'}):
-                    request.continue_()
-                else:
-                    request.abort()
-            context.route('**/*', route)
-            page = context.new_page()
-            response = page.goto(page_url, wait_until='domcontentloaded', timeout=timeout)
-            if response is None or not 200 <= response.status < 300:
-                raise ValueError('Provider detail page was not available')
-            page.wait_for_function("() => { const rows=[...document.querySelectorAll('#info_v .rtt')]; return rows.length>0 && rows.every(row=>getComputedStyle(row).fontFamily==='Tahoma_ROT13'); }", timeout=timeout)
-            fonts = page.locator('#info_v .rtt').evaluate_all('(rows)=>rows.map(row=>getComputedStyle(row).fontFamily)')
-            custom_source_url(provider,page.url,kind='detail')
-            if page.url.rstrip('/') != page_url.rstrip('/'):
-                raise ValueError('Provider metadata page changed identity')
-            rendered = BeautifulSoup(page.content(),'html.parser')
-            labels = rendered.select('#info_v .rtt')
-            if len(labels)!=len(fonts): raise ValueError('Provider metadata labels changed')
-            for label,font in zip(labels,fonts):
-                for part in list(label.find_all(string=True)):
-                    part.replace_with(custom_display_text(str(part),font))
-            return rendered
-        finally:
-            browser.close()
+    # The public source displays these labels through an explicitly named
+    # font. Verify its linked CSS, rather than fetching the same detail page
+    # again in a browser or guessing names from source URL slugs.
+    styles = [node.get_text() for node in soup.select('style')]
+    hosts = CUSTOM_SOURCE_SITES[provider]['hosts']
+    for node in soup.select('link[rel="stylesheet"][href]')[:8]:
+        address = urllib.parse.urljoin(page_url,node.get('href',''))
+        parts = urllib.parse.urlsplit(address)
+        if (parts.scheme!='https' or parts.hostname not in hosts or parts.port not in (None,443)
+                or parts.username or parts.password or parts.fragment or not parts.path.endswith('.css')):
+            continue
+        timeout=8 if deadline is None else min(8,deadline-time.monotonic())
+        if timeout<=0: raise StopWork()
+        styles.append(str(public_html(address,allowed_hosts=hosts,timeout=timeout)))
+        if any(custom_display_font(css) for css in styles): break
+    if not any(custom_display_font(css) for css in styles):
+        raise ValueError('Provider metadata display font could not be verified')
+    for label in labels:
+        for part in list(label.find_all(string=True)):
+            part.replace_with(custom_display_text(str(part),'Tahoma_ROT13'))
+    return soup
+
+
+def custom_display_font(css):
+    return bool(re.search(r'(?:^|[},])\s*\.rtt(?:\s+a)?(?:\s*,\s*\.rtt(?:\s+a)?)*\s*\{[^{}]*font-family\s*:\s*[\"\']?Tahoma_ROT13[\"\']?\s*[;}]',css,re.I))
 
 
 def custom_display_text(value,font):
@@ -3196,6 +3183,9 @@ def custom_download_failure(error):
         'Provider response was not a video stream': 'source_not_video',
         'Provider video transfer ended before completion': 'download_incomplete',
     }
+    if isinstance(error,http.client.IncompleteRead): return 'download_incomplete'
+    if isinstance(error,ConnectionError): return 'source_connection_failed'
+    if isinstance(error,OSError) and error.errno==28: return 'source_storage_insufficient'
     if isinstance(error, urllib.error.HTTPError):
         return 'source_http_' + str(error.code) if error.code in {403,404,410,429,500,502,503,504} else 'source_http_failed'
     if type(error).__name__ in {'TimeoutError','TimeoutExpired'}:
@@ -3212,12 +3202,7 @@ def download_custom_media_source(provider, page_url, quality, folder, cancel, pr
     resolved = resolve_custom_media_source(provider, page_url, quality, cancel_check=cancel.is_set, deadline=deadline)
     source_url = resolved['url']
     if on_resolved is not None: on_resolved()
-    if provider in {'JoysPorn', 'RexPorn','JOSPorn'}:
-        custom_source_url(provider, source_url, kind='media')
-    else:
-        parts = urllib.parse.urlsplit(source_url)
-        if parts.scheme != 'https' or parts.hostname != 'www.fullporn.to' or parts.port not in (None, 443) or parts.username or parts.password or parts.fragment:
-            raise ValueError('Provider media URL is outside the source allowlist')
+    custom_source_url(provider,source_url,kind='media')
     request = urllib.request.Request(source_url, headers={
         'User-Agent': 'NileframeFlow/0.1 (public video transfer)', 'Referer': resolved['referer'],
     })
@@ -3226,15 +3211,7 @@ def download_custom_media_source(provider, page_url, quality, folder, cancel, pr
         max_redirections = 3
         max_repeats = 3
         def redirect_request(self, req, fp, code, msg, headers, newurl):
-            if provider == 'JOSPorn':
-                custom_source_url(provider,newurl,kind='media')
-            elif provider in {'JoysPorn', 'RexPorn'}:
-                if not _is_vstor_url(newurl):
-                    raise ValueError('Provider source redirected outside the media allowlist')
-            else:
-                parts = urllib.parse.urlsplit(newurl)
-                if parts.scheme != 'https' or parts.hostname != 'www.fullporn.to' or parts.port not in (None, 443) or parts.username or parts.password or parts.fragment:
-                    raise ValueError('Provider source redirected outside the media allowlist')
+            custom_source_url(provider,newurl,kind='media')
             return super().redirect_request(req, fp, code, msg, headers, newurl)
 
     folder = Path(folder)
@@ -3247,12 +3224,7 @@ def download_custom_media_source(provider, page_url, quality, folder, cancel, pr
     try:
         with urllib.request.build_opener(StrictSourceRedirect()).open(request, timeout=timeout) as response:
             final_url = response.geturl()
-            if provider in {'JoysPorn', 'RexPorn'} and not _is_vstor_url(final_url):
-                raise ValueError('Provider source redirected outside the media allowlist')
-            if provider == 'FullPorn':
-                parts = urllib.parse.urlsplit(final_url)
-                if parts.scheme != 'https' or parts.hostname != 'www.fullporn.to' or parts.port not in (None, 443) or parts.username or parts.password or parts.fragment:
-                    raise ValueError('Provider source redirected outside the media allowlist')
+            custom_source_url(provider,final_url,kind='media')
             content_type = (response.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
             if content_type not in {'video/mp4', 'application/octet-stream'}:
                 raise ValueError('Provider response was not a video stream')
@@ -3612,7 +3584,11 @@ class Worker:
                 if isinstance(error, RemoteError):
                     raise
                 reason = custom_download_failure(error)
-                raise RemoteError(502, reason, 'The selected source could not be resolved or downloaded.',
+                exception_type=type(error).__name__
+                if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}',exception_type): exception_type='Exception'
+                print('Flow source failure provider='+provider+' operation='+operation[0]+' code='+reason+' exception='+exception_type,file=sys.stderr,flush=True)
+                status=403 if reason in {'source_http_403','source_access_challenge'} else 404 if reason=='source_http_404' else 410 if reason=='source_http_410' else 409 if reason in {'source_quality_unavailable','source_browser_missing'} else 502
+                raise RemoteError(status, reason, 'The selected source could not be resolved or downloaded.',
                                   operation=operation[0]) from None
         else:
             from uav_downloader.web.queue import run_download, validate_job
@@ -3771,7 +3747,7 @@ class Worker:
             safe_code=code if code in {'dashboard_authorization_required','panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete','source_settings_invalid','source_resolution_failed','source_download_failed','source_browser_missing','source_page_unavailable','source_access_challenge','source_control_missing','source_link_missing','source_storage_insufficient','source_not_video','source_timeout','source_connection_failed','source_quality_unavailable','source_http_403','source_http_404','source_http_410','source_http_429','source_http_500','source_http_502','source_http_503','source_http_504','source_http_failed','unsafe_download_destination'} else 'request_failed'
             asset=job['asset_id'] if re.fullmatch(r'[0-9a-fA-F-]{36}',str(job.get('asset_id') or '')) else 'unknown'
             stage=job.get('stage') if job.get('stage') in STAGES else 'unknown'
-            operation=error.operation if error.operation in {'claim_transfer','sync_metadata','checkpoint','destination','heartbeat','release','panel_upload_status','panel_create_upload','panel_upload_part_grant','panel_complete_upload','panel_registration','validate_source','resolve_source'} else 'transfer'
+            operation=error.operation if error.operation in {'claim_transfer','sync_metadata','checkpoint','destination','heartbeat','release','panel_upload_status','panel_create_upload','panel_upload_part_grant','panel_complete_upload','panel_registration','validate_source','resolve_source','download_source'} else 'transfer'
             print('Flow transfer '+outcome+' asset='+asset+' stage='+stage+' operation='+operation+' code='+safe_code+' HTTP '+str(error.status),file=sys.stderr,flush=True)
             if dashboard_blocked:print('Reconnect Nileframe Dashboard in Flow Connections to resume synchronization. Existing uploaded media is retained.',file=sys.stderr,flush=True)
             elif blocked:print('Approve Flow on the destination Media Panel before retrying this transfer.',file=sys.stderr,flush=True)

@@ -8,6 +8,7 @@ import {now} from './security';
 import type {Env} from './types';
 import {capacityProtocol,knownWorkerRepositories} from './github-capacity';
 const workflowPath='.github/workflows/flow-worker.yml';
+export const workerScriptPath='workers/flow-worker.py';
 export function workerWorkflow(env:Env,account:Account){
   const budget=account.runner_slots??5;
   if(!Number.isInteger(budget)||budget<0||budget>5)throw new HTTPException(409,{message:'Invalid worker admission budget.'});
@@ -65,7 +66,7 @@ jobs:
           python-version: '3.12'
       - name: Check for due work
         id: probe
-        run: python flow-worker.py --probe
+        run: python ${workerScriptPath} --probe
       - name: Install worker runtime
         # The probe uses only Python's standard library and OIDC. Idle runs
         # exit before installing the downloader and its large dependencies.
@@ -84,7 +85,7 @@ jobs:
           echo 'FLOW_CUSTOM_PLAYWRIGHT_ENABLED=1' >> "$GITHUB_ENV"
       - name: Run finite worker
         if: steps.probe.outputs.has_work == 'true'
-        run: python flow-worker.py > /dev/null
+        run: python ${workerScriptPath} > /dev/null
 `;
 }
 // Include the actual workflow scheduling protocol, not only the Python worker.
@@ -122,17 +123,31 @@ async function publish(env:Env,account:Account,key:string){
   await assertWorkerEnrollment(env,account,initialHead.object.sha);
   const previous=await remote<{state:string}>('/repos/'+repository+'/actions/workflows/flow-worker.yml','GET',undefined,true);
   if(previous?.state==='active')await remote('/repos/'+repository+'/actions/workflows/flow-worker.yml/disable','PUT');
-  const files:Record<string,string>={'nileframe-flow-worker.json':JSON.stringify({project:'nileframe-flow',version:1,flowOrigin:env.PUBLIC_ORIGIN,accountId:account.id},null,2),[workflowPath]:workerWorkflow(env,account),'flow-worker.py':workerSource};
+  const files:Record<string,string>={'nileframe-flow-worker.json':JSON.stringify({project:'nileframe-flow',version:1,flowOrigin:env.PUBLIC_ORIGIN,accountId:account.id},null,2),[workflowPath]:workerWorkflow(env,account)};
+  const decode=(file:GitHubContent)=>new TextDecoder().decode(Uint8Array.from(atob(file.content.replaceAll('\n','')),c=>c.charCodeAt(0)));
+  async function verifyCanonicalScript(ref:string){
+    const script=await remote<GitHubContent>('/repos/'+repository+'/contents/'+workerScriptPath+'?ref='+ref,'GET',undefined,true);
+    if(!script||decode(script)!==workerSource)
+      throw new HTTPException(409,{message:'The synced Flow source differs from this deployment. Deploy the matching Flow release before dispatching; no worker code was overwritten.'});
+  }
   for(let attempt=0;attempt<3;attempt++){
     const ref=await remote<{object:{sha:string}}>('/repos/'+repository+'/git/ref/heads/'+account.branch);
     await assertWorkerEnrollment(env,account,ref.object.sha);
+    await verifyCanonicalScript(ref.object.sha);
     const commit=await remote<{tree:{sha:string}}>('/repos/'+repository+'/git/commits/'+ref.object.sha);
     const existingWorkflows=await listWorkflowFiles(page=>remote<{path:string;type:string}[]>(
       '/repos/'+repository+'/contents/.github/workflows?ref='+encodeURIComponent(ref.object.sha)+'&per_page=100&page='+page,'GET',undefined,true));
     const removals=extraWorkflowPaths(existingWorkflows);
+    const legacy=await remote<GitHubContent>('/repos/'+repository+'/contents/flow-worker.py?ref='+ref.object.sha,'GET',undefined,true);
+    if(legacy&&decode(legacy)!==workerSource){
+      const prior=account.workflow_sha?await remote<GitHubContent>('/repos/'+repository+'/contents/flow-worker.py?ref='+account.workflow_sha,'GET',undefined,true):null;
+      if(!prior||decode(prior)!==decode(legacy))
+        throw new HTTPException(409,{message:'The legacy root worker script changed outside its verified pin. No script was removed.'});
+    }
     const tree=await remote<{sha:string}>('/repos/'+repository+'/git/trees','POST',{base_tree:commit.tree.sha,tree:[
       ...Object.entries(files).map(([path,content])=>({path,mode:'100644',type:'blob',content})),
       ...removals.map(entry=>({path:entry.path,mode:'100644',type:'blob',sha:null})),
+      ...(legacy?[{path:'flow-worker.py',mode:'100644',type:'blob',sha:null}]:[]),
     ]});
     if(tree.sha===commit.tree.sha)break;
     const next=await remote<{sha:string}>('/repos/'+repository+'/git/commits','POST',{message:'Sync Nileframe Flow worker',tree:tree.sha,parents:[ref.object.sha]});
@@ -150,6 +165,9 @@ async function publish(env:Env,account:Account,key:string){
   if(!workflow)throw new HTTPException(409,{message:'Waiting for GitHub to index the workflow. Retry sync shortly.'});
   if(workflow.state==='active')await remote('/repos/'+repository+'/actions/workflows/flow-worker.yml/disable','PUT');
   const pinned=await remote<{object:{sha:string}}>('/repos/'+repository+'/git/ref/heads/'+account.branch);
+  await verifyCanonicalScript(pinned.object.sha);
+  if(await remote('/repos/'+repository+'/contents/flow-worker.py?ref='+pinned.object.sha,'GET',undefined,true))
+    throw new HTTPException(502,{message:'The duplicate root worker script remains. Dispatch is paused until cleanup verifies.'});
   for(const [path,content] of Object.entries(files)){
     const verified=await remote<GitHubContent>('/repos/'+repository+'/contents/'+path+'?ref='+pinned.object.sha);
     const decoded=new TextDecoder().decode(Uint8Array.from(atob(verified.content.replaceAll('\n','')),c=>c.charCodeAt(0)));

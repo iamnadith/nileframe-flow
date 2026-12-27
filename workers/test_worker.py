@@ -1830,6 +1830,24 @@ class CustomSourceAdapterContract(unittest.TestCase):
         self.assertEqual(runner.custom_display_text('Yhzv Enl','Tahoma'),'Yhzv Enl')
         self.assertEqual(runner.custom_display_text('Person One','Tahoma'),'Person One')
 
+    def test_source_credits_verify_public_css_without_another_browser_request(self):
+        soup=self.soup('''<link rel="stylesheet" href="https://evil.example/trap.css">
+          <link rel="stylesheet" href="/css/source.css"><h1>Source title</h1>
+          <div id="info_v"><span class="rtt"><a href="/pornstar/Luxmi-Raxy">Yhzv Enl</a></span></div>''')
+        css=self.soup('.rtt, .rtt a {font-family: Tahoma_ROT13;}')
+        with patch.object(runner,'_custom_detail',return_value=soup),patch.object(runner,'public_html',return_value=css) as request,patch.object(runner,'custom_playwright_available',return_value=False):
+            value=runner.custom_source_metadata('RexPorn','https://rexporn.pro/watch/123')
+        self.assertEqual(value['patch']['performers'],['Lumi Ray'])
+        self.assertEqual(request.call_args.args[0],'https://rexporn.pro/css/source.css')
+        self.assertEqual(request.call_count,1)
+
+    def test_unknown_display_font_never_saves_encoded_credit_labels(self):
+        soup=self.soup('<h1>Source title</h1><div id="info_v"><span class="rtt">Yhzv Enl</span></div>')
+        with patch.object(runner,'_custom_detail',return_value=soup),self.assertRaisesRegex(ValueError,'font could not be verified'):
+            runner.custom_source_metadata('RexPorn','https://rexporn.pro/watch/123')
+        for css in ['.other {font-family:Tahoma_ROT13;}', '.rtt {font-family:Tahoma;}', '.rtt {background:url(Tahoma_ROT13);}']:
+            self.assertFalse(runner.custom_display_font(css))
+
     def test_source_metadata_uses_credited_detail_cast_not_recommended_videos(self):
         soup=self.soup('''<h1>Actual video title</h1><div class="block-details">
           <span class="description">An independent synopsis.</span>
@@ -1878,6 +1896,7 @@ class CustomSourceAdapterContract(unittest.TestCase):
             with patch.object(runner,'download_custom_media_source',side_effect=stream_failure),self.assertRaises(runner.RemoteError) as caught:
                 worker.download(job,Path(root),threading.Event())
             self.assertEqual(caught.exception.code,'source_http_403')
+            self.assertEqual(caught.exception.status,403)
             self.assertEqual(caught.exception.operation,'download_source')
             self.assertNotIn('secret',str(caught.exception))
 
@@ -1901,6 +1920,10 @@ class CustomSourceAdapterContract(unittest.TestCase):
                     'https://vstor.top/%252e%252e/file.mp4', 'https://vstor.top/file.m3u8'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 runner.custom_source_url('JoysPorn', bad, kind='media')
+        self.assertEqual(runner.custom_source_url('FullPorn','https://d305369.fpvcdn.com/source.mp4?signature=fixture',kind='media'),
+                         'https://d305369.fpvcdn.com/source.mp4?signature=fixture')
+        for bad in ['https://fpvcdn.com.evil.test/source.mp4','https://evilfpvcdn.com/source.mp4','http://d1.fpvcdn.com/source.mp4','https://user@d1.fpvcdn.com/source.mp4']:
+            with self.assertRaises(ValueError):runner.custom_source_url('FullPorn',bad,kind='media')
 
     def test_targets_and_pagination_use_exact_provider_routes(self):
         expected = {
@@ -2101,7 +2124,7 @@ class CustomSourceAdapterContract(unittest.TestCase):
                 self.parts = [b'abc', b'def', b'']
             def __enter__(self): return self
             def __exit__(self, *_args): return False
-            def geturl(self): return 'https://www.fullporn.to/media/video.mp4'
+            def geturl(self): return 'https://d305369.fpvcdn.com/media/video.mp4'
             def read1(self, _size): return self.parts.pop(0)
             def read(self, size=-1): return self.read1(size)
         class Opener:

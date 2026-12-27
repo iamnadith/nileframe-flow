@@ -75,6 +75,9 @@ test('Reusable workers install Chromium only after a probe confirms due work',()
   assert.match(source,/FLOW_CUSTOM_PLAYWRIGHT_ENABLED=1/);
   assert.ok(source.indexOf('Install browser runtime for reusable workers')<source.indexOf('Run finite worker'));
   assert.equal((source.match(/Install browser runtime for reusable workers/g)||[]).length,1);
+  assert.match(source,/python workers\/flow-worker\.py --probe/);
+  assert.match(source,/python workers\/flow-worker\.py > \/dev\/null/);
+  assert.doesNotMatch(source,/python flow-worker\.py/);
 });
 test('dispatch IDs and purpose changes cannot create another group for an occupied slot',()=>{
   assert.equal(admission('workflow_dispatch','2','transfer'),admission('workflow_dispatch','2','browse'));

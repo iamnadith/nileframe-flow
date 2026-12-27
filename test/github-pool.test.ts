@@ -36,6 +36,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   const runs:FixtureRun[]=[],workflowEvents:string[]=[],repositoryLifecycle:string[]=[];
   const repositoryNames:Record<number,string>={1:'worker',2:'worker'},disabled=new Set<number>();
   let cancellations=0,delayedCancellation=false,previousMarkerMismatch=false,extraWorkflows:string[]=[],forkNeedsSync=false;
+  const legacyRoots=new Set<number>();let wrongCanonical=false,editedLegacy=false;
   let posts=0,rejectDispatch=false,rejectAccountDispatch=0,uncertainDispatch=false,mismatchedLookup=false,failedLookup=false,runLookups=0,failedAccount=0,failedStatus=401,provisions=0;
   let beforeSource:(()=>Promise<void>)|undefined;
   globalThis.fetch=async(input,options)=>{
@@ -55,9 +56,11 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     const account=Number(path[1]);
     const repositoryId=url.pathname.startsWith('/repos/sample-1/previous/')?3:account;
     if(path[2].startsWith('/contents/')){
-      const file=path[2].slice('/contents/'.length),content=file==='nileframe-flow-worker.json'
+      const file=path[2].slice('/contents/'.length);
+      if(file==='flow-worker.py'&&!legacyRoots.has(repositoryId))return Response.json({},{status:404});
+      const content=file==='nileframe-flow-worker.json'
         ?JSON.stringify({project:'nileframe-flow',version:1,flowOrigin:env.PUBLIC_ORIGIN,accountId:repositoryId===3&&previousMarkerMismatch?'unrelated':String(account)},null,2)
-        :file==='flow-worker.py'?workerSource:workerWorkflow(env,(await db.prepare('SELECT * FROM accounts WHERE id=?').bind(String(account)).first<Account>())!);
+        :file==='workers/flow-worker.py'?(wrongCanonical?'different upstream code':workerSource):file==='flow-worker.py'?(editedLegacy&&url.searchParams.get('ref')!=='old-pin'?'authored root script':workerSource):workerWorkflow(env,(await db.prepare('SELECT * FROM accounts WHERE id=?').bind(String(account)).first<Account>())!);
       if(file==='.github/workflows')return Response.json([{path:'.github/workflows/flow-worker.yml',type:'file'},...extraWorkflows.map(path=>({path,type:'file'}))]);
       return Response.json({content:Buffer.from(content).toString('base64')});
     }
@@ -66,6 +69,8 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     if(path[2]==='/git/trees'){
       provisions++;workflowEvents.push('publish:'+account);repositoryLifecycle.push('publish:'+account);
       const body=options?.body?JSON.parse(String(options.body)) as {tree?:{path:string;sha:string|null}[]}:null;
+      if(body?.tree?.some(entry=>entry.path==='flow-worker.py'&&entry.sha===null))legacyRoots.delete(repositoryId);
+      assert.ok(!body?.tree?.some(entry=>entry.path==='workers/flow-worker.py'),'Provisioning must never rewrite canonical worker code.');
       if(body?.tree)extraWorkflows=extraWorkflows.filter(path=>!body.tree?.some(entry=>entry.path===path&&entry.sha===null));
       return Response.json({sha:'tree'});
     }
@@ -106,6 +111,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.example.test','subject','Sample','unused',?)").bind(now()+3600).run();
   await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Sample','https://panel.example.test','installation','admin')").run();
   async function reset(){
+    legacyRoots.clear();legacyRoots.add(1);legacyRoots.add(2);legacyRoots.add(3);wrongCanonical=false;editedLegacy=false;
     disabled.clear();repositoryNames[1]='worker';repositoryNames[2]='worker';cancellations=0;delayedCancellation=false;previousMarkerMismatch=false;extraWorkflows=[];forkNeedsSync=false;
     runs.splice(0);workflowEvents.splice(0);repositoryLifecycle.splice(0);posts=0;rejectDispatch=false;rejectAccountDispatch=0;uncertainDispatch=false;mismatchedLookup=false;failedLookup=false;runLookups=0;failedAccount=0;failedStatus=401;provisions=0;beforeSource=undefined;
     await db.prepare('DELETE FROM source_pages').run();await db.prepare('DELETE FROM metadata_tasks').run();
@@ -843,7 +849,23 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.equal(posts,1);
     assert.deepEqual(repositoryLifecycle,['full-repository-sync:1','publish:1','dispatch:1']);
     assert.equal(forkNeedsSync,false,'The fixture merge-upstream operation represents a complete repository sync.');
+    assert.equal(legacyRoots.has(1),false,'The duplicate script is removed from the enrolled fork.');
     assert.equal(await db.prepare("SELECT state FROM accounts WHERE id='1'").first('state'),'ready');
+  });
+  await t.test('canonical source mismatch stops provisioning instead of rewriting the fork code',async()=>{
+    await reset();wrongCanonical=true;
+    const account=await db.prepare("SELECT * FROM accounts WHERE id='1'").first<Account>();assert.ok(account);
+    await assert.rejects(()=>provision(env,account),/synced Flow source differs/);
+    assert.equal(provisions,0);assert.equal(legacyRoots.has(1),true);
+  });
+  await t.test('an edited root worker is not deleted without matching its previous verified pin',async()=>{
+    await reset();editedLegacy=true;
+    const account=await db.prepare("SELECT * FROM accounts WHERE id='1'").first<Account>();assert.ok(account);
+    // Current root differs from the script recorded at the old verified pin.
+    account.workflow_sha='old-pin';
+    await db.prepare("UPDATE accounts SET workflow_sha='old-pin' WHERE id='1'").run();
+    await assert.rejects(()=>provision(env,account),/legacy root worker script changed/);
+    assert.equal(provisions,0);assert.equal(legacyRoots.has(1),true);
   });
   await t.test('an unrelated previous repository enrollment is never disabled and current activation fails closed',async()=>{
     await reset();previousMarkerMismatch=true;await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
