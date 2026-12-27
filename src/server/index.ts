@@ -22,6 +22,7 @@ import {panelGroupRoutes} from './panel-groups';
 import {metadataRetryLimit} from './metadata-policy';
 import {metadataPreferenceRoutes} from './metadata-preferences';
 import {sourceCatalog} from '../lib/source-catalog';
+import {desiredWorkerVersion} from './github-provisioning';
 export {maintain} from './maintenance';
 
 const app=new Hono<ContextEnv>();
@@ -64,7 +65,7 @@ app.use('/api/*',async(c,next)=>{
 app.route('/api',operator);
 app.get('/api/health',async c=>{
   await c.env.DB.prepare('SELECT 1 AS ready').first();
-  return c.json({name:'Nileframe Flow',version:1,release:'pg-client-pool-title-reference',status:'ok',database:'ready'});
+  return c.json({name:'Nileframe Flow',version:1,release:'source-page-metadata-v1',status:'ok',database:'ready',workerVersion:desiredWorkerVersion(c.env)});
 });
 app.route('/api/github',githubRoutes);
 app.route('/api',browseRoutes);

@@ -6,6 +6,7 @@ import { connect, database } from '../src/server/database';
 import { app } from '../src/server/index';
 import { digest, now, seal } from '../src/server/security';
 import type { Env } from '../src/server/types';
+import {desiredWorkerVersion} from '../src/server/github-provisioning';
 
 test('durable queue, authorization and recovery with isolated PostgreSQL sample data',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to a disposable PostgreSQL database.');
@@ -35,6 +36,10 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
   const call=(path:string,data?:unknown,token?:string,method=data?'POST':'GET')=>app.request('https://flow.example.test/api'+path,{method,headers:{origin:env.PUBLIC_ORIGIN,...(cookie?{cookie}:{}),...(data?{'Content-Type':'application/json'}:{}),...(token?{authorization:'Bearer '+token}:{})},body:data?JSON.stringify(data):undefined},env);
   const expect=async(response:Response,status:number)=>{const body=await response.text();assert.equal(response.status,status,body);return body?JSON.parse(body):null;};
   await t.test('setup, protected routes, secure cookies and environment-only dashboard configuration',async()=>{
+    const health=await expect(await call('/health'),200);
+    assert.equal(health.release,'source-page-metadata-v1');
+    assert.equal(health.workerVersion,desiredWorkerVersion(env));
+    assert.deepEqual(Object.keys(health).sort(),['database','name','release','status','version','workerVersion']);
     await expect(await call('/jobs'),401);
     const login={username:'admin',password:'local-test-password-123'};
     assert.deepEqual(await expect(await call('/auth/status'),200),{initialized:false,authenticated:false});
