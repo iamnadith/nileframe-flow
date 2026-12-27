@@ -1,3 +1,4 @@
+import {jobMetadataMapping} from './metadata-job-mapping';
 import {requireTransferConfiguration,linkConfigurationJob} from './transfer-configurations';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
@@ -62,17 +63,18 @@ uploadRoutes.post('/panels/:id/authorize',async c=>{
 uploadRoutes.post('/uploads',async c=>{
   const input=fileInput.parse(await boundedJson(c.req.raw));
   await requireTransferConfiguration(c.env,input.configurationId);
+  const mapping=await jobMetadataMapping(c.env,input);
   input.referenceCode=referenceCode(input.referenceCode,input.name,input.title);
   const id=crypto.randomUUID(),uploadId=crypto.randomUUID();
   const spec=checkpointInput.shape.uploadInput.unwrap().parse({id:uploadId,title:input.title,originalName:input.name,type:'video',hidden:false,tags:[],albums:[],source:{size:input.size,mime:input.mime}});
   await destination(c.env,input.panelId);
   const previous=await c.env.DB.prepare("SELECT * FROM jobs WHERE source_key=? AND quality='original' AND panel_id=?").bind(input.sha256,input.panelId).first<FileJob>();
   if(previous&&!previous.reference_code&&input.referenceCode&&previous.title===input.title)await updateReferenceCode(c.env,previous.id,input.referenceCode,previous.metadata_version,'');
-  const job=await c.env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,kind,status,stage,generation,total_bytes,sha256,upload_input,available_at,created_at,updated_at)
-    VALUES(?,?,?,?,'','original',?,?,?,'file','manual_upload','uploading',1,?,?,?,?,?,?)
+  const job=await c.env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,kind,status,stage,generation,total_bytes,sha256,upload_input,metadata_mapping_snapshot,available_at,created_at,updated_at)
+    VALUES(?,?,?,?,'','original',?,?,?,'file','manual_upload','uploading',1,?,?,?,?::jsonb,?,?,?)
     ON CONFLICT(source_key,quality,panel_id) DO UPDATE SET generation=jobs.generation+1,uploaded_bytes=0,updated_at=excluded.updated_at
     WHERE jobs.status='manual_upload' AND jobs.reference_code=excluded.reference_code AND jobs.title=excluded.title RETURNING *`)
-    .bind(id,crypto.randomUUID(),uploadId,input.sha256,input.title,input.referenceCode,input.panelId,input.size,input.sha256,JSON.stringify(spec),now(),now(),now()).first<FileJob>();
+    .bind(id,crypto.randomUUID(),uploadId,input.sha256,input.title,input.referenceCode,input.panelId,input.size,input.sha256,JSON.stringify(spec),JSON.stringify(mapping),now(),now(),now()).first<FileJob>();
   if(!job)throw new HTTPException(409,{message:'This file already exists on this destination. Check Transfers or resume with the original title and code.'});
   await linkConfigurationJob(c.env,input.configurationId,job.id);
   await appendEvent(c.env,job.id,'uploading',{generation:job.generation,sha256:job.sha256},'file:'+job.id+':'+job.generation);

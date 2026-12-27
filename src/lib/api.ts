@@ -24,7 +24,7 @@ export function useResource<T>(path:string,enabled=true,interval=7000) {
     async function read(){
       try { const next=await api<T>(path,undefined,'GET',controller.signal);if(controller.signal.aborted)return;setSnapshot({path,data:next}); }
       catch(error){if(!controller.signal.aborted)setSnapshot(previous=>({path,data:previous.path===path?previous.data:undefined,error:error instanceof ApiError?error:new ApiError('Cannot reach the Flow API.',0)}));}
-      if(!controller.signal.aborted) timer=setTimeout(tick,interval);
+      if(!controller.signal.aborted&&Number.isFinite(interval)&&interval>0) timer=setTimeout(tick,interval);
     }
     function tick(){
       if(document.visibilityState==='visible')void read();else timer=setTimeout(tick,interval);
@@ -37,4 +37,4 @@ export function useResource<T>(path:string,enabled=true,interval=7000) {
 }
 export type Panel={id:string;connection_id:string;name:string;origin:string;role:string;enabled:number};
 export type Job={id:string;asset_id:string;upload_id:string;title:string;metadata_title?:string|null;reference_code:string;source_url:string;quality:string;panel_id:string;status:string;stage:string;bytes:number;uploaded_bytes:number;segments_done?:number|null;segments_total?:number|null;total_bytes:number|null;media_id:string|null;metadata_status?:string;lookup_status?:string|null;error:string|null;updated_at:number};
-export type Watcher={id:string;name:string;provider:string;category:string;enabled:number;baseline:number;last_scan:number|null;next_scan:number|null;panel_id:string;interval_minutes:number};
+export type Watcher={metadata_mapping_id?:string|null;id:string;name:string;provider:string;category:string;enabled:number;baseline:number;last_scan:number|null;next_scan:number|null;panel_id:string;interval_minutes:number};

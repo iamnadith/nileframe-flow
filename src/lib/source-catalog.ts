@@ -848,7 +848,7 @@ export const sourceCatalog:SourceSite[] = [
     "type": "other",
     "available": true,
     "dynamicCategories": true,
-    "qualityMode": "provider-default",
+    "qualityMode": "variants",
     "watchable": true,
     "groups": [
       {
@@ -877,7 +877,7 @@ export const sourceCatalog:SourceSite[] = [
     "type": "other",
     "available": true,
     "dynamicCategories": true,
-    "qualityMode": "provider-default",
+    "qualityMode": "variants",
     "watchable": true,
     "groups": [
       {
@@ -954,11 +954,10 @@ export const sourceCatalog:SourceSite[] = [
     "id": "HQPorner",
     "name": "HQPorner",
     "type": "other",
-    "available": false,
-    "availabilityReason": "HQPorner browsing, downloads and watchers are not implemented in Flow. An earlier direct request received HTTP 403. This is a saved integration status, not a live site check.",
-    "dynamicCategories": false,
-    "qualityMode": "none",
-    "watchable": false,
+    "available": true,
+    "dynamicCategories": true,
+    "qualityMode": "variants",
+    "watchable": true,
     "groups": [
       {
         "id": "feeds",
@@ -967,6 +966,30 @@ export const sourceCatalog:SourceSite[] = [
           {
             "id": "feed:latest",
             "name": "Latest videos"
+          },
+          {
+            "id": "feed:top-all",
+            "name": "Top all time"
+          },
+          {
+            "id": "feed:top-week",
+            "name": "Top this week"
+          },
+          {
+            "id": "feed:top-month",
+            "name": "Top this month"
+          },
+          {
+            "id": "feed:random",
+            "name": "Random videos"
+          },
+          {
+            "id": "feed:brazzers",
+            "name": "Free Brazzers"
+          },
+          {
+            "id": "feed:performer",
+            "name": "Performer"
           }
         ]
       }

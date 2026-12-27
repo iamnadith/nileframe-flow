@@ -15,7 +15,7 @@ export async function uploadFile(form:FormData,progress:(label:string)=>void){
     progress('Checking file '+Math.round(Math.min(offset+chunk,file.size)*100/file.size)+'%');
   }
   const mime=({mkv:'video/x-matroska',mov:'video/quicktime',m4v:'video/x-m4v',avi:'video/x-msvideo',mp4:'video/mp4',webm:'video/webm'} as Record<string,string>)[file.name.split('.').pop()!.toLowerCase()]||file.type;
-  const start=await api<Start>('/uploads',{configurationId:form.get('configurationId')||undefined,title:form.get('title'),referenceCode:referenceCode(String(form.get('referenceCode')||''),file.name,String(form.get('title')||'')),panelId:form.get('panelId'),sha256:hash.digest('hex'),name:file.name,size:file.size,mime});
+  const start=await api<Start>('/uploads',{configurationId:form.get('configurationId')||undefined,metadataMappingId:form.get('metadataMappingId')||undefined,title:form.get('title'),referenceCode:referenceCode(String(form.get('referenceCode')||''),file.name,String(form.get('title')||'')),panelId:form.get('panelId'),sha256:hash.digest('hex'),name:file.name,size:file.size,mime});
   if(start.status!=='pending')return start;
   const path='/uploads/'+start.id;
   const {parts,partSize}=start.assets[0];

@@ -13,7 +13,7 @@ JAV_PROVIDERS = {'JableTV', 'MissAV', 'SupJav'}
 NON_JAV_SITES = [
     {
         'id': 'JoysPorn', 'name': 'JoysPorn', 'type': 'other', 'available': True,
-        'dynamicCategories': True, 'qualityMode': 'provider-default', 'watchable': True,
+        'dynamicCategories': True, 'qualityMode': 'variants', 'watchable': True,
         'groups': [{'id': 'feeds', 'name': 'Feeds', 'targets': [
             {'id': 'feed:latest', 'name': 'Latest videos'},
             {'id': 'feed:popular', 'name': 'Most popular'},
@@ -22,7 +22,7 @@ NON_JAV_SITES = [
     },
     {
         'id': 'RexPorn', 'name': 'RexPorn', 'type': 'other', 'available': True,
-        'dynamicCategories': True, 'qualityMode': 'provider-default', 'watchable': True,
+        'dynamicCategories': True, 'qualityMode': 'variants', 'watchable': True,
         'groups': [{'id': 'feeds', 'name': 'Feeds', 'targets': [
             {'id': 'feed:latest', 'name': 'Latest videos'},
             {'id': 'feed:popular', 'name': 'Most popular'},
@@ -39,16 +39,22 @@ NON_JAV_SITES = [
         ]}],
     },
     {
-        'id': 'JOSPorn', 'name': 'JOSPorn', 'type': 'other', 'available': False,
-        'availabilityReason': 'The public listing returned a Cloudflare challenge. Flow does not bypass it.',
-        'dynamicCategories': False, 'qualityMode': 'none', 'watchable': False,
+        'id': 'JOSPorn', 'name': 'JOSPorn', 'type': 'other', 'available': True,
+        'dynamicCategories': True, 'qualityMode': 'variants', 'watchable': True,
         'groups': [{'id': 'feeds', 'name': 'Feeds', 'targets': [{'id': 'feed:latest', 'name': 'Latest videos'}]}],
     },
     {
-        'id': 'HQPorner', 'name': 'HQPorner', 'type': 'other', 'available': False,
-        'availabilityReason': 'The public site returned HTTP 403. Flow does not bypass access controls.',
-        'dynamicCategories': False, 'qualityMode': 'none', 'watchable': False,
-        'groups': [{'id': 'feeds', 'name': 'Feeds', 'targets': [{'id': 'feed:latest', 'name': 'Latest videos'}]}],
+        'id': 'HQPorner', 'name': 'HQPorner', 'type': 'other', 'available': True,
+        'dynamicCategories': True, 'qualityMode': 'variants', 'watchable': True,
+        'groups': [{'id': 'feeds', 'name': 'Feeds', 'targets': [
+            {'id': 'feed:latest', 'name': 'Latest videos'},
+            {'id': 'feed:top-all', 'name': 'Top all time'},
+            {'id': 'feed:top-week', 'name': 'Top this week'},
+            {'id': 'feed:top-month', 'name': 'Top this month'},
+            {'id': 'feed:random', 'name': 'Random videos'},
+            {'id': 'feed:brazzers', 'name': 'Free Brazzers'},
+            {'id': 'feed:performer', 'name': 'Performer'},
+        ]}],
     },
 ]
 

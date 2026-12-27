@@ -133,6 +133,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await db.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,panel_id,available_at,created_at,updated_at)
       VALUES(?,?,?,?,?,'highest','Sample transfer','panel',?,?,?)`)
       .bind(id,'asset-'+index,'upload-'+index,'source-'+index,'https://jable.tv/videos/sample-'+index+'/',now(),now(),now()).run();
+    await db.prepare('UPDATE jobs SET metadata_mapping_snapshot=?::jsonb WHERE id=?').bind(JSON.stringify({id:crypto.randomUUID(),name:'Authored pool fixture',panelId:'panel',revision:1,system:'jav',providers:['libredmm'],mappings:[{source:'title',target:'title'}],groupCatalogRevision:null}),id).run();
   }
   async function oneSlot(){
     await db.prepare("UPDATE accounts SET max_workers=1 WHERE id='1'").run();
@@ -251,9 +252,9 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       const token='m'.repeat(43);
       await db.prepare("INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,'1',?) ON CONFLICT(hash) DO UPDATE SET expires_at=excluded.expires_at")
         .bind(await digest(token),now()+3600).run();
-      const work=await app.request(env.PUBLIC_ORIGIN+'/api/worker/work-state',{headers:{authorization:'Bearer '+token}},env);
+      const work=await app.request(env.PUBLIC_ORIGIN+'/api/worker/work-state',{headers:{authorization:'Bearer '+token,'X-Flow-Source-Protocol':'3'}},env);
       assert.equal(work.status,200);assert.equal((await work.json()).hasWork,['due','expired'].includes(variant),'work-state '+variant);
-      const claim=await app.request(env.PUBLIC_ORIGIN+'/api/worker/claim',{method:'POST',headers:{authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({workerId:'metadata-demand-fixture'})},env);
+      const claim=await app.request(env.PUBLIC_ORIGIN+'/api/worker/claim',{method:'POST',headers:{authorization:'Bearer '+token,'Content-Type':'application/json','X-Flow-Source-Protocol':'3'},body:JSON.stringify({workerId:'metadata-demand-fixture'})},env);
       assert.equal(claim.status,200);assert.equal((await claim.json()).hasAuxiliary,['due','expired'].includes(variant),'auxiliary '+variant);
       await pool(env,'auto');assert.equal(posts,['due','expired'].includes(variant)?1:0,variant);
       if(posts){await pool(env,'auto');assert.equal(posts,1,'An unobserved existing worker already consumes metadata demand');}
@@ -266,7 +267,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       const token='m'.repeat(43);await db.prepare("INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,'1',?) ON CONFLICT(hash) DO UPDATE SET expires_at=excluded.expires_at").bind(await digest(token),now()+3600).run();
       const probe=await app.request(env.PUBLIC_ORIGIN+'/api/worker/work-state',{headers:{authorization:'Bearer '+token}},env);
       assert.equal((await probe.json()).hasWork,false);
-      const capable=await app.request(env.PUBLIC_ORIGIN+'/api/worker/work-state',{headers:{authorization:'Bearer '+token,'X-Flow-Metadata-Scopes':provider}},env);
+      const capable=await app.request(env.PUBLIC_ORIGIN+'/api/worker/work-state',{headers:{authorization:'Bearer '+token,'X-Flow-Metadata-Scopes':provider,'X-Flow-Source-Protocol':'3'}},env);
       assert.equal((await capable.json()).hasWork,true);
       await pool(env,'auto');assert.equal(posts,1);await pool(env,'auto');assert.equal(posts,1,'Existing reservations still consume demand');
     }
@@ -373,9 +374,10 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await pool(env,'auto');assert.equal(posts,2,'Two file workers also drain metadata synchronization');
   });
   await t.test('metadata-only sync demand excludes future exhausted review and already processed media',async()=>{
-    for(const variant of ['future','exhausted','review','processed']){
+    for(const variant of ['future','exhausted','review','processed','unmapped']){
       await reset();await transfer(1);
       await db.prepare("UPDATE jobs SET stage='completed',media_id='media-1',metadata_version=2,metadata_synced_version=1 WHERE id='job-1'").run();
+      if(variant==='unmapped')await db.prepare("UPDATE jobs SET metadata_mapping_snapshot=NULL WHERE id='job-1'").run();
       if(variant==='future')await db.prepare("UPDATE jobs SET available_at=? WHERE id='job-1'").bind(now()+600).run();
       if(variant==='exhausted')await db.prepare("UPDATE jobs SET attempts=max_attempts WHERE id='job-1'").run();
       if(variant==='review')await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,require_review,created_at) VALUES('review','job-1','review',1,?)").bind(now()).run();
@@ -800,6 +802,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   await t.test('scoped recovery excludes future terminal paused review deleted and ineligible metadata',async()=>{
     for(const variant of ['future','exhausted','terminal','paused','review','deleted','blocked','automatic-disabled','manual']){
       await scopedMetadataFixture();
+      if(variant==='unmapped')await db.prepare("UPDATE jobs SET metadata_mapping_snapshot=NULL WHERE id='job-1'").run();
       if(variant==='future')await db.prepare("UPDATE metadata_tasks SET next_retry_at=? WHERE id='scoped-demand'").bind(now()+600).run();
       if(variant==='exhausted')await db.prepare("UPDATE metadata_tasks SET attempts=3 WHERE id='scoped-demand'").run();
       if(variant==='terminal')await db.prepare("UPDATE metadata_tasks SET status='scoped_no_match' WHERE id='scoped-demand'").run();

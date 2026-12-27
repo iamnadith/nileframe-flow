@@ -291,3 +291,21 @@ The prior check stopped on the initial loading page. Waiting for ordinary render
 ### Exact failed-transfer/source-metadata follow-up - 2026-12-28
 
 See the matching dated section in `current-goal.md` for the four read-only production job states, local source-byte checks, implementation boundaries and remaining hosted-transfer gates. This release adds safe source diagnostics, source-page metadata verification and first-lookup recovery, preserves exhausted file retries, and passed 152 worker, 37 metadata-automation, 8 progress/identity and 6 source/retry tests plus the production build. The earlier console UI watcher-dialog timeout remains an open broader audit result. No complete hosted transfer is inferred from these local checks.
+
+
+### Explicit metadata systems, manual mapping and global transfers - 2026-12-28
+
+The current goal now includes the user's latest requirements: global queue/statistics beside saved transfer configurations, no Unassigned dropdown, named per-destination metadata presets, selectable JAV release-code catalogs versus exact source-page collection, explicitly authored field/group destinations, per-transfer immutable mapping snapshots and watcher/manual/browse selections. Existing media must have an explicit assignment path, and no metadata synchronization may infer an unselected destination. Source-page metadata applies to all five newly integrated sources. The implementation and evidence remain tracked independently from publication and hosted full-file receipts.
+
+
+### Preset and queue release verification - 2026-12-28
+
+Implemented named per-panel metadata presets; explicit system/provider/field choices; capability and group discovery; immutable per-job snapshots; independent mapping-assignment CAS even at metadata version zero; per-configuration, standalone browse, URL/file and watcher selection; snapshot reassignment for older media; configuration/watcher deletion protection; workspace/factory reset semantics; and protocol-3 metadata-claim fencing. Result admission also rejects an unselected provider's fields. Incomplete evidence can remain review-only, while the existing independent verification rules still govern automatic application. Missing/oversized mapped values preserve source data and produce warnings rather than silently truncating cast.
+
+Transfers now shows saved configurations and the global paginated queue with scope-wide counts/search/status filters. A configuration has its own queue. The Unassigned selector is removed. Redundant legacy jobs polling was removed; one-shot field discovery does not schedule zero-delay polling.
+
+Actual local results: 40 PostgreSQL API tests; 35 metadata synchronization/recovery tests; 9 progress/identity tests; 62 runner-pool tests; 2 mapping suites with CRUD/concurrency/catalog/reset assertions; 7 source/selection/navigation checks; and all 179 Python worker tests passed. Both real-browser audits passed: mapping creation/editing/no defaults/draft preservation/one-shot requests and global/configuration queues at390/768/1366; source details/caching/exact-page evidence/1440+4320 choices/performer navigation. Source chooser's16 visible-control browser cases passed earlier. Scoped production lint and TypeScript passed. The combined production build applied42 migrations to disposable PostgreSQL and compiled successfully; the final release-tree build also passed with Turbopack compilation, TypeScript and static generation.
+
+Test fixtures now explicitly author mapping profiles and negotiate the worker protocol. The intermediate failures from old unmapped fixtures and missing Origin headers were not counted as passing. The provider-selection assertion caught and rejected intentionally unselected test providers; review fixtures now use an explicitly selected provider without pretending its incomplete evidence is verified. No production rows were modified by these tests.
+
+Hosted browsing and complete acquisition/upload/registration remain distinct gates for the newly added sources. Earlier short byte-range checks and browser-control fixtures do not prove a full hosted transfer. The four reported failed downloads are not declared recovered. See metadata-mapping-presets.md for setup and source-parity.md for remaining source gates.

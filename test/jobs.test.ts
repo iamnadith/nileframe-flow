@@ -1,4 +1,4 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import {exportJWK,generateKeyPair,SignJWT} from 'jose';
 import assert from 'node:assert/strict';
 import { readFile,readdir } from 'node:fs/promises';
@@ -7,6 +7,8 @@ import { app } from '../src/server/index';
 import { digest, now, seal } from '../src/server/security';
 import type { Env } from '../src/server/types';
 import {desiredWorkerVersion} from '../src/server/github-provisioning';
+import {workerSource} from '../src/server/worker-source';
+import {metadataProviderIds} from '../src/server/metadata-mappings';
 
 test('durable queue, authorization and recovery with isolated PostgreSQL sample data',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to a disposable PostgreSQL database.');
@@ -33,7 +35,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
   });
   const env={DB:db,SETUP_KEY:'sample-setup-key-which-is-at-least-32-characters',ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test',ALLOW_LOOPBACK:'true',NILEFRAME_DASHBOARD_URL:'https://dashboard.example.test'} as unknown as Env;
   let cookie='';
-  const call=(path:string,data?:unknown,token?:string,method=data?'POST':'GET')=>app.request('https://flow.example.test/api'+path,{method,headers:{origin:env.PUBLIC_ORIGIN,...(cookie?{cookie}:{}),...(data?{'Content-Type':'application/json'}:{}),...(token?{authorization:'Bearer '+token}:{})},body:data?JSON.stringify(data):undefined},env);
+  const call=(path:string,data?:unknown,token?:string,method=data?'POST':'GET')=>app.request('https://flow.example.test/api'+path,{method,headers:{origin:env.PUBLIC_ORIGIN,...(cookie?{cookie}:{}),...(data?{'Content-Type':'application/json'}:{}),...(token?{authorization:'Bearer '+token,'X-Flow-Source-Protocol':'3'}:{})},body:data?JSON.stringify(data):undefined},env);
   const expect=async(response:Response,status:number)=>{const body=await response.text();assert.equal(response.status,status,body);return body?JSON.parse(body):null;};
   await t.test('setup, protected routes, secure cookies and environment-only dashboard configuration',async()=>{
     const health=await expect(await call('/health'),200);
@@ -70,14 +72,43 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
   });
   await db.prepare('INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES(?,?,?,?,?,?)').bind('connection',env.NILEFRAME_DASHBOARD_URL!,'sample-subject','Sample account',await seal(env,{access_token:'sample-access',refresh_token:'sample-refresh'},'connection:connection'),now()+3600).run();
   await db.prepare('INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES(?,?,?,?,?,?)').bind('panel','connection','Sample panel','https://panel.example.test',crypto.randomUUID(),'admin').run();
+  const metadataMappingId=crypto.randomUUID();
+  const metadataMapping={name:'Explicit sample mapping',panelId:'panel',system:'by-source',providers:[...metadataProviderIds],
+    mappings:['title','caption','performers','tags','categories','studio','referenceCode'].map(source=>({source,target:source})).concat([{source:'description',target:'semanticDescription'}]),groupCatalogRevision:null};
+  await db.prepare('INSERT INTO metadata_mapping_profiles(id,panel_id,name,definition,created_at,updated_at) VALUES(?,?,?,?::jsonb,?,?)')
+    .bind(metadataMappingId,'panel',metadataMapping.name,JSON.stringify(metadataMapping),now(),now()).run();
+  const nativeFetch=globalThis.fetch;
+  const mappingPanelResponse=(value:Parameters<typeof fetch>[0],init?:RequestInit)=>{
+    const address=String(value);
+    if(!['https://panel.example.test/api/v1/integrations/capabilities','https://panel.example.test/api/v1/integrations/groups'].includes(address))return;
+    assert.match(new Headers(init?.headers).get('authorization')??'',/^Bearer /);
+    assert.ok(new Headers(init?.headers).get('X-Nileframe-Installation'));
+    return address.endsWith('/groups')?Response.json({error:'Custom groups are not configured in this fixture.'},{status:404}):
+      Response.json({metadataFields:['title','semanticDescription','caption','performers','tags','categories','studio','referenceCode'],referenceEnabled:true});
+  };
+  globalThis.fetch=async(value,init)=>mappingPanelResponse(value,init)??nativeFetch(value,init);
+  t.after(()=>{globalThis.fetch=nativeFetch;});
   await db.prepare('INSERT INTO accounts(id,login,token,updated_at) VALUES(?,?,?,?)').bind('account','sample-github','not-a-real-token',now()).run();
   const workerToken='w'.repeat(43);await db.prepare('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,?,?)').bind(await digest(workerToken),'account',now()+3600).run();
   const browseToken='b'.repeat(43);await db.prepare("INSERT INTO worker_credentials(hash,account_id,expires_at,purpose) VALUES(?,?,?,'browse')").bind(await digest(browseToken),'account',now()+21600).run();
   let job:any,claim:any;
   await expect(await call('/metadata/preferences',{autoFetchNew:true},undefined,'PUT'),200);
+  await t.test('new jobs, browse selections, uploads and watchers require an explicit saved metadata mapping',async()=>{
+    const input={sourceUrl:'https://jable.tv/videos/missing-mapping-fixture/',panelId:'panel',title:'No mapping selected'};
+    const missing=await expect(await call('/jobs',input),409);assert.match(missing.error,/mapping_required/);
+    await expect(await call('/watchers',{name:'No mapping watcher',provider:'JableTV',category:'latest',panelId:'panel'}),400);
+    const browse=await expect(await call('/browse/transfers',{panelId:'panel',quality:'highest',items:[{pageId:crypto.randomUUID(),videoId:'a'.repeat(64)}]}),409);
+    assert.match(browse.error,/mapping_required/);
+    const upload=await expect(await call('/uploads',{title:'No mapping file',panelId:'panel',name:'unmapped.mp4',mime:'video/mp4',size:128,sha256:'c'.repeat(64)}),409);
+    assert.match(upload.error,/mapping_required/);
+    await expect(await call('/jobs',{...input,metadataMappingId:crypto.randomUUID()}),409);
+    assert.equal(await db.prepare('SELECT count(*) AS n FROM jobs').first('n'),0);
+  });
   await t.test('idempotent creation, private URL rejection, and stable identity for same-code assets',async()=>{
-    const input={sourceUrl:'https://jable.tv/videos/sample-001/',panelId:'panel',title:'Sample video',referenceCode:'SAMPLE-001'};
+    const input={sourceUrl:'https://jable.tv/videos/sample-001/',panelId:'panel',metadataMappingId,title:'Sample video',referenceCode:'SAMPLE-001'};
     job=(await expect(await call('/jobs',input),201)).job;
+    const authored=await db.prepare('SELECT metadata_mapping_snapshot AS snapshot FROM jobs WHERE id=?').bind(job.id).first<{snapshot:unknown}>();
+    assert.deepEqual(authored!.snapshot,{...metadataMapping,id:metadataMappingId,revision:1});
     const duplicates=await Promise.all(Array.from({length:8},()=>call('/jobs',input)));
     for(const response of duplicates) assert.equal((await expect(response,201)).job.id,job.id);
     assert.notEqual(job.asset_id,job.upload_id);
@@ -136,16 +167,16 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal((await expect(await call('/worker/claim',{workerId:'idle'},workerToken),200)).job,null);
   });
   await t.test('watchers start stopped and use today UTC onward; history is manual',async()=>{
-    const watcher=await expect(await call('/watchers',{name:'Sample latest',provider:'JableTV',category:'latest',panelId:'panel'}),201);
+    const watcher=await expect(await call('/watchers',{name:'Sample latest',provider:'JableTV',category:'latest',panelId:'panel',metadataMappingId}),201);
     assert.equal(watcher.enabled,false);assert.equal(watcher.baseline,now()-now()%86400);
     await expect(await call('/watchers/'+watcher.id+'/control',{operation:'start'}),200);
     await expect(await call('/watchers/'+watcher.id+'/control',{operation:'stop'}),200);
   });
   await t.test('only exact codes reach review and approvals are scoped to one asset and version',async()=>{
-    await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/metadata-review-fixture/',panelId:'panel',title:'Review fixture',referenceCode:'SAMPLE-001'}),201);
+    await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/metadata-review-fixture/',panelId:'panel',metadataMappingId,title:'Review fixture',referenceCode:'SAMPLE-001'}),201);
     const {task}=await expect(await call('/worker/metadata/claim',{},workerToken),200);
     const path='/worker/metadata/'+task.id+'/result';
-    const proof={claimToken:task.claimToken,candidates:['SAMPLE-001','SAMPLE-01'].map(referenceCode=>({provider:'fixture',referenceCode,patch:{title:'Sample',referenceCode},provenance:{}}))};
+    const proof={claimToken:task.claimToken,candidates:['SAMPLE-001','SAMPLE-01'].map(referenceCode=>({provider:'javbus',referenceCode,patch:{title:'Sample',referenceCode},provenance:{}}))};
     assert.deepEqual(await expect(await call(path,proof,workerToken),200),{accepted:1,rejected:1});
     await expect(await call(path,proof,workerToken),409);
     const review='/jobs/'+task.jobId+'/metadata';
@@ -175,10 +206,11 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
   });
   await t.test('manual uploads retain identity across retries and reject swapped receipts and stale tabs',async()=>{
     const original=globalThis.fetch;
-    const input={title:'File transfer',panelId:'panel',name:'sample.mp4',mime:'video/mp4',size:128,sha256:'b'.repeat(64)};
+    const input={title:'File transfer',panelId:'panel',metadataMappingId,name:'sample.mp4',mime:'video/mp4',size:128,sha256:'b'.repeat(64)};
     const installationId=await db.prepare("SELECT installation_id FROM panels WHERE id='panel'").first('installation_id');
     let receipt:any,swap=false;
     globalThis.fetch=async(url,init)=>{
+      const mappingResponse=mappingPanelResponse(url,init);if(mappingResponse)return mappingResponse;
       if(!String(url).startsWith('https://panel.example.test/'))return original(url,init);
       const body=JSON.parse(String(init!.body));
       if(String(url).endsWith('/uploads')){
@@ -211,6 +243,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const files:Record<number,Record<string,string>>={},runs:any[]=[],disabled=new Set<number>();
     let cancellations=0;
     globalThis.fetch=async(url,init)=>{
+      const mappingResponse=mappingPanelResponse(url,init);if(mappingResponse)return mappingResponse;
       const path=new URL(String(url)).pathname,method=init?.method??'GET';
       const body=init?.body?JSON.parse(String(init.body)):null;
       assert.notEqual(method,'DELETE','Account removal must never delete a GitHub repository.');
@@ -243,7 +276,8 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       if(relative==='/git/ref/heads/main')return Response.json({object:{sha:'a'.repeat(40)}});
       if(relative==='/git/commits/'+'a'.repeat(40))return Response.json({tree:{sha:'old'}});
       if(relative==='/git/trees'){
-        files[repo.id]=Object.fromEntries(body.tree.map((entry:any)=>[entry.path,entry.content]));
+        assert.ok(!body.tree.some((entry:{path:string})=>entry.path==='workers/flow-worker.py'),'The synced source must not be rewritten.');
+        files[repo.id]=Object.fromEntries(body.tree.filter((entry:{sha?:string|null})=>entry.sha!==null).map((entry:{path:string;content:string})=>[entry.path,entry.content]));
         return Response.json({sha:'new'});
       }
       if(relative==='/git/commits')return Response.json({sha:'a'.repeat(40)});
@@ -254,7 +288,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       if(relative==='/actions/workflows/flow-worker.yml/enable'){disabled.delete(repo.id);return new Response(null,{status:204});}
       if(relative==='/contents/.github/workflows')return Response.json(Object.keys(files[repo.id]??{}).filter(path=>path.startsWith('.github/workflows/')).map(path=>({path,type:'file'})));
       if(relative.startsWith('/contents/')){
-        const content=files[repo.id]?.[relative.slice(10)];
+        const content=relative==='/contents/workers/flow-worker.py'?workerSource:files[repo.id]?.[relative.slice(10)];
         return content?Response.json({content:Buffer.from(content).toString('base64')}):new Response(null,{status:404});
       }
       if(relative.startsWith('/actions/runs/')&&relative.endsWith('/cancel')){
@@ -342,7 +376,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
         await db.prepare('DELETE FROM dispatches WHERE id=?').bind(reservationId).run();
           await db.prepare('DELETE FROM dispatches WHERE id=?').bind(retiredId).run();
       });
-      for(let i=0;i<5;i++)await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/test-'+i+'/',panelId:'panel',title:'Fixture '+i}),201);
+      for(let i=0;i<5;i++)await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/test-'+i+'/',panelId:'panel',metadataMappingId,title:'Fixture '+i}),201);
       await expect(await call('/github/auto',{}),200);
       assert.equal(posts,5);
       for(const run of runs)run.hidden=false;
@@ -388,7 +422,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       await connect();assert.ok(files[source.id]);assert.equal(forks,1);
       await t.test('removing an account revokes workers, stops its workflow and retains transfer history',async()=>{
         const accountId=a.split('/').at(-1)!;
-        const transfer=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/retained-history/',panelId:'panel',title:'Retained transfer'}),201)).job;
+        const transfer=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/retained-history/',panelId:'panel',metadataMappingId,title:'Retained transfer'}),201)).job;
         await db.prepare("UPDATE jobs SET account_id=?,status='completed',stage='completed' WHERE id=?").bind(accountId,transfer.id).run();
         const revoked='r'.repeat(43);
         await db.prepare('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES(?,?,?)')
@@ -445,9 +479,9 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/github/accounts/missing-account',undefined,undefined,'DELETE'),404);
   });
   await t.test('manual transfers infer and repair codes, fence old lookup results and expose provider errors',async()=>{
-    const inferred=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/fix-100/',panelId:'panel',title:'Manual inferred release'}),201)).job;
+    const inferred=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/fix-100/',panelId:'panel',metadataMappingId,title:'Manual inferred release'}),201)).job;
     assert.equal(inferred.reference_code,'FIX-100');
-    const input={sourceUrl:'https://jable.tv/videos/manual-no-code/',panelId:'panel',title:'Manual reference fixture'};
+    const input={sourceUrl:'https://jable.tv/videos/manual-no-code/',panelId:'panel',metadataMappingId,title:'Manual reference fixture'};
     const original=(await expect(await call('/jobs',input),201)).job;
     assert.equal(original.reference_code,'');
     const rescued=(await expect(await call('/jobs',{...input,referenceCode:'FIX-101'}),201)).job;
@@ -470,7 +504,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal((await expect(await call('/jobs/'+original.id+'/metadata'),200)).job.metadata_status,'pending');
     const retry=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
     await db.prepare('UPDATE metadata_tasks SET require_review=0 WHERE id=?').bind(retry.id).run(); // Explicit automatic-refresh fixture.
-    const proof={claimToken:retry.claimToken,candidates:[{provider:'fixture',referenceCode:'FIX-102',patch:{referenceCode:'FIX-102',title:'Verified fixture',studio:'Example studio',performers:['Example performer'],tags:['Example tag']},provenance:{}}]};
+    const proof={claimToken:retry.claimToken,candidates:[{provider:'javbus',referenceCode:'FIX-102',patch:{referenceCode:'FIX-102',title:'Verified fixture',studio:'Example studio',performers:['Example performer'],tags:['Example tag']},provenance:{}}]};
     await expect(await call('/worker/metadata/'+retry.id+'/result',proof,workerToken),200);
     const review=await expect(await call('/jobs/'+original.id+'/metadata'),200);
     assert.equal(review.job.metadata_status,'review');
@@ -482,7 +516,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/jobs/'+original.id+'/reference-code',{referenceCode:'FIX-103',expectedVersion:rescued.metadata_version}),409);
   });
   await t.test('verified metadata auto-approves only its exact asset and preserves later manual edits',async()=>{
-    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/verified-auto-release/',panelId:'panel',title:'Verified automated fixture',referenceCode:'AUTO-001'}),201)).job;
+    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/verified-auto-release/',panelId:'panel',metadataMappingId,title:'Verified automated fixture',referenceCode:'AUTO-001'}),201)).job;
     await db.prepare("UPDATE metadata_tasks SET status='no_match' WHERE job_id<>?").bind(job.id).run();
     const task=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
     const patch={referenceCode:'AUTO-001',title:'Exact verified fixture',studio:'Example studio',performers:['Example performer'],tags:['Example tag'],categories:['Example category']};
@@ -541,17 +575,17 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const noOverwrite=await expect(await call('/worker/metadata/'+again.id+'/result',{claimToken:again.claimToken,candidates:[candidate]},workerToken),200);
     assert.equal(noOverwrite.autoApproved,true,'Automatic sync must preserve the manually authored studio.');
     assert.equal(JSON.parse((await db.prepare('SELECT metadata FROM jobs WHERE id=?').bind(job.id).first<string>('metadata'))!).patch.studio,'Manual studio');
-    const ambiguous=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/ambiguous-auto-release/',panelId:'panel',title:'Ambiguous fixture',referenceCode:'AUTO-002'}),201)).job;
+    const ambiguous=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/ambiguous-auto-release/',panelId:'panel',metadataMappingId,title:'Ambiguous fixture',referenceCode:'AUTO-002'}),201)).job;
     await db.prepare("UPDATE metadata_tasks SET status='no_match' WHERE job_id<>?").bind(ambiguous.id).run();
     const multiple=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
     assert.equal(multiple.jobId,ambiguous.id);
-    const candidates=[{...candidate,referenceCode:'AUTO-002',patch:{title:'Fixture result'},provenance:{title:{...provenance.title,referenceCode:'AUTO-002'}}},{provider:'fixture',referenceCode:'AUTO-002',patch:{title:'Different fixture'},provenance:{}}];
+    const candidates=[{...candidate,referenceCode:'AUTO-002',patch:{title:'Fixture result'},provenance:{title:{...provenance.title,referenceCode:'AUTO-002'}}},{provider:'javbus',referenceCode:'AUTO-002',patch:{title:'Different fixture'},provenance:{}}];
     const review=await expect(await call('/worker/metadata/'+multiple.id+'/result',{claimToken:multiple.claimToken,candidates},workerToken),200);
     assert.equal(review.autoApproved,undefined);
     assert.equal(await db.prepare('SELECT metadata_status FROM jobs WHERE id=?').bind(ambiguous.id).first('metadata_status'),'review');
   });
   await t.test('verified native names and actual titles survive partial refresh without becoming reference codes',async()=>{
-    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/native-metadata-fixture/',panelId:'panel',title:'Source video fixture',referenceCode:'NATIVE-001'}),201)).job;
+    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/native-metadata-fixture/',panelId:'panel',metadataMappingId,title:'Source video fixture',referenceCode:'NATIVE-001'}),201)).job;
     await db.prepare("UPDATE metadata_tasks SET status='no_match' WHERE job_id<>?").bind(job.id).run();
     const patch={referenceCode:'NATIVE-001',title:'\u539f\u984c\u306e\u6620\u753b',performers:['\u5c71\u7530\u82b1\u5b50'],categories:['Documentary'],tags:['Documentary']};
     const source={provider:'libredmm',referenceCode:'NATIVE-001',sourceUrl:'https://www.libredmm.com/movies/NATIVE-001',fetchedAt:new Date().toISOString()};
@@ -596,9 +630,9 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal(catalog.sites.find((site:{id:string})=>site.id==='FullPorn')?.qualityMode,'variants');
     assert.ok(catalog.sites.find((site:{id:string})=>site.id==='FullPorn')?.groups.some((group:{targets:{id:string}[]})=>group.targets.some(target=>target.id==='feed:top-rated')));
     assert.equal(catalog.sites.find((site:{id:string})=>site.id==='JOSPorn')?.available,true);
-    assert.equal(catalog.sites.find((site:{id:string})=>site.id==='HQPorner')?.available,false);
-    await expect(await call('/browse/pages',{provider:'HQPorner',category:'feed:latest',page:1}),503);
-    await expect(await call('/watchers',{name:'JOS fixture',provider:'JOSPorn',category:'feed:latest',panelId:'panel'}),201);
+    assert.equal(catalog.sites.find((site:{id:string})=>site.id==='HQPorner')?.available,true);
+    await expect(await call('/browse/pages',{provider:'HQPorner',category:'feed:latest',page:1}),409);
+    await expect(await call('/watchers',{name:'JOS fixture',provider:'JOSPorn',category:'feed:latest',panelId:'panel',metadataMappingId}),201);
     assert.equal(catalog.workerReady,false);
     await expect(await call('/browse/pages',value),409);
     await db.prepare("UPDATE accounts SET enabled=1,state='ready',repository_id='listing-fixture' WHERE id='account'").run();
@@ -621,9 +655,9 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       {id:'category:sample',name:'Sample category',url:'https://joysporn.com/cat/sample/'},
     ],hasNext:false,nextOffset:null},browseToken),200);
     const categoryPage=(await expect(await call('/browse/pages',{provider:'JoysPorn',category:'category:sample',page:1,offset:0,query:''}),200)).page;
-    const categoryWatcher=await expect(await call('/watchers',{name:'Joys sample category',provider:'JoysPorn',category:'category:sample',panelId:'panel',intervalMinutes:360}),201);
+    const categoryWatcher=await expect(await call('/watchers',{name:'Joys sample category',provider:'JoysPorn',category:'category:sample',panelId:'panel',metadataMappingId,intervalMinutes:360}),201);
     assert.equal(categoryWatcher.enabled,false);
-    await expect(await call('/watchers',{name:'Unknown Joys category',provider:'JoysPorn',category:'category:missing',panelId:'panel'}),400);
+    await expect(await call('/watchers',{name:'Unknown Joys category',provider:'JoysPorn',category:'category:missing',panelId:'panel',metadataMappingId}),400);
     await db.prepare('DELETE FROM watchers WHERE id=?').bind(categoryWatcher.id).run();
     const listingTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
     assert.equal(listingTask.id,categoryPage.id);assert.equal(listingTask.query,'https://joysporn.com/cat/sample/');
@@ -631,7 +665,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/worker/browse/'+categoryPage.id+'/result',{claimToken:listingTask.claimToken,items:[joyVideo],hasNext:false,nextOffset:null},browseToken),200);
     const joyReady=(await expect(await call('/browse/pages/'+categoryPage.id),200)).page;
     const joyItem=joyReady.items[0];
-    await expect(await call('/browse/transfers',{panelId:'panel',quality:'highest',items:[{pageId:categoryPage.id,videoId:joyItem.id,quality:'1080'}]}),409);
+    await expect(await call('/browse/transfers',{panelId:'panel',metadataMappingId,quality:'highest',items:[{pageId:categoryPage.id,videoId:joyItem.id,quality:'1080'}]}),409);
     const qualityPage=(await expect(await call('/browse/quality',{pageId:categoryPage.id,videoId:joyItem.id}),200)).page;
     assert.equal(qualityPage.items.length,1,'A queued quality check must retain the selected video while the runner starts.');
     assert.equal(qualityPage.items[0].id,joyItem.id);
@@ -644,8 +678,8 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     }],hasNext:false,nextOffset:null},browseToken),200);
     const qualityReady=(await expect(await call('/browse/pages/'+qualityPage.id),200)).page;
     assert.deepEqual(qualityReady.items[0].quality,{status:'unavailable',options:[]});
-    await expect(await call('/browse/transfers',{panelId:'panel',quality:'highest',items:[{pageId:categoryPage.id,videoId:joyItem.id,quality:'1080'}]}),409);
-    const joyTransfer=(await expect(await call('/browse/transfers',{panelId:'panel',quality:'highest',items:[{pageId:categoryPage.id,videoId:joyItem.id,quality:'provider-default'}]}),201)).jobs;
+    await expect(await call('/browse/transfers',{panelId:'panel',metadataMappingId,quality:'highest',items:[{pageId:categoryPage.id,videoId:joyItem.id,quality:'1080'}]}),409);
+    const joyTransfer=(await expect(await call('/browse/transfers',{panelId:'panel',metadataMappingId,quality:'highest',items:[{pageId:categoryPage.id,videoId:joyItem.id,quality:'provider-default'}]}),201)).jobs;
     assert.equal(joyTransfer.length,1);assert.equal(joyTransfer[0].quality,'provider-default');
     assert.equal((await expect(await call('/worker/work-state',undefined,workerToken),200)).browserRequired,true);
     await db.prepare("UPDATE jobs SET status='completed',stage='completed' WHERE id=?").bind(joyTransfer[0].id).run();
@@ -654,7 +688,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const fullVideo={url:'https://fullporn.to/videos/90002/full-fixture/',title:'FullPorn fixture video'};
     await expect(await call('/worker/browse/'+fullPage.id+'/result',{claimToken:fullTask.claimToken,items:[fullVideo],hasNext:false,nextOffset:null},browseToken),200);
     const fullReady=(await expect(await call('/browse/pages/'+fullPage.id),200)).page,fullItem=fullReady.items[0];
-    await expect(await call('/browse/transfers',{panelId:'panel',quality:'highest',items:[{pageId:fullPage.id,videoId:fullItem.id,quality:'2160'}]}),409);
+    await expect(await call('/browse/transfers',{panelId:'panel',metadataMappingId,quality:'highest',items:[{pageId:fullPage.id,videoId:fullItem.id,quality:'2160'}]}),409);
     const fullQuality=(await expect(await call('/browse/quality',{pageId:fullPage.id,videoId:fullItem.id}),200)).page;
     assert.equal(fullQuality.items[0].id,fullItem.id);
     assert.equal(fullQuality.items[0].url,fullItem.url);
@@ -663,9 +697,86 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/worker/browse/'+fullQuality.id+'/result',{claimToken:fullQualityTask.claimToken,items:[
       {...fullVideo,quality:{status:'available',options:['480','720','2160']}},
     ],hasNext:false,nextOffset:null},browseToken),200);
-    const fullTransfer=(await expect(await call('/browse/transfers',{panelId:'panel',quality:'highest',items:[{pageId:fullPage.id,videoId:fullItem.id,quality:'2160'}]}),201)).jobs;
+    const fullTransfer=(await expect(await call('/browse/transfers',{panelId:'panel',metadataMappingId,quality:'highest',items:[{pageId:fullPage.id,videoId:fullItem.id,quality:'2160'}]}),201)).jobs;
     assert.equal(fullTransfer[0].quality,'2160');
     await db.prepare("UPDATE jobs SET status='completed',stage='completed' WHERE id=?").bind(fullTransfer[0].id).run();
+    for(const [provider,category] of [['HQPorner','feed:latest'],['FullPorn','__details__'],['JoysPorn','__quality__'],['RexPorn','__quality__']]){
+      const oldTask=crypto.randomUUID();
+      await db.prepare('INSERT INTO source_pages(id,cache_key,provider,category,search_query,page_number,page_offset,created_at,updated_at) VALUES(?,?,?,?,?,1,0,?,?)')
+        .bind(oldTask,oldTask,provider,category,'',now(),now()).run();
+      const legacy=await expect(await app.request(env.PUBLIC_ORIGIN+'/api/worker/browse/claim',{method:'POST',headers:{authorization:'Bearer '+browseToken,'Content-Type':'application/json'},body:'{}'},env),200);
+      assert.equal(legacy.task,null,'An older browsing runner must not claim '+provider+' '+category);
+      assert.ok(legacy.idleUntil<=now(),'An idle old browser retires so the same reserved slot can be replaced.');
+      assert.equal(await db.prepare('SELECT attempts FROM source_pages WHERE id=?').bind(oldTask).first('attempts'),0);
+      await db.prepare('DELETE FROM source_pages WHERE id=?').bind(oldTask).run();
+    }
+    const hqCategories=(await expect(await call('/browse/categories',{provider:'HQPorner'}),200)).page;
+    const hqCategoryTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
+    assert.equal(hqCategoryTask.id,hqCategories.id);
+    await expect(await call('/worker/browse/'+hqCategories.id+'/result',{claimToken:hqCategoryTask.claimToken,items:[],categories:[
+      {id:'category:sample',name:'HQ sample category',url:'https://hqporner.com/category/sample'},
+    ],hasNext:false,nextOffset:null},browseToken),200);
+    const hqWatcher=await expect(await call('/watchers',{name:'HQ category watcher',provider:'HQPorner',category:'category:sample',panelId:'panel',metadataMappingId}),201);
+    assert.equal(hqWatcher.enabled,false);assert.equal(hqWatcher.baseline,now()-now()%86400);
+    await expect(await call('/watchers',{name:'HQ unknown category',provider:'HQPorner',category:'category:missing',panelId:'panel',metadataMappingId}),400);
+    const hqTopWatcher=await expect(await call('/watchers',{name:'HQ weekly watcher',provider:'HQPorner',category:'feed:top-week',panelId:'panel',metadataMappingId}),201);
+    const hqActorWatcher=await expect(await call('/watchers',{name:'HQ performer watcher',provider:'HQPorner',category:'performer:Lexi_Luna',panelId:'panel',metadataMappingId}),201);
+    assert.equal(hqActorWatcher.enabled,false);assert.equal(hqActorWatcher.baseline,now()-now()%86400);
+    await expect(await call('/watchers',{name:'HQ blank performer',provider:'HQPorner',category:'feed:performer',panelId:'panel',metadataMappingId}),400);
+    await expect(await call('/watchers',{name:'HQ invalid performer',provider:'HQPorner',category:'performer:bad/route',panelId:'panel',metadataMappingId}),400);
+    const hqPage=(await expect(await call('/browse/pages',{provider:'HQPorner',category:'category:sample',page:2}),200)).page;
+    const hqTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
+    assert.equal(hqTask.id,hqPage.id);assert.equal(hqTask.query,'https://hqporner.com/category/sample');assert.equal(hqTask.page,2);
+    const hqVideo={url:'https://hqporner.com/hdporn/129158-source_fixture_4K_title.html',title:'EPISODE-123 HQ source fixture title',thumbnail:'https://fastporndelivery.hqporner.com/fixture.jpg'};
+    await expect(await call('/worker/browse/'+hqPage.id+'/result',{claimToken:hqTask.claimToken,items:[{...hqVideo,url:'https://hqporner.com.evil.test/hdporn/129158-source_fixture_4K_title.html'}],hasNext:false,nextOffset:null},browseToken),400);
+    await expect(await call('/worker/browse/'+hqPage.id+'/result',{claimToken:hqTask.claimToken,items:[{...hqVideo,url:'https://hqporner.com/hdporn/not-a-video'}],hasNext:false,nextOffset:null},browseToken),400);
+    await expect(await call('/worker/browse/'+hqPage.id+'/result',{claimToken:hqTask.claimToken,items:[hqVideo],hasNext:true,nextOffset:null},browseToken),200);
+    const hqItem=(await expect(await call('/browse/pages/'+hqPage.id),200)).page.items[0];
+    assert.equal(hqItem.thumbnail,hqVideo.thumbnail);assert.equal(hqItem.referenceCode,'');
+    await expect(await call('/browse/transfers',{panelId:'panel',metadataMappingId,quality:'1080',items:[{pageId:hqPage.id,videoId:hqItem.id}]}),409);
+    const hqQuality=(await expect(await call('/browse/quality',{pageId:hqPage.id,videoId:hqItem.id}),200)).page;
+    const hqQualityTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
+    assert.equal(hqQualityTask.id,hqQuality.id);
+    await expect(await call('/worker/browse/'+hqQuality.id+'/result',{claimToken:hqQualityTask.claimToken,items:[{...hqVideo,quality:{status:'available',options:['360','720','1080']}}],hasNext:false,nextOffset:null},browseToken),200);
+    const beforeDetails=await db.prepare('SELECT count(*)::int AS n FROM jobs').first('n');
+    const detailInput={pageId:hqPage.id,videoId:hqItem.id};
+    const hqDetails=(await expect(await call('/browse/details',detailInput),200)).page;
+    assert.equal(hqDetails.items[0].id,hqItem.id);assert.equal(hqDetails.category,'__details__');
+    assert.equal((await expect(await call('/browse/details',detailInput),200)).page.id,hqDetails.id);
+    const hqDetailsTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
+    assert.equal(hqDetailsTask.id,hqDetails.id);assert.equal(hqDetailsTask.query,hqVideo.url);
+    const detailProof={provider:'source-hqporner',referenceCode:'',sourceUrl:hqVideo.url,fetchedAt:new Date().toISOString()};
+    const detailPatch={title:'Verified source preview',semanticDescription:'A distinct source synopsis.',performers:['Source credit one','Source credit two'],tags:['Documentary'],studio:'Source studio'};
+    const detailMetadata={provider:'source-hqporner',referenceCode:'',patch:detailPatch,provenance:Object.fromEntries(Object.keys(detailPatch).map(field=>[field,detailProof])),projectData:{sourceIdentity:{provider:'source-hqporner',sourceUrl:hqVideo.url},duration:'02:00',durationMinutes:2,publishedAt:now(),sourcePublicationLabel:'today',publicationDatePrecision:'day',fieldProvenance:{duration:detailProof,publishedAt:detailProof},downloadUrl:'https://cdn.example.test/do-not-cache.mp4?secret=fixture'}};
+    const detailVideo={...hqVideo,duration:'02:00',quality:{status:'available',options:['720','1080','1440','4320']},metadata:detailMetadata};
+    await expect(await call('/worker/browse/'+hqDetails.id+'/result',{claimToken:hqDetailsTask.claimToken,items:[{...detailVideo,metadata:{...detailMetadata,projectData:{...detailMetadata.projectData,sourceIdentity:{provider:'source-hqporner',sourceUrl:hqVideo.url.replace('129158-','129159-')}}}}],hasNext:false},browseToken),400);
+    await expect(await call('/worker/browse/'+hqDetails.id+'/result',{claimToken:hqDetailsTask.claimToken,items:[detailVideo],hasNext:false},browseToken),200);
+    const preview=(await expect(await call('/browse/pages/'+hqDetails.id),200)).page;
+    assert.deepEqual(preview.items[0].metadata.patch.performers,['Source credit one','Source credit two']);
+    assert.equal(preview.items[0].metadata.patch.title,'Verified source preview');
+    assert.equal(preview.items[0].metadata.projectData.downloadUrl,undefined,'Direct media URLs are not preview data.');
+    assert.equal(await db.prepare('SELECT count(*)::int AS n FROM jobs').first('n'),beforeDetails,'Preview must not create or update a transfer.');
+    assert.equal((await expect(await call('/browse/details',detailInput),200)).page.status,'ready');
+    const hqHigh=(await expect(await call('/browse/transfers',{panelId:'panel',metadataMappingId,quality:'4320',items:[{pageId:hqPage.id,videoId:hqItem.id}]}),201)).jobs;
+    assert.equal(hqHigh[0].quality,'4320','Actual source resolutions are not reduced to a preset enum.');
+    await db.prepare("UPDATE jobs SET status='completed',stage='completed' WHERE id=?").bind(hqHigh[0].id).run();
+    const hqTransfer=(await expect(await call('/browse/transfers',{panelId:'panel',metadataMappingId,quality:'1080',items:[{pageId:hqPage.id,videoId:hqItem.id}]}),201)).jobs;
+    assert.equal(hqTransfer[0].quality,'1080');assert.equal(hqTransfer[0].source_url,hqVideo.url);assert.equal(hqTransfer[0].reference_code,'');
+    await expect(await call('/jobs',{sourceUrl:'https://hqporner.com/category/sample',panelId:'panel',metadataMappingId,title:'Invalid HQ source'}),400);
+    const western=(await expect(await call('/jobs',{sourceUrl:'https://hqporner.com/hdporn/129159-western_fixture.html',panelId:'panel',metadataMappingId,title:'EPISODE-123'}),201)).job;
+    assert.equal(western.reference_code,'','A western numeric title must not become a JAV release.');
+    const authored=(await expect(await call('/jobs',{sourceUrl:'https://hqporner.com/hdporn/129160-authored_fixture.html',panelId:'panel',metadataMappingId,title:'EPISODE-123',referenceCode:'MY-456'}),201)).job;
+    assert.equal(authored.reference_code,'MY-456');
+    await db.prepare("UPDATE jobs SET status='completed',stage='completed' WHERE id IN (?,?)").bind(western.id,authored.id).run();
+    await db.prepare("UPDATE jobs SET status='completed',stage='completed' WHERE id=?").bind(hqTransfer[0].id).run();
+    await db.prepare('DELETE FROM watchers WHERE id IN (?,?,?)').bind(hqWatcher.id,hqTopWatcher.id,hqActorWatcher.id).run();
+    await expect(await call('/browse/pages',{provider:'HQPorner',category:'feed:performer',query:''}),400);
+    await expect(await call('/browse/pages',{provider:'HQPorner',category:'feed:performer',query:'https://evil.example/actress/profile'}),400);
+    const hqActorPage=(await expect(await call('/browse/pages',{provider:'HQPorner',category:'feed:performer',query:'https://hqporner.com/actress/Fixture_Actor'}),200)).page;
+    const hqActorTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
+    assert.equal(hqActorTask.id,hqActorPage.id);assert.equal(hqActorTask.query,'https://hqporner.com/actress/Fixture_Actor');
+    await expect(await call('/worker/browse/'+hqActorTask.id+'/result',{claimToken:hqActorTask.claimToken,items:[],hasNext:false},browseToken),200);
+    await db.prepare("DELETE FROM source_pages WHERE provider='HQPorner'").run();
     await db.prepare("DELETE FROM source_pages WHERE provider='JoysPorn'").run();
     await db.prepare("DELETE FROM source_pages WHERE provider='FullPorn'").run();
 
@@ -690,7 +801,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal(ready.items[0].id,await digest(items[0].url));
     assert.equal((await expect(await call('/browse/pages',value),200)).page.status,'ready');
     assert.equal((await expect(await call('/worker/browse/claim',{},browseToken),200)).task,null);
-    const selection={panelId:'panel',quality:'720',items:ready.items.map(item=>({pageId:page.id,videoId:item.id}))};
+    const selection={panelId:'panel',metadataMappingId,quality:'720',items:ready.items.map(item=>({pageId:page.id,videoId:item.id}))};
     await expect(await call('/browse/transfers',{...selection,panelId:'unselected'}),409);
     await expect(await call('/browse/transfers',{...selection,items:[selection.items[0],{pageId:page.id,videoId:'0'.repeat(64)}]}),409);
     assert.equal(await db.prepare('SELECT count(*) AS n FROM jobs WHERE title LIKE ?').bind('Browse fixture%').first('n'),0);
@@ -736,7 +847,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     assert.equal((await expect(await call('/auth/status'),200)).authenticated,true);
   });
   await t.test('metadata failures retry automatically with backoff and stop at the bounded limit',async()=>{
-    const retryJob=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/automatic-metadata-retry/',panelId:'panel',title:'Retry fixture',referenceCode:'RETRY-001'}),201)).job;
+    const retryJob=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/automatic-metadata-retry/',panelId:'panel',metadataMappingId,title:'Retry fixture',referenceCode:'RETRY-001'}),201)).job;
     // Materialize old direct-insert fixtures before isolating this retry queue.
     await expect(await call('/metadata/preferences',{autoFetchNew:true},undefined,'PUT'),200);
     await db.prepare("UPDATE metadata_tasks SET status='no_match',next_retry_at=0 WHERE job_id<>?").bind(retryJob.id).run();
@@ -772,7 +883,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
 
   });
   await t.test('panel consent blocks safely and verified access recovers only exact matching transfers',async()=>{
-    const input={sourceUrl:'https://jable.tv/videos/approval-recovery/',panelId:'panel',title:'Approval fixture',referenceCode:'APPROVAL-001'};
+    const input={sourceUrl:'https://jable.tv/videos/approval-recovery/',panelId:'panel',metadataMappingId,title:'Approval fixture',referenceCode:'APPROVAL-001'};
     const target=(await expect(await call('/jobs',input),201)).job;
     await db.prepare('UPDATE jobs SET priority=100000 WHERE id=?').bind(target.id).run();
     const claimed=(await expect(await call('/worker/claim',{workerId:'approval-fixture'},workerToken),200)).job;
@@ -811,8 +922,8 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     for(const [token,run,purpose] of [[tokens.own,'101','transfer'],[tokens.other,'102','transfer'],[tokens.browse,'201','browse'],[tokens.otherBrowse,'202','browse'],[tokens.probe,'101','transfer']])
       await db.prepare('INSERT INTO worker_credentials(hash,account_id,expires_at,run_id,purpose) VALUES(?,?,?,?,?)')
         .bind(await digest(token),'account',now()+21600,run,purpose).run();
-    const own=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/retire-own/',panelId:'panel',title:'Retirement own fixture',referenceCode:'RETIRE-101'}),201)).job;
-    const other=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/retire-other/',panelId:'panel',title:'Retirement other fixture',referenceCode:'RETIRE-102'}),201)).job;
+    const own=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/retire-own/',panelId:'panel',metadataMappingId,title:'Retirement own fixture',referenceCode:'RETIRE-101'}),201)).job;
+    const other=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/retire-other/',panelId:'panel',metadataMappingId,title:'Retirement other fixture',referenceCode:'RETIRE-102'}),201)).job;
     await db.prepare('UPDATE jobs SET priority=? WHERE id=?').bind(2000000,own.id).run();
     await db.prepare('UPDATE jobs SET priority=? WHERE id=?').bind(1999999,other.id).run();
     await expect(await call('/worker/claim',{workerId:'102'},tokens.own),403);
@@ -829,8 +940,8 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const ownMetadata=(await expect(await call('/worker/metadata/claim',{},tokens.own),200)).task;
     const otherMetadata=(await expect(await call('/worker/metadata/claim',{},tokens.other),200)).task;
     assert.equal(ownMetadata.jobId,own.id);assert.equal(otherMetadata.jobId,other.id);
-    const ownWatcher=await expect(await call('/watchers',{name:'Retirement own scan',provider:'JableTV',category:'retirement-own',panelId:'panel'}),201);
-    const otherWatcher=await expect(await call('/watchers',{name:'Retirement other scan',provider:'JableTV',category:'retirement-other',panelId:'panel'}),201);
+    const ownWatcher=await expect(await call('/watchers',{name:'Retirement own scan',provider:'JableTV',category:'retirement-own',panelId:'panel',metadataMappingId}),201);
+    const otherWatcher=await expect(await call('/watchers',{name:'Retirement other scan',provider:'JableTV',category:'retirement-other',panelId:'panel',metadataMappingId}),201);
     await db.prepare('UPDATE watchers SET enabled=1,next_scan=? WHERE id=?').bind(-2,ownWatcher.id).run();
     await db.prepare('UPDATE watchers SET enabled=1,next_scan=? WHERE id=?').bind(-1,otherWatcher.id).run();
     const ownScan=(await expect(await call('/worker/scans/claim',{},tokens.own),200)).scan;
@@ -886,7 +997,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/worker/jobs/'+other.id+'/heartbeat',{claimToken:otherClaim.claimToken,generation:otherClaim.generation},tokens.other),200);
   });
   await t.test('manual Apply retains large cast evidence within its explicit one-megabyte budget',async()=>{
-    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/large-apply-evidence/',panelId:'panel',title:'Large cast evidence',referenceCode:'CAST-128'}),201)).job;
+    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/large-apply-evidence/',panelId:'panel',metadataMappingId,title:'Large cast evidence',referenceCode:'CAST-128'}),201)).job;
     const performers=Array.from({length:128},(_,index)=>'Credited performer '+(index+1));
     const input={expectedVersion:0,patch:{referenceCode:'CAST-128',title:'Distinct fixture title',performers},projectData:{evidence:'x'.repeat(40000)}};
     await expect(await call('/jobs/'+job.id+'/metadata/approve',input),200);
@@ -898,7 +1009,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
 
   });
   await t.test('source identifier resolution is bound to its metadata claim and preserves transfer identity',async()=>{
-    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/source-id-fixture/',panelId:'panel',title:'No title code'}),201)).job;
+    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/source-id-fixture/',panelId:'panel',metadataMappingId,title:'No title code'}),201)).job;
     await db.prepare("UPDATE metadata_tasks SET status='no_match'").run();
     await expect(await call('/jobs/'+job.id+'/metadata/enrich',{}),200);
     const task=(await expect(await call('/worker/metadata/claim',{},workerToken),200)).task;
@@ -913,17 +1024,17 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call(path,{...payload,expectedReferenceCode:'FSET-335',expectedVersion:1,referenceCode:'IPTD-318'},workerToken),409);
   });
   await t.test('route repair migration corrects routing IDs without changing transfer identity or attempts',async()=>{
-    const job=(await expect(await call('/jobs',{sourceUrl:'https://missav.ai/dm80/iptd-318',panelId:'panel',title:'No identifying title',referenceCode:'DM-80'}),201)).job;
+    const job=(await expect(await call('/jobs',{sourceUrl:'https://missav.ai/dm80/iptd-318',panelId:'panel',metadataMappingId,title:'No identifying title',referenceCode:'DM-80'}),201)).job;
     await db.prepare("UPDATE metadata_tasks SET status='lookup_failed' WHERE job_id=?").bind(job.id).run();
     const before=await db.prepare('SELECT asset_id,upload_id,generation,status,attempts,stage,bytes,uploaded_bytes FROM jobs WHERE id=?').bind(job.id).first();
     const protectedJobs=[];
     for(const [suffix,kind] of [['319','edited'],['320','active'],['321','explicit']]){
-      const other=(await expect(await call('/jobs',{sourceUrl:'https://missav.ai/dm80/iptd-'+suffix,panelId:'panel',title:'Unrelated heading',referenceCode:kind==='explicit'?'CUSTOM-001':'DM-80'}),201)).job;
+      const other=(await expect(await call('/jobs',{sourceUrl:'https://missav.ai/dm80/iptd-'+suffix,panelId:'panel',metadataMappingId,title:'Unrelated heading',referenceCode:kind==='explicit'?'CUSTOM-001':'DM-80'}),201)).job;
       if(kind!=='active')await db.prepare("UPDATE metadata_tasks SET status='lookup_failed' WHERE job_id=?").bind(other.id).run();
       if(kind==='edited')await db.prepare("UPDATE jobs SET metadata_version=1,metadata=? WHERE id=?").bind(JSON.stringify({patch:{title:'Manual edit'}}),other.id).run();
       protectedJobs.push(await db.prepare('SELECT * FROM jobs WHERE id=?').bind(other.id).first());
     }
-    const done=(await expect(await call('/jobs',{sourceUrl:'https://missav.ai/dm80/iptd-322',panelId:'panel',title:'Completed fixture',referenceCode:'DM-80'}),201)).job;
+    const done=(await expect(await call('/jobs',{sourceUrl:'https://missav.ai/dm80/iptd-322',panelId:'panel',metadataMappingId,title:'Completed fixture',referenceCode:'DM-80'}),201)).job;
     await db.prepare("UPDATE jobs SET status='completed',stage='completed',media_id='fixture-media',attempts=4,bytes=100,uploaded_bytes=100 WHERE id=?").bind(done.id).run();
     await db.prepare("UPDATE metadata_tasks SET status='lookup_failed' WHERE job_id=?").bind(done.id).run();
     const script=await readFile(new URL('../migrations/0024_missav_route_reference_repair.sql',import.meta.url),'utf8');
@@ -951,13 +1062,13 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       return statement;
     };
     try{
-      const created=await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/cleanup-response/',panelId:'panel',title:'Cleanup response fixture'}),201);
+      const created=await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/cleanup-response/',panelId:'panel',metadataMappingId,title:'Cleanup response fixture'}),201);
       assert.ok(await prepare('SELECT id FROM jobs WHERE id=?').bind(created.job.id).first());
     }finally{db.prepare=prepare;}
   });
   await t.test('watcher stop rolls back its enabled state if pausing a linked job fails',async()=>{
-    const watcher=await expect(await call('/watchers',{name:'Atomic fixture',provider:'JableTV',category:'atomic-fixture',panelId:'panel'}),201);
-    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/atomic-watcher/',panelId:'panel',title:'Atomic watcher fixture'}),201)).job;
+    const watcher=await expect(await call('/watchers',{name:'Atomic fixture',provider:'JableTV',category:'atomic-fixture',panelId:'panel',metadataMappingId}),201);
+    const job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/atomic-watcher/',panelId:'panel',metadataMappingId,title:'Atomic watcher fixture'}),201)).job;
     await db.prepare('UPDATE jobs SET watcher_id=? WHERE id=?').bind(watcher.id,job.id).run();
     await expect(await call('/watchers/'+watcher.id+'/control',{operation:'start'}),200);
     await migrationClient.unsafe(`CREATE FUNCTION reject_fixture_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.title='Atomic watcher fixture' AND NEW.paused_by_watcher=1 THEN RAISE EXCEPTION 'Injected pause failure'; END IF; RETURN NEW; END $$`);
@@ -973,26 +1084,155 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     }
   });
   await t.test('transfer configurations persist preferences, fence edits and link idempotent jobs',async()=>{
-    const value={name:'Saved source workflow',settings:{siteMode:'selected',sites:['JoysPorn'],quality:'ask',panelIds:['panel']}};
+    const value={name:'Saved source workflow',settings:{siteMode:'selected',sites:['JoysPorn'],quality:'ask',panelIds:['panel'],metadataMappingIds:{panel:metadataMappingId}}};
     const created=await expect(await call('/transfer-configurations',value),201);
     const snapshot=await expect(await call('/transfer-configurations'),200);
     const config=snapshot.configurations.find((item:any)=>item.id===created.id);
     assert.deepEqual(config.settings,value.settings);assert.deepEqual(config.jobIds,[]);
-    const payload={sourceUrl:'https://joysporn.com/view/314159/',panelId:'panel',title:'Configuration fixture',quality:'provider-default',configurationId:created.id};
+    const payload={sourceUrl:'https://joysporn.com/view/314159/',panelId:'panel',metadataMappingId,title:'Configuration fixture',quality:'provider-default',configurationId:created.id};
     const first=(await expect(await call('/jobs',payload),201)).job;
     assert.equal(first.quality,'provider-default');
-    await expect(await call('/jobs',{...payload,quality:'1080'}),400);
+    await expect(await call('/jobs',{...payload,quality:'01080'}),400);
     const retry=(await expect(await call('/jobs',payload),201)).job;assert.equal(first.id,retry.id);
     const linked=await expect(await call('/transfer-configurations'),200);
     assert.deepEqual(linked.configurations.find((item:any)=>item.id===created.id).jobIds,[first.id]);
     const scoped=await expect(await call('/jobs?configurationId='+created.id+'&page=1'),200);
     assert.equal(scoped.total,1);assert.deepEqual(scoped.jobs.map((item:any)=>item.id),[first.id]);
     assert.equal((await expect(await call('/jobs?configurationId='+created.id+'&page=2'),200)).jobs.length,0);
+    const unassigned=[];
+    for(let index=0;index<27;index++)unassigned.push((await expect(await call('/jobs',{sourceUrl:'https://joysporn.com/view/'+(800000+index)+'/',panelId:'panel',metadataMappingId,title:'Queue pagination fixture '+index}),201)).job.id);
+    await db.prepare("UPDATE jobs SET stage='processing',status='running',media_id='queue-fixture-media',error='processing_failed' WHERE id=?").bind(unassigned[0]).run();
+    const firstPage=await expect(await call('/jobs?view=transfers&search=Queue%20pagination%20fixture&page=1'),200);
+    const nextPage=await expect(await call('/jobs?view=transfers&search=Queue%20pagination%20fixture&page=2'),200);
+    assert.equal(firstPage.total,27);assert.equal(firstPage.pageSize,25);assert.equal(firstPage.jobs.length,25);assert.equal(nextPage.jobs.length,2);
+    assert.equal(new Set([...firstPage.jobs,...nextPage.jobs].map((item:any)=>item.id)).size,27);
+    assert.ok(firstPage.counts.total>=28,'Global counts include configured and general Browse/manual transfers.');
+    const transferred=await expect(await call('/jobs?view=transfers&search=Queue%20pagination%20fixture&status=completed'),200);
+    assert.equal(transferred.total,1);assert.equal(transferred.jobs[0].id,unassigned[0]);
+    assert.equal((await expect(await call('/jobs?view=transfers&search=Queue%20pagination%20fixture&status=attention'),200)).total,1,'Processing follow-up attention remains visible after transfer completion.');
+    const configurationPage=await expect(await call('/jobs?view=transfers&configurationId='+created.id),200);
+    assert.equal(configurationPage.total,1);assert.equal(configurationPage.counts.total,1);assert.deepEqual(configurationPage.jobs.map((item:any)=>item.id),[first.id]);
+    assert.equal((await expect(await call('/jobs?view=transfers&configurationId='+created.id+'&search=Queue%20pagination%20fixture'),200)).total,0);
+    await expect(await call('/jobs?view=transfers&status=bogus'),400);
     await expect(await call('/transfer-configurations/'+created.id,{...value,name:'Edited',revision:config.revision},undefined,'PUT'),200);
     await expect(await call('/transfer-configurations/'+created.id,{...value,revision:config.revision},undefined,'PUT'),409);
-    await expect(await call('/transfer-configurations',{...value,settings:{...value.settings,sites:['HQPorner']}}),400);
-    await expect(await call('/transfer-configurations',{...value,settings:{...value.settings,panelIds:['missing']}}),409);
+    await expect(await call('/transfer-configurations',{...value,name:'HQ configured workflow',settings:{...value.settings,sites:['HQPorner']}}),201);
+    await expect(await call('/transfer-configurations',{...value,settings:{...value.settings,sites:['MissingSource']}}),400);
+    await expect(await call('/transfer-configurations',{...value,settings:{...value.settings,panelIds:['missing'],metadataMappingIds:{missing:metadataMappingId}}}),409);
     await expect(await call('/jobs',{...payload,configurationId:crypto.randomUUID()}),409);
+  });
+  await t.test('explicit mapping assignment preserves editorial identity and snapshots, fences workers and remaps only future watcher jobs',async t=>{
+    const firstDefinition={...metadataMapping,name:'Reassignment fixture',system:'jav',providers:['javbus']};
+    const firstProfile=(await expect(await call('/metadata-mappings',firstDefinition),201)).profile;
+    const secondDefinition={...metadataMapping,name:'Alternative reassignment fixture',system:'jav',providers:['jav321']};
+    const secondProfile=(await expect(await call('/metadata-mappings',secondDefinition),201)).profile;
+    const otherPanel='mapping-other-panel',otherProfile=crypto.randomUUID();
+    await db.prepare('INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES(?,?,?,?,?,?)')
+      .bind(otherPanel,'connection','Other mapping destination','https://panel.example.test',crypto.randomUUID(),'admin').run();
+    await db.prepare('INSERT INTO metadata_mapping_profiles(id,panel_id,name,definition,created_at,updated_at) VALUES(?,?,?,?::jsonb,?,?)')
+      .bind(otherProfile,otherPanel,'Other panel mapping',JSON.stringify({...firstDefinition,panelId:otherPanel}),now(),now()).run();
+    const isolatedJobs:string[]=[];
+    const createMappedJob=async(suffix:string,profile=firstProfile.id)=>{
+      const created=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/mapping-contract-'+suffix+'/',panelId:'panel',metadataMappingId:profile,title:'Mapping contract '+suffix,referenceCode:'MAPPING-001'}),201)).job;
+      isolatedJobs.push(created.id);return created;
+    };
+    t.after(async()=>{
+      for(const id of isolatedJobs)await db.prepare("UPDATE jobs SET status='paused' WHERE id=? AND status NOT IN ('cancelled','completed')").bind(id).run();
+    });
+    await t.test('profile revisions do not change queued snapshots; explicit assignment preserves manual metadata and uses its version fence',async()=>{
+      const job=await createMappedJob('snapshot');
+      const route='/jobs/'+job.id+'/metadata-mapping';
+      const original=await expect(await call(route),200);
+      assert.equal(original.panel_id,'panel');assert.equal(original.metadata_version,0);assert.equal(original.metadata_mapping_revision,0);assert.deepEqual(original.snapshot,firstProfile);
+      const revised=(await expect(await call('/metadata-mappings/'+firstProfile.id,{...firstDefinition,providers:['javdb'],revision:1},undefined,'PUT'),200)).profile;
+      assert.equal(revised.revision,2);
+      assert.deepEqual((await expect(await call(route),200)).snapshot,firstProfile,'Editing a reusable preset does not change an existing job snapshot.');
+      const later=await createMappedJob('later-profile');
+      assert.deepEqual((await expect(await call('/jobs/'+later.id+'/metadata-mapping'),200)).snapshot,revised,'New jobs capture the newly saved revision.');
+      await expect(await call('/jobs/'+job.id+'/metadata/approve',{expectedVersion:0,patch:{title:'Manual title kept',performers:['Manually credited performer'],tags:['Manual tag']},projectData:{manualReview:'preserve this exact editorial record'}}),200);
+      await db.prepare("UPDATE jobs SET generation=4,bytes=128,total_bytes=256,uploaded_bytes=64,status='paused',stage='downloading',metadata_mapping_snapshot=NULL,metadata_status='mapping_required' WHERE id=?").bind(job.id).run();
+      assert.equal((await expect(await call(route),200)).snapshot,null,'Legacy unmapped media expose their missing snapshot for explicit recovery.');
+      const before=await db.prepare('SELECT * FROM jobs WHERE id=?').bind(job.id).first<Record<string,unknown>>();
+      await expect(await call(route,{metadataMappingId:'invalid',expectedVersion:1,expectedMappingRevision:0},undefined,'PUT'),400);
+      await expect(await call(route,{metadataMappingId:secondProfile.id,expectedVersion:1},undefined,'PUT'),400);
+      await expect(await call(route,{metadataMappingId:crypto.randomUUID(),expectedVersion:1,expectedMappingRevision:0},undefined,'PUT'),409);
+      await expect(await call(route,{metadataMappingId:otherProfile,expectedVersion:1,expectedMappingRevision:0},undefined,'PUT'),409);
+      await expect(await call(route,{metadataMappingId:secondProfile.id,expectedVersion:0,expectedMappingRevision:0},undefined,'PUT'),409);
+      const assigned=await expect(await call(route,{metadataMappingId:secondProfile.id,expectedVersion:1,expectedMappingRevision:0},undefined,'PUT'),200);
+      assert.deepEqual(assigned.snapshot,secondProfile);
+      const after=await db.prepare('SELECT * FROM jobs WHERE id=?').bind(job.id).first<Record<string,unknown>>();
+      for(const key of ['id','asset_id','upload_id','generation','source_url','source_key','reference_code','bytes','total_bytes','uploaded_bytes','metadata','stage','status'])assert.deepEqual(after![key],before![key],key);
+      assert.equal(after!.metadata_version,2);
+      assert.equal(after!.metadata_mapping_revision,1);
+      assert.deepEqual((await expect(await call(route),200)).snapshot,secondProfile);
+      await expect(await call(route,{metadataMappingId:firstProfile.id,expectedVersion:1,expectedMappingRevision:1},undefined,'PUT'),409);
+      await expect(await call('/jobs/'+crypto.randomUUID()+'/metadata-mapping'),404);
+      await expect(await call('/jobs/'+crypto.randomUUID()+'/metadata-mapping',{metadataMappingId:firstProfile.id,expectedVersion:0,expectedMappingRevision:0},undefined,'PUT'),404);
+    });
+    await t.test('concurrent assignments are fenced even before the first metadata lookup',async()=>{
+      const job=await createMappedJob('zero-version');
+      const route='/jobs/'+job.id+'/metadata-mapping';
+      const profiles=[firstProfile.id,secondProfile.id];
+      const replies=await Promise.all(profiles.map(metadataMappingId=>call(route,{metadataMappingId,expectedVersion:0,expectedMappingRevision:0},undefined,'PUT')));
+      assert.deepEqual(replies.map(reply=>reply.status).sort(),[200,409]);
+      const winner=profiles[replies.findIndex(reply=>reply.status===200)];
+      for(const reply of replies)await expect(reply,reply.status);
+      const current=await expect(await call(route),200);
+      assert.equal(current.metadata_version,0);assert.equal(current.metadata_mapping_revision,1);assert.equal(current.snapshot.id,winner);
+      await expect(await call(route,{metadataMappingId:profiles.find(id=>id!==winner),expectedVersion:0,expectedMappingRevision:0},undefined,'PUT'),409);
+      assert.equal(await db.prepare('SELECT count(*) AS n FROM metadata_tasks WHERE job_id=?').bind(job.id).first('n'),1,'Mapping retries preserve one initial lookup task.');
+      assert.equal(await db.prepare('SELECT attempts FROM metadata_tasks WHERE job_id=?').bind(job.id).first('attempts'),0);
+    });
+    await t.test('protocol two cannot claim mapped metadata; protocol three receives its exact provider snapshot and blocks active reassignment',async()=>{
+      const savedRetries=(await db.prepare('SELECT id,next_retry_at FROM metadata_tasks').all<{id:string;next_retry_at:number}>()).results;
+      await db.prepare('UPDATE metadata_tasks SET next_retry_at=?').bind(now()+3600).run();
+      try{
+        const job=await createMappedJob('worker',secondProfile.id);
+        const legacy=await app.request('https://flow.example.test/api/worker/metadata/claim',{method:'POST',headers:{authorization:'Bearer '+workerToken,'X-Flow-Source-Protocol':'2','Content-Type':'application/json'},body:'{}'},env);
+        assert.equal((await expect(legacy,200)).task,null);
+        assert.equal(await db.prepare('SELECT attempts FROM metadata_tasks WHERE job_id=?').bind(job.id).first('attempts'),0,'An incompatible worker does not spend a metadata attempt.');
+        const {task}=await expect(await call('/worker/metadata/claim',{},workerToken),200);
+        assert.equal(task.jobId,job.id);assert.equal(task.metadataSystem,'jav');assert.deepEqual(task.selectedProviders,['jav321']);assert.equal(task.lookupProviders,undefined);
+        const before=await db.prepare('SELECT metadata_mapping_snapshot,metadata_version FROM jobs WHERE id=?').bind(job.id).first();
+        await expect(await call('/jobs/'+job.id+'/metadata-mapping',{metadataMappingId:firstProfile.id,expectedVersion:0,expectedMappingRevision:0},undefined,'PUT'),409);
+        assert.deepEqual(await db.prepare('SELECT metadata_mapping_snapshot,metadata_version FROM jobs WHERE id=?').bind(job.id).first(),before);
+        await expect(await call('/worker/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:[],errors:[]},workerToken),200);
+        await expect(await call('/jobs/'+job.id+'/metadata-mapping',{metadataMappingId:firstProfile.id,expectedVersion:0,expectedMappingRevision:0},undefined,'PUT'),200);
+      }finally{
+        for(const row of savedRetries)await db.prepare('UPDATE metadata_tasks SET next_retry_at=? WHERE id=?').bind(row.next_retry_at,row.id).run();
+      }
+    });
+    await t.test('watcher remapping rejects active scans and applies only to later discoveries',async()=>{
+      const savedWatchers=(await db.prepare('SELECT id,enabled FROM watchers').all<{id:string;enabled:number}>()).results;
+      await db.prepare('UPDATE watchers SET enabled=0').run();
+      let watcherId:string|undefined;
+      try{
+        const watcher=await expect(await call('/watchers',{name:'Explicit mapping scan fixture',provider:'JableTV',category:'mapping-contract',panelId:'panel',metadataMappingId:secondProfile.id}),201);
+        watcherId=watcher.id;
+        const route='/watchers/'+watcher.id+'/metadata-mapping';
+        await expect(await call(route,{metadataMappingId:'invalid'},undefined,'PUT'),400);
+        await expect(await call(route,{metadataMappingId:otherProfile},undefined,'PUT'),409);
+        await expect(await call(route,{metadataMappingId:crypto.randomUUID()},undefined,'PUT'),409);
+        await expect(await call('/watchers/'+watcher.id+'/control',{operation:'start'}),200);
+        const {scan}=await expect(await call('/worker/scans/claim',{},workerToken),200);assert.equal(scan.id,watcher.id);
+        await expect(await call(route,{metadataMappingId:firstProfile.id},undefined,'PUT'),409);
+        assert.equal(await db.prepare('SELECT metadata_mapping_id FROM watchers WHERE id=?').bind(watcher.id).first('metadata_mapping_id'),secondProfile.id);
+        const source=(suffix:string)=>'https://jable.tv/videos/mapping-watcher-'+suffix+'/';
+        await expect(await call('/worker/scans/'+scan.id+'/result',{claimToken:scan.claimToken,complete:true,items:[{url:source('before'),title:'Mapping watcher before',publishedAt:watcher.baseline}]},workerToken),200);
+        const previous=await db.prepare('SELECT id,metadata_mapping_snapshot AS snapshot FROM jobs WHERE watcher_id=? AND source_url=?').bind(watcher.id,source('before')).first<{id:string;snapshot:{id:string}}>();
+        assert.equal(previous!.snapshot.id,secondProfile.id);isolatedJobs.push(previous!.id);
+        await expect(await call(route,{metadataMappingId:firstProfile.id},undefined,'PUT'),200);
+        await expect(await call('/watchers/'+watcher.id+'/control',{operation:'scan'}),200);
+        const next=(await expect(await call('/worker/scans/claim',{},workerToken),200)).scan;assert.equal(next.id,watcher.id);
+        await expect(await call('/worker/scans/'+next.id+'/result',{claimToken:next.claimToken,complete:true,items:[{url:source('after'),title:'Mapping watcher after',publishedAt:watcher.baseline}]},workerToken),200);
+        const current=await db.prepare('SELECT id,metadata_mapping_snapshot AS snapshot FROM jobs WHERE watcher_id=? AND source_url=?').bind(watcher.id,source('after')).first<{id:string;snapshot:{id:string;revision:number}}>();
+        assert.equal(current!.snapshot.id,firstProfile.id);assert.equal(current!.snapshot.revision,2);isolatedJobs.push(current!.id);
+        assert.deepEqual(await db.prepare('SELECT metadata_mapping_snapshot AS snapshot FROM jobs WHERE id=?').bind(previous!.id).first('snapshot'),previous!.snapshot);
+      }finally{
+        if(watcherId)await expect(await call('/watchers/'+watcherId+'/control',{operation:'stop'}),200);
+        for(const row of savedWatchers)await db.prepare('UPDATE watchers SET enabled=? WHERE id=?').bind(row.enabled,row.id).run();
+      }
+    });
   });
   await t.test('revoking a runner prevents further claims without affecting browser sessions',async()=>{
     await db.prepare('UPDATE accounts SET enabled=0 WHERE id=?').bind('account').run();

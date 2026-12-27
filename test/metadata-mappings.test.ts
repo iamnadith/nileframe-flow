@@ -1,0 +1,80 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile,readdir} from 'node:fs/promises';
+import {Hono} from 'hono';
+import {HTTPException} from 'hono/http-exception';
+import {ZodError} from 'zod';
+import {connect,database} from '../src/server/database';
+import {seal,now} from '../src/server/security';
+import {metadataMappingRoutes,metadataMappingDefinition,metadataMappingSnapshot,applyMetadataMapping,metadataMappingOptions} from '../src/server/metadata-mappings';
+import {transferConfigurationRoutes} from '../src/server/transfer-configurations';
+import type {ContextEnv,Env} from '../src/server/types';
+
+test('mapping definitions require explicit system/providers, unique typed destinations and caption distinction',()=>{
+ const value={name:'Explicit',panelId:'panel',system:'jav',providers:['javtrailers'],mappings:[{source:'caption',target:'caption'}],groupCatalogRevision:null};
+ assert.ok(metadataMappingDefinition.safeParse(value).success);
+ for(const change of [{system:undefined},{providers:[]},{system:'source'},{mappings:[{source:'performers',target:'title'}]},{mappings:[{source:'title',target:'title'},{source:'description',target:'title'}]}])assert.equal(metadataMappingDefinition.safeParse({...value,...change}).success,false);
+ assert.ok(metadataMappingDefinition.safeParse({...value,system:'source',providers:[]}).success);
+});
+
+test('mapping profiles preserve immutable job snapshots, hold missing mappings and validate actual panel catalog',async t=>{
+ assert.ok(process.env.TEST_DATABASE_URL,'Use a disposable database.');
+ const url=new URL(process.env.TEST_DATABASE_URL),admin=connect(url.href),schema='mapping_'+crypto.randomUUID().replaceAll('-','');
+ await admin`CREATE SCHEMA ${admin(schema)}`;url.searchParams.set('search_path',schema);
+ const sql=connect(url.href),db=database(url.href,4),previous=globalThis.fetch;
+ t.after(async()=>{globalThis.fetch=previous;await db.close();await sql.end();await admin`DROP SCHEMA ${admin(schema)} CASCADE`;await admin.end();});
+ await sql`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
+ for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort())await sql.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
+ const env={DB:db,NILEFRAME_DASHBOARD_URL:'https://hub.example.test',ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test'} as Env;
+ await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.example.test','fixture','Fixture',?,?)").bind(await seal(env,{access_token:'fixture'},'connection:connection'),now()+3600).run();
+ await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Panel','https://panel.example.test',?,'admin')").bind(crypto.randomUUID()).run();
+ let revision=7,referenceEnabled=false,enabled=true;
+ globalThis.fetch=async address=>String(address).endsWith('/groups')?Response.json({revision,groups:[{id:'custom-director',label:'Director',scope:'video',enabled,removed:false}]}):Response.json({metadataFields:['title','semanticDescription','caption','performers','tags','referenceCode','customGroups'],referenceEnabled});
+ const app=new Hono<ContextEnv>();app.onError((error,c)=>c.json({error:error.message},error instanceof HTTPException?error.status:error instanceof ZodError?400:500));app.route('/',metadataMappingRoutes);app.route('/',transferConfigurationRoutes);
+ const call=async(path:string,body?:unknown,method=body?'POST':'GET')=>{const response=await app.request('https://flow.example.test'+path,{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined},env);return {status:response.status,data:await response.json()};};
+ const value={name:'Explicit',panelId:'panel',system:'by-source',providers:['javtrailers'],mappings:[{source:'title',target:'title'},{source:'description',target:'semanticDescription'},{source:'caption',target:'caption'},{source:'director',target:'group:custom-director'}],groupCatalogRevision:7};
+ const options=await metadataMappingOptions(env,'panel');assert.equal(options.targets.some(target=>target.id==='referenceCode'),false);
+ referenceEnabled=true;assert.ok((await metadataMappingOptions(env,'panel')).targets.some(target=>target.id==='referenceCode'));
+ const created=await call('/metadata-mappings',value);assert.equal(created.status,201);const id=created.data.profile.id;
+ const snapshot=await metadataMappingSnapshot(env,'panel',id);assert.equal(snapshot.revision,1);
+ assert.equal((await call('/metadata-mappings/'+id,{...value,name:'Renamed',revision:1},'PUT')).status,200);
+ assert.equal((await call('/metadata-mappings/'+id,{...value,revision:1},'PUT')).status,409);
+ const jobId=crypto.randomUUID();await db.prepare("INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,status,stage,attempts,available_at,created_at,updated_at) VALUES(?,?,?,?,'https://jable.tv/videos/fixture/','highest','Original','TEST-001','panel','failed','downloading',5,0,0,0)").bind(jobId,crypto.randomUUID(),crypto.randomUUID(),jobId).run();
+ const job={id:jobId,panel_id:'panel',reference_code:'TEST-001'};
+ await assert.rejects(()=>applyMetadataMapping(env,job,{patch:{title:'Source'}}),/mapping_required/);
+ assert.deepEqual(await db.prepare('SELECT status,attempts,metadata_status FROM jobs WHERE id=?').bind(jobId).first(),{status:'failed',attempts:5,metadata_status:'mapping_required'});
+ await db.prepare('UPDATE jobs SET metadata_mapping_snapshot=?::jsonb WHERE id=?').bind(JSON.stringify(snapshot),jobId).run();
+ const mapped=await applyMetadataMapping(env,job,{patch:{title:'Manual title',semanticDescription:'Synopsis',caption:'Caption',tags:['Unmapped']},projectData:{director:'Director One'}});
+ assert.deepEqual(mapped.patch,{title:'Manual title',semanticDescription:'Synopsis',caption:'Caption',customGroups:{'custom-director':['Director One']}});assert.equal(mapped.snapshot.revision,1);
+
+ const overridden=await applyMetadataMapping(env,job,{patch:{customGroups:{'custom-director':[],'custom-unmapped':['Never sync']}}});
+ assert.deepEqual(overridden.patch.customGroups,{'custom-director':[]},'A selected group honors explicit manual clears but cannot introduce an unmapped group.');
+ const original={title:'x'.repeat(300)};
+ const oversized=await applyMetadataMapping(env,job,{patch:original});
+ assert.equal(oversized.patch.title,undefined);assert.equal(original.title.length,300);
+ assert.ok(oversized.warnings.some(warning=>warning.field==='title'&&warning.reason==='invalid_field_value'));
+ await db.prepare('UPDATE jobs SET metadata_mapping_snapshot=?::jsonb WHERE id=?').bind(JSON.stringify({...snapshot,mappings:[{source:'performers',target:'tags'}]}),jobId).run();
+ const largeCast=Array.from({length:50},(_,index)=>'Credited '+index),bounded=await applyMetadataMapping(env,job,{patch:{performers:largeCast}});
+ assert.equal(bounded.patch.tags,undefined);assert.ok(bounded.warnings.some(warning=>warning.field==='tags'&&warning.reason==='invalid_field_value'));assert.equal(largeCast.length,50);
+ await db.prepare('UPDATE jobs SET metadata_mapping_snapshot=?::jsonb WHERE id=?').bind(JSON.stringify(snapshot),jobId).run();
+ revision=8;await assert.rejects(()=>applyMetadataMapping(env,job,{patch:{title:'Source'}}),/catalog changed/);revision=7;enabled=false;await assert.rejects(()=>metadataMappingSnapshot(env,'panel',id),/unavailable/);enabled=true;
+ const configBody={name:'Fixture',settings:{siteMode:'selected',sites:['JoysPorn'],quality:'ask',panelIds:['panel'],metadataMappingIds:{panel:id}}};
+ const config=await call('/transfer-configurations',configBody);assert.equal(config.status,201);
+ assert.equal(await db.prepare('SELECT count(*)::int AS n FROM transfer_configuration_metadata_mappings WHERE configuration_id=?').bind(config.data.id).first('n'),1);
+ await assert.rejects(()=>db.prepare('DELETE FROM metadata_mapping_profiles WHERE id=?').bind(id).run(),error=>(error as {code:string}).code==='23503','Database FK protects concurrent references.');
+ assert.equal((await call('/transfer-configurations/'+config.data.id,{...configBody,name:'Edited',revision:1},'PUT')).status,200);
+ assert.equal((await call('/transfer-configurations/'+config.data.id,{...configBody,revision:1},'PUT')).status,409);
+ assert.equal(await db.prepare('SELECT count(*)::int AS n FROM transfer_configuration_metadata_mappings WHERE configuration_id=?').bind(config.data.id).first('n'),1);
+
+ assert.equal((await call('/metadata-mappings/'+id,{revision:2},'DELETE')).status,409);
+ await db.prepare('DELETE FROM transfer_configurations').run();assert.equal((await call('/metadata-mappings/'+id,{revision:2},'DELETE')).status,200);
+ assert.equal((await applyMetadataMapping(env,job,{patch:{title:'Still mapped'}})).patch.title,'Still mapped','Deleting a profile cannot change an existing immutable job snapshot.');
+ const retained=(await call('/metadata-mappings',value)).data.profile;
+ await db.prepare("INSERT INTO sessions(hash,expires_at) VALUES('reset-session',?)").bind(now()+3600).run();
+ await db.prepare("INSERT INTO flow_operator(id,username,password_hash,salt) VALUES(1,'fixture','reset-password','salt')").run();
+ await db.prepare("SELECT flow_reset_workspace('workspace','reset-session','reset-password')").run();
+ assert.ok(await db.prepare('SELECT id FROM metadata_mapping_profiles WHERE id=?').bind(retained.id).first(),'Workspace reset preserves reusable panel profiles.');
+ await db.prepare("SELECT flow_reset_workspace('factory','reset-session','reset-password')").run();
+ assert.equal(await db.prepare('SELECT count(*)::int AS n FROM metadata_mapping_profiles').first('n'),0,'Factory reset clears profiles with their panels.');
+
+});

@@ -35,3 +35,19 @@ test('source updates retain authored titles and previously known fields',()=>{
   assert.equal(merged?.patch.title,'My title');assert.equal(merged?.patch.semanticDescription,'My description');
   assert.deepEqual(merged?.patch.performers,['Credited person']);
 });
+
+test('HQ source metadata preserves uppercase and underscores in exact detail identity',()=>{
+  for(const host of ['hqporner.com','www.hqporner.com','m.hqporner.com']){
+    const address='https://'+host+'/hdporn/129158-source_fixture_4K_title.html';
+    const value=source();value.provider='source-hqporner';value.projectData.sourceIdentity={provider:value.provider,sourceUrl:address};
+    for(const proof of Object.values(value.provenance)){proof.provider=value.provider;proof.sourceUrl=address;}
+    assert.equal(verifiedCandidate(value,'',address),true);
+    assert.equal(verifiedCandidate(value,'',address.replace('129158-','129159-')),false);
+    assert.equal(verifiedCandidate(value,'',address.replace('4K','4k')),false,'Case-sensitive detail identity must not be normalized.');
+    for(const invalid of [address.replace('.com/','.com.evil.test/'),address.replace('/hdporn/','/category/'),address+'?other=1']){
+      value.projectData.sourceIdentity={provider:value.provider,sourceUrl:invalid};
+      for(const proof of Object.values(value.provenance))proof.sourceUrl=invalid;
+      assert.equal(verifiedCandidate(value,'',invalid),false);
+    }
+  }
+});

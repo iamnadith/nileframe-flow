@@ -19,6 +19,8 @@ import {ConnectionsView,MetadataView,SettingsView,WatchersView,WorkersView} from
 import {SiteBrowser} from './site-browser';
 import {TransfersView} from './transfer-configurations';
 import {MetadataLibrary} from './metadata-library';
+import {MetadataMappings} from './metadata-mappings';
+import {Tabs,TabsList,TabsTrigger,TabsContent} from './ui/tabs';
 
 const navigation=[
   {id:'overview',label:'Overview',icon:LayoutDashboard,section:'Workspace'},
@@ -73,13 +75,12 @@ function Workspace(){
   },[]);
   const overview=useResource<Overview>('/overview',view==='overview');
   const connections=useResource<Connections>('/connections',true,15000);
-  const jobs=useResource<{jobs:Job[]}>('/jobs',['overview','transfers','metadata'].includes(view));
   const watchers=useResource<{watchers:Watcher[]}>('/watchers',view==='watchers');
   const issues=[view==='overview'&&overview.error,['connections','watchers','overview','transfers'].includes(view)&&connections.error,
-    ['overview','transfers','metadata'].includes(view)&&jobs.error,view==='watchers'&&watchers.error].filter(Boolean);
+    view==='watchers'&&watchers.error].filter(Boolean);
   const panels=connections.data?.panels.filter(panel=>panel.enabled)??[];
   const total=(states:string[])=>overview.data?.counts.filter(count=>states.includes(count.status)).reduce((sum,count)=>sum+Number(count.total),0)??0;
-  const refresh=()=>{overview.refresh();jobs.refresh();connections.refresh();watchers.refresh();window.dispatchEvent(new Event('flow-refresh'));};
+  const refresh=()=>{overview.refresh();connections.refresh();watchers.refresh();window.dispatchEvent(new Event('flow-refresh'));};
   function navigate(next:string,tab?:string){
     const url=new URL(location.href);url.search='';url.searchParams.set('view',next);if(tab)url.searchParams.set('tab',tab);history.pushState(null,'',url);window.dispatchEvent(new Event('flow-navigation'));
     setSearchOpen(false);setOpenMobile(false);window.scrollTo({top:0});
@@ -133,12 +134,12 @@ function Workspace(){
               </aside>
             </div>
           </>}
-          {view==='transfers'&&<TransfersView key={transferTab} initialTab={transferTab} onWorkers={()=>navigate('workers')} panels={panels} jobs={jobs.data?.jobs??[]} onTrace={setTrace} onChange={refresh}/>}
+          {view==='transfers'&&<TransfersView key={transferTab} initialTab={transferTab} onWorkers={()=>navigate('workers')} panels={panels} onTrace={setTrace} onChange={refresh}/>}
           {view==='browse'&&<SiteBrowser panels={panels} onWorkers={()=>navigate('workers')} onQueued={refresh}/>}
           {view==='watchers'&&<WatchersView watchers={watchers.data?.watchers??[]} panels={panels} onChange={refresh}/>}
           {view==='connections'&&<ConnectionsView data={connections.data} onChange={refresh}/>}
           {view==='workers'&&<WorkersView onChange={refresh}/>}
-          {view==='metadata'&&<MetadataView jobs={jobs.data?.jobs??[]} onTrace={setTrace} onChange={refresh}/>}
+          {view==='metadata'&&<Tabs value={new URLSearchParams(query).get('tab')==='mappings'?'mappings':'records'} onValueChange={tab=>navigate('metadata',tab)}><TabsList variant="line" aria-label="Metadata view"><TabsTrigger value="records">Media records</TabsTrigger><TabsTrigger value="mappings">Mappings</TabsTrigger></TabsList><TabsContent value="records"><MetadataView jobs={[]} onTrace={setTrace} onChange={refresh}/></TabsContent><TabsContent value="mappings"><MetadataMappings panels={panels}/></TabsContent></Tabs>}
           {view==='library'&&<MetadataLibrary onTrace={setTrace}/>}
           {view==='settings'&&<SettingsView/>}
         </div>

@@ -1,5 +1,6 @@
 'use client';
 import {useState,type FormEvent} from 'react';
+import {MediaMetadataMapping} from './metadata-mappings';
 import {BookOpen,ExternalLink,Languages,LoaderCircle,RefreshCw} from 'lucide-react';
 import {api,type Job,useResource} from '@/lib/api';
 import {normalizeReferenceCode} from '@/lib/reference-code';
@@ -35,7 +36,7 @@ export function MetadataReview({job,onChange}:{job:Job;onChange:()=>void}){
     <DialogTrigger asChild><Button variant="ghost" size="sm">Review</Button></DialogTrigger>
     <DialogContent className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
       <DialogHeader className="border-b px-5 py-4"><DialogTitle>{job.reference_code||job.title}</DialogTitle><DialogDescription className="break-all">Asset {job.asset_id} / {job.media_id?'Media '+job.media_id:'Waiting for registration'}</DialogDescription></DialogHeader>
-      <div className="flex min-h-0 flex-col gap-4 overflow-y-auto p-5">{open&&<Editor job={job} done={()=>{setOpen(false);onChange();}} onChange={onChange}/>}</div>
+      <div className="flex min-h-0 flex-col gap-4 overflow-y-auto p-5">{open&&<><MediaMetadataMapping jobId={job.id} onSaved={onChange}/><Editor job={job} done={()=>{setOpen(false);onChange();}} onChange={onChange}/></>}</div>
     </DialogContent>
   </Dialog>;
 }

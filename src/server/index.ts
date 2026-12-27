@@ -1,4 +1,7 @@
+import {metadataMappingRoutes,metadataMappingSnapshot} from './metadata-mappings';
+import {metadataJobMappingRoutes} from './metadata-job-mapping';
 import {transferConfigurationRoutes} from './transfer-configurations';
+import {transferList} from './transfer-list';
 import {metadataScopeHeader,metadataClaimableSql,metadataClaimableTimes,metadataPublicStatusSql} from './metadata-scope';
 import {workerTransferDue} from './jobs';
 import { Hono } from 'hono';
@@ -23,6 +26,8 @@ import {metadataRetryLimit} from './metadata-policy';
 import {metadataPreferenceRoutes} from './metadata-preferences';
 import {sourceCatalog} from '../lib/source-catalog';
 import {desiredWorkerVersion} from './github-provisioning';
+import {sourcePerformerSlug} from '../lib/source-performer';
+import {sourceProtocolHeader,sourceTransferCompatibleSql,sourceMetadataCompatibleSql,sourceScanCompatibleSql} from './source-protocol';
 export {maintain} from './maintenance';
 
 const app=new Hono<ContextEnv>();
@@ -72,6 +77,8 @@ app.route('/api',browseRoutes);
 app.route('/api',transferConfigurationRoutes);
 app.route('/api',browseRuntimeRoutes);
 app.route('/api',panelGroupRoutes);
+app.route('/api',metadataMappingRoutes);
+app.route('/api',metadataJobMappingRoutes);
 app.route('/api',metadataRoutes);
 app.route('/api',metadataPreferenceRoutes);
 app.route('/api',metadataLibraryRoutes);
@@ -127,6 +134,7 @@ app.get('/api/overview',async c=>{
   return c.json({counts:counts.results,recent:recent.results,workers:workers.results,watchers:watchers.results[0]});
 });
 app.get('/api/jobs',async c=>{
+  if(c.req.query('view')==='transfers')return transferList(c);
   const configurationId=c.req.query('configurationId');
   if(configurationId)z.uuid().parse(configurationId);
   const page=z.coerce.number().int().min(1).max(100000).parse(c.req.query('page')??1);
@@ -149,13 +157,17 @@ app.get('/api/jobs/:id',async c=>{
   return c.json({job:publicJob(job),events:events.results});
 });
 app.post('/api/jobs/:id/control',async c=>{ const {operation}=z.object({operation:z.enum(['pause','retry','cancel'])}).parse(await boundedJson(c.req.raw)); await controlJob(c.env,c.req.param('id'),operation); return c.json({ok:true}); });
-const watcherInput=z.object({name:z.string().trim().min(1).max(100),provider:z.string().trim().min(1).max(100),category:z.string().min(1).max(200),panelId:z.string().min(1).max(200),intervalMinutes:z.number().int().min(15).max(10080).default(1440)});
+const watcherInput=z.object({metadataMappingId:z.uuid(),name:z.string().trim().min(1).max(100),provider:z.string().trim().min(1).max(100),category:z.string().min(1).max(200),panelId:z.string().min(1).max(200),intervalMinutes:z.number().int().min(15).max(10080).default(1440)});
 app.get('/api/watchers',async c=>c.json({watchers:(await c.env.DB.prepare('SELECT * FROM watchers ORDER BY created_at DESC').all()).results}));
 app.post('/api/watchers',async c=>{
   const input=watcherInput.parse(await boundedJson(c.req.raw));
   const source=sourceCatalog.find(site=>site.id===input.provider);
   if(!source?.available||!source.watchable)throw new HTTPException(400,{message:source?.availabilityReason??'This site does not have a supported watcher adapter.'});
-  if(source.dynamicCategories&&input.category.startsWith('category:')){
+  const performer=source.id==='HQPorner'&&input.category.startsWith('performer:')?input.category.slice('performer:'.length):null;
+  if(performer!==null&&sourcePerformerSlug('https://hqporner.com/actress/'+performer)!==performer||input.category==='feed:performer')
+    throw new HTTPException(400,{message:'Enter a valid performer name or profile URL.'});
+  if(performer!==null){/* Exact source performer navigation; no inferred cast identity. */}
+  else if(source.dynamicCategories&&input.category.startsWith('category:')){
     const categories=await c.env.DB.prepare("SELECT items FROM source_pages WHERE provider=? AND category='__categories__' AND status='ready' AND fetched_at>?")
       .bind(input.provider,now()-86400).first<{items:string}>();
     if(!categories||(JSON.parse(categories.items) as {id:string}[]).every(item=>item.id!==input.category))
@@ -164,13 +176,24 @@ app.post('/api/watchers',async c=>{
     throw new HTTPException(400,{message:'Choose an available feed or category for this site.'});
   }
   if(!await c.env.DB.prepare('SELECT id FROM panels WHERE id=? AND enabled=1').bind(input.panelId).first()) throw new HTTPException(409,{message:'Choose an accessible panel.'});
+  await metadataMappingSnapshot(c.env,input.panelId,input.metadataMappingId);
   const id=crypto.randomUUID(),baseline=now()-now()%86400;
-  await c.env.DB.prepare('INSERT INTO watchers(id,name,provider,category,panel_id,baseline,interval_minutes,created_at) VALUES(?,?,?,?,?,?,?,?)')
-    .bind(id,input.name,input.provider,input.category,input.panelId,baseline,input.intervalMinutes,now()).run();
+  await c.env.DB.prepare('INSERT INTO watchers(id,name,provider,category,panel_id,metadata_mapping_id,baseline,interval_minutes,created_at) VALUES(?,?,?,?,?,?,?,?,?)')
+    .bind(id,input.name,input.provider,input.category,input.panelId,input.metadataMappingId,baseline,input.intervalMinutes,now()).run();
   return c.json({id,baseline,enabled:false},201);
+});
+app.put('/api/watchers/:id/metadata-mapping',async c=>{
+  const {metadataMappingId}=z.object({metadataMappingId:z.uuid()}).strict().parse(await boundedJson(c.req.raw));
+  const watcher=await c.env.DB.prepare('SELECT panel_id FROM watchers WHERE id=?').bind(c.req.param('id')).first<{panel_id:string}>();
+  if(!watcher)throw new HTTPException(404,{message:'Watcher not found.'});
+  await metadataMappingSnapshot(c.env,watcher.panel_id,metadataMappingId);
+  const updated=await c.env.DB.prepare('UPDATE watchers SET metadata_mapping_id=? WHERE id=? AND (scan_until IS NULL OR scan_until<?) RETURNING id').bind(metadataMappingId,c.req.param('id'),now()).first();
+  if(!updated)throw new HTTPException(409,{message:'A watcher scan is active. Stop it before changing the mapping.'});
+  return c.json({ok:true});
 });
 app.post('/api/watchers/:id/control',async c=>{
   const {operation}=z.object({operation:z.enum(['start','stop','scan'])}).parse(await boundedJson(c.req.raw));
+  if(operation!=='stop'&&!await c.env.DB.prepare('SELECT id FROM watchers WHERE id=? AND metadata_mapping_id IS NOT NULL').bind(c.req.param('id')).first())throw new HTTPException(409,{message:'Choose a metadata mapping before starting this watcher.'});
   const statements=[c.env.DB.prepare(`UPDATE watchers SET enabled=CASE WHEN ?='start' THEN 1 WHEN ?='stop' THEN 0 ELSE enabled END,
     scan_token=CASE WHEN ?='stop' THEN NULL ELSE scan_token END,scan_until=CASE WHEN ?='stop' THEN NULL ELSE scan_until END,
     next_scan=CASE WHEN ? IN ('start','scan') THEN ? ELSE next_scan END WHERE id=? RETURNING *`)
@@ -212,12 +235,12 @@ app.get('/api/worker/work-state',async c=>{
   // Scheduled transfer probes also wake due metadata retries without a browser.
   await maintain(c.env);
   const ready=await c.env.DB.prepare(`SELECT
-    EXISTS(SELECT 1 FROM jobs WHERE ${workerTransferDue} AND ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
+    EXISTS(SELECT 1 FROM jobs WHERE ${workerTransferDue} AND ${sourceTransferCompatibleSql(c.req.header(sourceProtocolHeader))} AND ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
     EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
       WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
-      AND t.next_retry_at<=? AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))}) OR
-    EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready,
-    EXISTS(SELECT 1 FROM jobs WHERE ${workerTransferDue} AND source_url ~ '^https://(joysporn\\.com|www\\.joysporn\\.com|rexporn\\.pro|www\\.rexporn\\.pro)/'
+      AND t.next_retry_at<=? AND ${sourceMetadataCompatibleSql(c.req.header(sourceProtocolHeader))} AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))}) OR
+    EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND ${sourceScanCompatibleSql(c.req.header(sourceProtocolHeader))} AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready,
+    EXISTS(SELECT 1 FROM jobs WHERE ${workerTransferDue} AND ${sourceTransferCompatibleSql(c.req.header(sourceProtocolHeader))} AND source_url ~ '^https://(joysporn\\.com|www\\.joysporn\\.com|rexporn\\.pro|www\\.rexporn\\.pro)/'
       AND ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?))
       AND attempts<max_attempts) AS "browserRequired"`)
     .bind(now(),now()+90,now(),now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now()),now(),now(),now(),now()+90,now()).first<{ready:boolean;browserRequired:boolean}>();
@@ -250,14 +273,14 @@ app.post('/api/worker/claim',async c=>{
   const {workerId}=z.object({workerId:z.string().min(1).max(150)}).parse(await boundedJson(c.req.raw));
   if(c.get('workerRun')&&workerId!==c.get('workerRun'))throw new HTTPException(403,{message:'The worker identity does not match its GitHub run.'});
   await maintain(c.env);
-  const job=await claimJob(c.env,c.get('account'),workerId);
+  const job=await claimJob(c.env,c.get('account'),workerId,c.req.header(sourceProtocolHeader));
   if(job)return c.json({job});
   const pending=await c.env.DB.prepare(`SELECT
-    (SELECT min(available_at) FROM jobs WHERE ${workerTransferDue} AND status='queued' AND stage='processing' AND attempts<max_attempts AND available_at>? AND available_at<=?) AS "nextWakeAt",
+    (SELECT min(available_at) FROM jobs WHERE ${workerTransferDue} AND ${sourceTransferCompatibleSql(c.req.header(sourceProtocolHeader))} AND status='queued' AND attempts<max_attempts AND available_at>? AND available_at<=?) AS "nextWakeAt",
     EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
       WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
-      AND t.next_retry_at<=? AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))}) OR EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS "hasAuxiliary"`)
-    .bind(now(),now()+90,now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now()),now(),now()).first<{nextWakeAt:number|null;hasAuxiliary:boolean}>();
+      AND t.next_retry_at<=? AND ${sourceMetadataCompatibleSql(c.req.header(sourceProtocolHeader))} AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))}) OR EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND ${sourceScanCompatibleSql(c.req.header(sourceProtocolHeader))} AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS "hasAuxiliary"`)
+    .bind(now(),now()+300,now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now()),now(),now()).first<{nextWakeAt:number|null;hasAuxiliary:boolean}>();
   return c.json({job:null,...pending});
 });
 app.post('/api/worker/jobs/:id/heartbeat',async c=>{

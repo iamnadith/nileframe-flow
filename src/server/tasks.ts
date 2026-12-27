@@ -1,3 +1,5 @@
+import {candidateMatchesMapping} from './metadata-job-mapping';
+import {metadataMappingSnapshotInput} from './metadata-mappings';
 import {metadataContentIdentity,metadataContentIdentityHash} from './metadata-content-identity';
 import {currentCohortSnapshot,verifiedCohortCandidate,cohortIdentityConflict,mergeCohortRepair} from './metadata-cohort-repair';
 import {metadataScopeHeader,metadataClaimableSql,metadataClaimableTimes,metadataRunningSql,metadataPublicStatusSql} from './metadata-scope';
@@ -13,11 +15,12 @@ import { destination } from './connections';
 import { boundedJson, digest, now, random, externalJson } from './security';
 import type { ContextEnv } from './types';
 import {indexMetadata} from './metadata-library';
-import {mappedGroups,assertGroupMapping} from './panel-groups';
+import {applyMetadataMapping,assertMetadataMappingSnapshot} from './metadata-mappings';
 import {automaticFields,editorialPatch,metadataCandidate as candidate,metadataProvenance as provenance,verifiedCandidate,preserveVerifiedEnglish,mergeAutomaticMetadata,englishSupplement} from './metadata-auto-policy';
 export {editorialPatch} from './metadata-auto-policy';
 import {metadataRetryAt,metadataRetryLimit} from './metadata-policy';
 import {sourceMetadataUrlSql,supportsSourceMetadata} from './metadata-source';
+import {sourceProtocolHeader,sourceMetadataCompatibleSql,sourceScanCompatibleSql} from './source-protocol';
 
 const normalized=normalizeReferenceCode;
 export const metadataRoutes=new Hono<ContextEnv>();
@@ -78,10 +81,12 @@ workerTasks.post('/metadata/claim',async c=>{
     WHERE id=(SELECT t.id FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE j.panel_deleted_at=0 AND t.attempts<${metadataRetryLimit} AND t.next_retry_at<=? AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested'))
       AND ((t.provider_scope IS DISTINCT FROM 'avdanyu' AND t.provider_scope IS DISTINCT FROM 'release-cohort') OR (t.require_review=0 AND j.status='completed' AND j.metadata_status IN ('synced','partial') AND j.metadata_version=j.metadata_synced_version AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed') AND j.metadata::jsonb->>'automatic'='true' AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)))
       AND ${supportsSourceMetadata(c.req.header(metadataScopeHeader))?'true':`NOT (${sourceMetadataUrlSql})`}
+      AND ${sourceMetadataCompatibleSql(c.req.header(sourceProtocolHeader))}
       AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))} ORDER BY t.created_at LIMIT 1 FOR UPDATE OF t SKIP LOCKED) RETURNING *`)
     .bind(await digest(token),c.get('account'),now()+240,c.get('workerRun'),now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now())).first<{id:string;job_id:string;provider_scope:string|null;cohort_snapshot:string|null}>();
   if(!task)return c.json({task:null});
-  const job=await c.env.DB.prepare('SELECT id,reference_code,title,source_url,metadata_version,metadata,avdanyu_lookup_hash,cohort_lookup_hash,asset_id,upload_id,media_id,generation FROM jobs WHERE id=?').bind(task.job_id).first<{id:string;reference_code:string;title:string;source_url:string;metadata_version:number;metadata:string;avdanyu_lookup_hash:string|null;cohort_lookup_hash:string|null;asset_id:string;upload_id:string;media_id:string|null;generation:number}>();
+  const job=await c.env.DB.prepare('SELECT id,metadata_mapping_snapshot,reference_code,title,source_url,metadata_version,metadata,avdanyu_lookup_hash,cohort_lookup_hash,asset_id,upload_id,media_id,generation FROM jobs WHERE id=?').bind(task.job_id).first<{id:string;metadata_mapping_snapshot:unknown;reference_code:string;title:string;source_url:string;metadata_version:number;metadata:string;avdanyu_lookup_hash:string|null;cohort_lookup_hash:string|null;asset_id:string;upload_id:string;media_id:string|null;generation:number}>();
+  const selectedMapping=job!.metadata_mapping_snapshot?metadataMappingSnapshotInput.parse(job!.metadata_mapping_snapshot):null;
   const contentIdentity=metadataContentIdentity(job!.metadata,job!.reference_code);
   if(task.provider_scope==='avdanyu'&&(!contentIdentity||await metadataContentIdentityHash(contentIdentity)!==job!.avdanyu_lookup_hash)||task.provider_scope==='release-cohort'&&!await currentCohortSnapshot(job!,task.cohort_snapshot)){
     await c.env.DB.batch([
@@ -97,7 +102,7 @@ workerTasks.post('/metadata/claim',async c=>{
     return c.json({task:null});
   }
   const repair=task.provider_scope==='release-cohort';
-  return c.json({task:{id:task.id,jobId:task.job_id,referenceCode:job!.reference_code,...(!repair?{sourceTitle:job!.title,sourceUrl:/^https?:\/\//.test(job!.source_url)?job!.source_url:undefined}:{}),metadataVersion:job!.metadata_version,...(task.provider_scope?{lookupProviders:[task.provider_scope]}:{}),contentIdentity,
+  return c.json({task:{id:task.id,jobId:task.job_id,referenceCode:job!.reference_code,...(!repair?{sourceTitle:job!.title,sourceUrl:/^https?:\/\//.test(job!.source_url)?job!.source_url:undefined}:{}),metadataVersion:job!.metadata_version,...(selectedMapping?{metadataSystem:selectedMapping.system,selectedProviders:selectedMapping.providers}:{}),...(task.provider_scope?{lookupProviders:[task.provider_scope]}:{}),contentIdentity,
     ...(!repair?{textHints:metadataTextHints(job!.metadata,job!.reference_code),providerHints:metadataSourceHints(job!.metadata,job!.reference_code),identityHints:metadataIdentityHints(job!.metadata,job!.reference_code)}:{}),claimToken:token}});
 });
 workerTasks.post('/metadata/:id/reference',async c=>{
@@ -118,8 +123,8 @@ workerTasks.post('/metadata/:id/reference',async c=>{
 });
 workerTasks.post('/metadata/:id/result',async c=>{
   const input=z.object({claimToken:z.string().length(43),candidates:z.array(candidate).max(10),errors:z.array(z.object({provider:z.string().max(100),error:z.string().max(200)})).max(16).default([])}).parse(await boundedJson(c.req.raw,1_000_000));
-  const task=await c.env.DB.prepare(`SELECT t.job_id,t.attempts,t.require_review,t.provider_scope,t.cohort_snapshot,t.created_at,j.source_url,j.reference_code,j.metadata,j.metadata_version,j.avdanyu_lookup_hash,j.cohort_lookup_hash,j.asset_id,j.upload_id,j.media_id,j.generation FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND ${metadataRunningSql(c.req.header(metadataScopeHeader))} AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?`)
-    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;reference_code:string;attempts:number;source_url:string;metadata:string;metadata_version:number;require_review:number;provider_scope:string|null;avdanyu_lookup_hash:string|null;cohort_lookup_hash:string|null;cohort_snapshot:string|null;created_at:number;asset_id:string;upload_id:string;media_id:string|null;generation:number}>();
+  const task=await c.env.DB.prepare(`SELECT t.job_id,t.attempts,t.require_review,t.provider_scope,t.cohort_snapshot,t.created_at,j.metadata_mapping_snapshot,j.source_url,j.reference_code,j.metadata,j.metadata_version,j.avdanyu_lookup_hash,j.cohort_lookup_hash,j.asset_id,j.upload_id,j.media_id,j.generation FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND ${metadataRunningSql(c.req.header(metadataScopeHeader))} AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?`)
+    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;metadata_mapping_snapshot:unknown;reference_code:string;attempts:number;source_url:string;metadata:string;metadata_version:number;require_review:number;provider_scope:string|null;avdanyu_lookup_hash:string|null;cohort_lookup_hash:string|null;cohort_snapshot:string|null;created_at:number;asset_id:string;upload_id:string;media_id:string|null;generation:number}>();
   if(!task)throw new HTTPException(409,{message:'The metadata claim expired.'});
   // The preference controls initiating lookups. A requested full lookup always
   // merges verified fields, even if automatic first fetch is disabled.
@@ -131,7 +136,7 @@ workerTasks.post('/metadata/:id/result',async c=>{
   const currentRepair=repair&&await currentCohortSnapshot(cohortJob,task.cohort_snapshot);
   const admissibleRepair=(value:z.infer<typeof candidate>)=>currentRepair&&(cohortIdentityConflict(value)||verifiedCohortCandidate(value,cohortJob,task.created_at));
   const staleContent=task.provider_scope==='avdanyu'&&(!currentIdentity||input.candidates.some(value=>value.provider==='avdanyu'&&value.projectData.contentId!==contentIdentity?.contentId))||repair&&(!currentRepair||input.candidates.some(value=>!admissibleRepair(value)));
-  const accepted=input.candidates.filter(value=>(!repair||admissibleRepair(value))&&(task.provider_scope!=='avdanyu'||value.provider==='avdanyu'&&currentIdentity&&value.projectData.contentId===contentIdentity?.contentId)&&normalized(value.referenceCode)===normalized(task.reference_code)&&(!value.patch.referenceCode||normalized(value.patch.referenceCode)===normalized(task.reference_code))).map(value=>{
+  const accepted=input.candidates.filter(value=>candidateMatchesMapping(task.metadata_mapping_snapshot,value,task.source_url)&&(!repair||admissibleRepair(value))&&(task.provider_scope!=='avdanyu'||value.provider==='avdanyu'&&currentIdentity&&value.projectData.contentId===contentIdentity?.contentId)&&normalized(value.referenceCode)===normalized(task.reference_code)&&(!value.patch.referenceCode||normalized(value.patch.referenceCode)===normalized(task.reference_code))).map(value=>{
     if(value.patch.title&&normalized(value.patch.title)===normalized(task.reference_code)){
       const patch={...value.patch},proof={...value.provenance};delete patch.title;delete proof.title;
       return {...value,patch,provenance:proof};
@@ -216,17 +221,16 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
   if(metadata.automatic===true&&Number(metadata.projectData?.presentation?.formatVersion??0)<7&&
     await c.env.DB.prepare("SELECT id FROM metadata_tasks WHERE job_id=? AND status IN ('queued','running','scoped_queued','scoped_running')").bind(job.id).first())
     throw new HTTPException(503,{message:'Updated source metadata is being fetched. Retry synchronization shortly.'});
-  // Flow synchronizes source genres as tags. Keep category evidence in the
-  // stored/project metadata, but never author Media Panel categories, including
-  // when replaying an approval saved before this policy existed.
-  const outboundPatch={...metadata.patch},outboundProvenance={...metadata.provenance};
-  delete outboundPatch.categories;delete outboundProvenance.categories;delete outboundPatch.customGroups;
-  const groups=await mappedGroups(c.env,job,metadata);
-  const patch=editorialPatch.parse({...outboundPatch,...(job.reference_code?{referenceCode:job.reference_code}:{}),...(groups.customGroups?{customGroups:groups.customGroups}:{})});
+  let groups:Awaited<ReturnType<typeof applyMetadataMapping>>;
+  try{groups=await applyMetadataMapping(c.env,job,metadata);}catch(error){
+    if(error instanceof HTTPException&&error.message.startsWith('mapping_required:'))return c.json({synced:false,mappingRequired:true});
+    throw error;
+  }
+  const patch=groups.patch,outboundProvenance=groups.provenance;
   if(!Object.keys(patch).length&&!job.metadata_version)return c.json({synced:false});
   const panel=await destination(c.env,job.panel_id);
   const warnings=groups.warnings??[];
-  const projectData:Record<string,unknown>={...metadata.projectData};
+  const projectData:Record<string,unknown>={...metadata.projectData,flowMapping:{id:groups.snapshot.id,revision:groups.snapshot.revision,system:groups.snapshot.system}};
   if(warnings.length)projectData.groupMappingWarnings=warnings;else delete projectData.groupMappingWarnings;
   const authored={patch,provenance:outboundProvenance,projectData,...(groups.groupCatalogRevision!==undefined?{groupCatalogRevision:groups.groupCatalogRevision}:{})};
   async function currentMetadata(){
@@ -234,14 +238,7 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
     if(current.status!=='running')throw new HTTPException(409,{message:'This job has a stop request.'});
     if(current.metadata_version!==job.metadata_version||current.reference_code!==job.reference_code)
       throw new HTTPException(503,{message:'Newer metadata is available. Retry this asset with its current approved version.'});
-    if(groups.mappingVersion!==undefined){
-      try{await assertGroupMapping(c.env,job.panel_id,groups.mappingVersion);}
-      catch(error){
-        if(error instanceof HTTPException&&error.status===409)
-          throw new HTTPException(503,{message:'Metadata group mappings changed. Retry this asset with the current configuration.'});
-        throw error;
-      }
-    }
+    await assertMetadataMappingSnapshot(c.env,job.id,groups.snapshot);
     return current;
   }
   let requestId=metadata.requestId??job.asset_id,baseRevision=job.metadata_revision;
@@ -278,8 +275,8 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
   const status=Object.keys(receipt.conflicts).length?'conflict':receipt.ignored.length||pendingEnglish||incomplete?'partial':'synced';
   const referenceOnly=job.metadata_version===0||metadata.referenceOnly===true;
   await currentMetadata();
-  const changed=await c.env.DB.prepare("UPDATE jobs SET metadata_receipt=?,metadata_revision=?,metadata_synced_version=?,metadata_status=CASE WHEN ?=1 AND ?='synced' THEN metadata_status ELSE ? END WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND metadata_synced_version<? AND metadata_revision<=? AND metadata_version=? AND reference_code=? AND (?::bigint IS NULL OR coalesce((SELECT version FROM panel_group_mappings WHERE panel_id=jobs.panel_id),0)=?)")
-    .bind(JSON.stringify(receipt),receipt.revision,job.metadata_version,Number(referenceOnly),status,status,job.id,job.generation,job.claim_hash,now(),job.metadata_version,receipt.revision,job.metadata_version,job.reference_code,groups.mappingVersion??null,groups.mappingVersion??null).run();
+  const changed=await c.env.DB.prepare("UPDATE jobs SET metadata_receipt=?,metadata_revision=?,metadata_synced_version=?,metadata_status=CASE WHEN ?=1 AND ?='synced' THEN metadata_status ELSE ? END WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND metadata_synced_version<? AND metadata_revision<=? AND metadata_version=? AND reference_code=? AND metadata_mapping_snapshot=?::jsonb")
+    .bind(JSON.stringify(receipt),receipt.revision,job.metadata_version,Number(referenceOnly),status,status,job.id,job.generation,job.claim_hash,now(),job.metadata_version,receipt.revision,job.metadata_version,job.reference_code,JSON.stringify(groups.snapshot)).run();
   if(!changed.meta.changes){
     const current=await currentMetadata();
     if(current.metadata_synced_version===job.metadata_version)return c.json({synced:true});
@@ -292,7 +289,7 @@ workerTasks.post('/scans/claim',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
   const token=random();
   const watcher=await c.env.DB.prepare(`UPDATE watchers SET scan_token=?,scan_account=?,scan_until=?,scan_run_id=? WHERE id=(SELECT id FROM watchers
-    WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?) ORDER BY next_scan LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,provider,category,baseline`)
+    WHERE enabled=1 AND ${sourceScanCompatibleSql(c.req.header(sourceProtocolHeader))} AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?) ORDER BY next_scan LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,provider,category,baseline`)
     .bind(await digest(token),c.get('account'),now()+120,c.get('workerRun'),now(),now()).first();
   return c.json({scan:watcher?{...watcher,claimToken:token}:null});
 });

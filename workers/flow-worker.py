@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 import shutil
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import signal
 import subprocess
 import sys
@@ -367,8 +367,13 @@ def reuse_identity_hints(candidates, hints):
         if isinstance(hint,dict) and hint.get('status')=='verified' and hint.get('originalName') in credited and latin_text(hint.get('name')):
             candidates[0].setdefault('projectData',{}).setdefault('performerLookups',[]).append(hint.copy())
 
-def enrich_cast_profiles(candidates):
-    enrich_javguru_profiles(candidates)
+def enrich_cast_profiles(candidates, *, selected_providers=None):
+    if selected_providers is None or 'javguru' in selected_providers:
+        enrich_javguru_profiles(candidates)
+    # An explicit catalog selection must not secretly broaden into other
+    # profile services. Keep exact credited names when no selected profile
+    # source can verify an English identity.
+    if selected_providers is not None:return
     known={item.get('originalName') for candidate in candidates for item in candidate.get('projectData',{}).get('performerLookups',[]) if item.get('status')=='verified'}
     known.update(entity['originalName'] for candidate in candidates for entity in candidate.get('projectData',{}).get('entities',[])
                  if entity.get('kind')=='performer' and latin_text(entity.get('name')) and isinstance(entity.get('originalName'),str) and not latin_text(entity['originalName'])
@@ -2457,6 +2462,9 @@ def checked_url(value, allow_loopback=False):
 
 
 CUSTOM_SOURCE_SITES = {
+    'HQPorner': {'hosts': {'hqporner.com','www.hqporner.com','m.hqporner.com'}, 'root': 'https://hqporner.com/',
+                 'detail': re.compile(r'^/hdporn/[0-9]+-[A-Za-z0-9_-]+[.]html$'), 'button': None, 'script_hosts': set(),
+                 'encodings': {'utf-8'}},
     'JOSPorn': {'hosts': {'josporn.club', 'www.josporn.club'}, 'root': 'https://josporn.club/',
                 'detail': re.compile(r'^/videos/[0-9]+(?:-[a-z0-9-]+)?/?$'), 'button': None, 'script_hosts': set(),
                 'encodings': {'utf-8'}},
@@ -2503,7 +2511,9 @@ def custom_source_url(provider, value, *, kind='detail'):
             raise ValueError('Invalid provider video URL')
     elif kind == 'listing':
         valid = False
-        if provider == 'JOSPorn':
+        if provider == 'HQPorner':
+            valid = bool(re.fullmatch(r'/(?:|hdporn/[0-9]+/?|random-porn/?|studio/free-brazzers-videos(?:/[0-9]+)?/?|actress/[A-Za-z0-9_-]+(?:/[0-9]+)?/?|categories/?|category/[a-z0-9_-]+(?:/[0-9]+)?/?|top(?:/(?:week|month))?(?:/[0-9]+)?/?)',path))
+        elif provider == 'JOSPorn':
             valid = bool(re.fullmatch(r'/(?:|[a-z][a-z0-9-]*(?:/page/[0-9]+)?|search)/?', path))
         elif provider == 'JoysPorn':
             valid = bool(re.fullmatch(r'/(?:|ilisting\.html|cat/[0-9]+(?:/page/[0-9]+)?|(?:latest|most-popular|top-rated)(?:/page/[0-9]+)?|search(?:/page/[0-9]+)?|page/[0-9]+)/?', path))
@@ -2517,7 +2527,8 @@ def custom_source_url(provider, value, *, kind='detail'):
         host = (parts.hostname or '').lower()
         allowed_media = ((host == 'vstor.top' or host.endswith('.vstor.top'))
                          if provider in {'JoysPorn', 'RexPorn'} else host == 'www.fullporn.to' or host.endswith('.fpvcdn.com') if provider == 'FullPorn' else
-                         host in {'josporn.club','josporn.red','servisehost.com'} or host.endswith('.josporn.red') or host.endswith('.servisehost.com') if provider == 'JOSPorn' else False)
+                         host in {'josporn.club','josporn.red','servisehost.com'} or host.endswith('.josporn.red') or host.endswith('.servisehost.com') if provider == 'JOSPorn' else
+                         host.endswith('.bigcdn.cc') if provider=='HQPorner' else False)
         if (parts.scheme != 'https' or parts.username or parts.password or parts.port not in (None, 443)
                 or parts.fragment or not allowed_media or not path.startswith('/')
                 or not re.search(r'\.mp4(?:/|$)', path, re.I)):
@@ -2531,7 +2542,7 @@ def custom_source_url(provider, value, *, kind='detail'):
 
 def custom_provider_for_url(value):
     """Return the exact custom provider for a validated video-detail URL."""
-    for provider in ('JOSPorn', 'JoysPorn', 'RexPorn', 'FullPorn'):
+    for provider in ('HQPorner','JOSPorn', 'JoysPorn', 'RexPorn', 'FullPorn'):
         try:
             custom_source_url(provider, value, kind='detail')
             return provider
@@ -2587,6 +2598,84 @@ def _jos_rendered_html(address, *, cancel_check=None, deadline=None):
             browser.close()
 
 
+def _hq_embed_url(value):
+    parts,path=_custom_path(value)
+    if (parts.scheme!='https' or parts.hostname not in {'mydaddy.cc','www.mydaddy.cc'}
+            or parts.port not in (None,443) or parts.username or parts.password or parts.fragment
+            or not re.fullmatch(r'/[A-Za-z0-9_./~-]+',path) or len(value)>4096):
+        raise ValueError('Provider embed URL is outside the source allowlist')
+    return value
+
+
+class _SourceResponse:
+    def __init__(self,session,response):
+        self.session,self.response=session,response
+        self.headers=response.headers
+        self.parts=iter(response.iter_content(chunk_size=1024*1024))
+    def __enter__(self): return self
+    def __exit__(self,*_args): self.close()
+    def geturl(self): return self.response.url
+    def read1(self,_size): return next(self.parts,b'')
+    def read(self,size=-1): return self.read1(size)
+    def close(self):
+        try:self.response.close()
+        finally:self.session.close()
+
+
+def _hq_open(address,*,kind='listing',referer='https://hqporner.com/',timeout=12):
+    validate=(lambda value:custom_source_url('HQPorner',value,kind='media')) if kind=='media' else _hq_embed_url if kind=='embed' else lambda value:custom_source_url('HQPorner',value,kind=kind)
+    return _curl_source_open(address,validate=validate,referer=referer,timeout=timeout)
+
+
+def _curl_media_open(provider,address,*,referer,timeout):
+    return _curl_source_open(address,validate=lambda value:custom_source_url(provider,value,kind='media'),referer=referer,timeout=timeout)
+
+
+def _curl_source_open(address,*,validate,referer,timeout):
+    # Independent adapter using the existing MIT curl_cffi dependency and its
+    # maintained standard browser transport, with certificate verification on.
+    from curl_cffi import requests
+    session=requests.Session(impersonate='chrome',headers={'Referer':referer})
+    response=None
+    try:
+        for _ in range(4):
+            address=validate(address)
+            response=session.get(address,allow_redirects=False,stream=True,timeout=timeout)
+            if response.status_code in {301,302,303,307,308}:
+                location=response.headers.get('Location')
+                if not location:raise ValueError('Invalid provider redirect')
+                address=validate(urllib.parse.urljoin(address,location))
+                response.close();response=None
+                continue
+            if not 200<=response.status_code<300:
+                raise urllib.error.HTTPError(address,response.status_code,'Provider request failed',{},None)
+            validate(response.url)
+            return _SourceResponse(session,response)
+        raise ValueError('Too many provider redirects')
+    except Exception:
+        if response is not None:response.close()
+        session.close()
+        raise
+
+
+def _hq_html(address,*,kind='listing',cancel_check=None,deadline=None):
+    from bs4 import BeautifulSoup
+    timeout=12 if deadline is None else min(12,deadline-time.monotonic())
+    if timeout<=0 or _custom_cancelled(cancel_check,deadline):raise StopWork()
+    with _hq_open(address,kind=kind,timeout=timeout) as response:
+        parts,size=[],0
+        while True:
+            if _custom_cancelled(cancel_check,deadline):raise StopWork()
+            chunk=response.read1(1024*1024)
+            if not chunk:break
+            size+=len(chunk)
+            if size>2000000:raise ValueError('Provider response too large')
+            parts.append(chunk)
+        soup=BeautifulSoup(b''.join(parts).decode('utf-8'),'html.parser')
+        soup._flow_source_url=response.geturl()
+        return soup
+
+
 def _custom_fetch_html(provider, url, *, kind='listing', form=None, cancel_check=None, deadline=None):
     config = CUSTOM_SOURCE_SITES.get(provider)
     if not config:
@@ -2617,7 +2706,8 @@ def _custom_fetch_html(provider, url, *, kind='listing', form=None, cancel_check
         remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
         if remaining <= 0:
             raise StopWork()
-        soup = (_jos_rendered_html(address, cancel_check=cancel_check, deadline=deadline) if provider == 'JOSPorn'
+        soup = (_hq_html(address,kind=kind,cancel_check=cancel_check,deadline=deadline) if provider=='HQPorner' else
+                _jos_rendered_html(address, cancel_check=cancel_check, deadline=deadline) if provider == 'JOSPorn'
                 else public_html(address, allowed_hosts=hosts, timeout=max(.2, remaining), form=form))
         _CUSTOM_REQUEST_LAST[parts.hostname] = time.monotonic()
     if _custom_cancelled(cancel_check, deadline):
@@ -2637,7 +2727,9 @@ def _custom_fetch_html(provider, url, *, kind='listing', form=None, cancel_check
 
 
 def _custom_categories(provider, *, cancel_check=None, deadline=None):
-    if provider == 'JOSPorn':
+    if provider == 'HQPorner':
+        url = 'https://hqporner.com/categories'
+    elif provider == 'JOSPorn':
         url = 'https://josporn.club/'
     elif provider == 'JoysPorn':
         url = 'https://joysporn.com/ilisting.html'
@@ -2649,7 +2741,10 @@ def _custom_categories(provider, *, cancel_check=None, deadline=None):
         raise ValueError('Unsupported source provider')
     soup = _custom_fetch_html(provider, url, kind='listing', cancel_check=cancel_check, deadline=deadline)
     found = {}
-    if provider == 'JOSPorn':
+    if provider == 'HQPorner':
+        anchors = soup.select('h3 a[href]')
+        pattern = re.compile(r'^/category/([a-z0-9_-]+)/?$')
+    elif provider == 'JOSPorn':
         anchors = soup.select('#leftcategories a[href]')
         pattern = re.compile(r'^/([a-z][a-z0-9-]+)/?$')
     elif provider == 'JoysPorn':
@@ -2685,11 +2780,24 @@ def _custom_categories(provider, *, cancel_check=None, deadline=None):
 def _custom_base(provider, category, query, category_url=None):
     root = CUSTOM_SOURCE_SITES[provider]['root']
     form = None
+    if provider=='HQPorner' and (category=='feed:performer' or category.startswith('performer:')):
+        value=category[len('performer:'):] if category.startswith('performer:') else query.strip()
+        if category.startswith('performer:'):
+            slug=value
+        elif re.match(r'https?://',value,re.I):
+            parts,path=_custom_path(value)
+            match=re.fullmatch(r'/actress/([A-Za-z0-9_-]{1,120})/?',path)
+            if parts.scheme!='https' or parts.hostname not in CUSTOM_SOURCE_SITES[provider]['hosts'] or parts.username or parts.password or parts.port not in (None,443) or parts.query or parts.fragment or not match:raise ValueError('Invalid provider performer target')
+            slug=match.group(1)
+        else:slug=re.sub(r'\s+','-',value.lower())
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,120}',slug):raise ValueError('Invalid provider performer target')
+        return root+'actress/'+slug,None
     if category.startswith('category:'):
         if not category_url:
             raise ValueError('A verified category URL is required')
         return custom_source_url(provider, category_url, kind='listing'), None
     if query:
+        if provider == 'HQPorner': return root+'?q='+urllib.parse.quote(query,safe=''),None
         if provider == 'JOSPorn':
             return root + 'search/?text=' + urllib.parse.quote(query, safe=''), None
         if provider == 'JoysPorn':
@@ -2700,6 +2808,7 @@ def _custom_base(provider, category, query, category_url=None):
             return root + 'search/?q=' + urllib.parse.quote(query, safe=''), None
         raise ValueError('Search is unavailable for this source')
     feeds = {
+        'HQPorner': {'feed:latest':root,'feed:top-all':root+'top/','feed:top-week':root+'top/week','feed:top-month':root+'top/month','feed:random':root+'random-porn','feed:brazzers':root+'studio/free-brazzers-videos'},
         'JOSPorn': {'feed:latest': root, 'feed:popular': root + 'most-popular-xxx/', 'feed:top-rated': root + 'top-rated-xxx/'},
         'JoysPorn': {'feed:latest': root, 'feed:popular': root + 'most-popular/', 'feed:top-rated': root + 'top-rated/'},
         'RexPorn': {'feed:latest': root, 'feed:popular': root + 'most-popular', 'feed:top-rated': root + 'top-rated'},
@@ -2714,6 +2823,13 @@ def _custom_page_url(provider, base, page):
     if page == 1:
         return base
     parts, path = _custom_path(base)
+    if provider == 'HQPorner':
+        if path=='/' and not parts.query:
+            return urllib.parse.urlunsplit((parts.scheme,parts.netloc,'/hdporn/'+str(page),'',''))
+        if path=='/':
+            params=urllib.parse.parse_qs(parts.query);params['p']=[str(page)]
+            return urllib.parse.urlunsplit((parts.scheme,parts.netloc,path,urllib.parse.urlencode(params,doseq=True),''))
+        return urllib.parse.urlunsplit((parts.scheme,parts.netloc,path.rstrip('/')+'/'+str(page),parts.query,''))
     if provider == 'JOSPorn':
         base_path = path.rstrip('/') or '/latest-updates-video'
         return urllib.parse.urlunsplit((parts.scheme,parts.netloc,base_path+'/page/'+str(page)+'/',parts.query,''))
@@ -2733,7 +2849,60 @@ def _custom_page_url(provider, base, page):
     raise ValueError('Provider pagination is unavailable')
 
 
+def _hq_video_rows(soup,base_url):
+    result={}
+    for card in soup.select('div[class~="6u"]'):
+        anchor=card.select_one('h3.meta-data-title a[href]')
+        if not anchor:continue
+        try:url=custom_source_url('HQPorner',urllib.parse.urljoin(base_url,anchor.get('href','')))
+        except ValueError:continue
+        title=bounded_text(anchor.get_text(' ',strip=True),200)
+        if not title:continue
+        image=card.select_one('img')
+        thumbnail=urllib.parse.urljoin(base_url,(image.get('data-src') or image.get('src') or '') if image else '')
+        try:
+            parsed,_=_custom_path(thumbnail)
+            if (parsed.scheme!='https' or parsed.hostname not in {'hqporner.com','www.hqporner.com','fastporndelivery.hqporner.com'}
+                    or parsed.port not in (None,443) or parsed.username or parsed.password):thumbnail=''
+        except ValueError:thumbnail=''
+        length=card.select_one('.fa-clock-o')
+        date=card.select_one('time[datetime]')
+        result[url]={'url':url,'title':title,'thumbnail':thumbnail,'duration':bounded_text(length.get_text(' ',strip=True),64) if length else '',
+                     'referenceCode':'','publishedAt':parse_date(date.get('datetime')) if date else None}
+    return list(result.values())
+
+
+def _hq_random_rows(soup,base_url,*,cancel_check=None,deadline=None):
+    rows={}
+    for anchor in soup.select('a.image.featured.non-overlay.atfib[href]'):
+        try:url=custom_source_url('HQPorner',urllib.parse.urljoin(base_url,anchor.get('href','')))
+        except ValueError:continue
+        if url in rows:continue
+        if _custom_cancelled(cancel_check,deadline):raise StopWork()
+        detail=_custom_detail('HQPorner',url,cancel_check=cancel_check,deadline=deadline)
+        title=detail.select_one('h1')
+        if not title:continue
+        duration=detail.select_one('li.fa-clock-o')
+        image=detail.select_one('meta[property="og:image"]')
+        thumbnail=image.get('content','') if image else ''
+        try:
+            parsed,_=_custom_path(thumbnail)
+            if parsed.scheme!='https' or parsed.hostname not in {'hqporner.com','fastporndelivery.hqporner.com'} or parsed.username or parsed.password or parsed.port not in (None,443):thumbnail=''
+        except ValueError:thumbnail=''
+        date=detail.select_one('li.fa-calendar')
+        published=hq_date_label(date.get_text(' ',strip=True),time.time()) if date else None
+        if published is not None and 0<=published<=time.time()+86400:
+            if len(_HQ_PUBLICATION_DATES)>=1000:_HQ_PUBLICATION_DATES.pop(next(iter(_HQ_PUBLICATION_DATES)))
+            _HQ_PUBLICATION_DATES[url]=published
+        else:published=None
+        rows[url]={'url':url,'title':bounded_text(title.get_text(' ',strip=True),200),'thumbnail':thumbnail,
+                   'duration':bounded_text(duration.get_text(' ',strip=True),64) if duration else '',
+                   'publishedAt':published,'referenceCode':''}
+    return list(rows.values())
+
+
 def _custom_video_rows(provider, soup, base_url):
+    if provider == 'HQPorner': return _hq_video_rows(soup,base_url)
     if provider == 'JOSPorn':
         pattern = re.compile(r'^/videos/[0-9]+(?:-[a-z0-9-]+)?/?$')
         image_hosts = {'josporn.club','www.josporn.club','josporn.red'}
@@ -2793,7 +2962,7 @@ def _custom_video_rows(provider, soup, base_url):
         published = parse_date(date_node.get('datetime')) if date_node else None
         key = absolute
         result[key] = {'url': absolute, 'title': title, 'thumbnail': thumbnail,
-                       'duration': bounded_text(duration, 64), 'referenceCode': infer_reference_code(absolute, title),
+                       'duration': bounded_text(duration, 64), 'referenceCode': '',
                        'publishedAt': published}
     return list(result.values())
 
@@ -2808,7 +2977,14 @@ def _custom_has_next(provider, soup, base, page):
             _, path = _custom_path(absolute)
         except (TypeError, ValueError):
             continue
-        if provider in {'JoysPorn','JOSPorn'}:
+        if provider=='HQPorner':
+            params=urllib.parse.parse_qs(urllib.parse.urlsplit(absolute).query)
+            number=params.get('p',[''])[0]
+            match=re.search(r'/([0-9]+)/?$',path)
+            if number.isdigit() and int(number)==next_page:
+                try:custom_source_url(provider,absolute,kind='listing');return True
+                except ValueError:pass
+        elif provider in {'JoysPorn','JOSPorn'}:
             match = re.search(r'/page/([0-9]+)/?$', path)
         elif provider == 'RexPorn':
             match = re.search(r'/page-([0-9]+)\.html$', path)
@@ -2850,6 +3026,26 @@ def _full_quality_sources(provider, page_url, soup):
     return sources
 
 
+def _hq_quality_sources(soup,page_url,*,cancel_check=None,deadline=None):
+    iframe=soup.select_one('#playerWrapper iframe[src],.videoWrapper iframe[src]')
+    address=urllib.parse.urljoin(page_url,iframe.get('src','')) if iframe else ''
+    if not address or urllib.parse.urlsplit(address).hostname in CUSTOM_SOURCE_SITES['HQPorner']['hosts']:
+        match=re.search(r"/blocks/(?:alt|native)player[.]php[?]i=//([^'\"\s<>]+)",str(soup))
+        address='https://'+match.group(1) if match else ''
+    if address.startswith('http://'):raise ValueError('Insecure provider embed URL')
+    embed=_hq_html(_hq_embed_url(address),kind='embed',cancel_check=cancel_check,deadline=deadline)
+    addresses=[node.get('href','') for node in embed.select('a[href]')]
+    addresses+=re.findall(r"href\s*=\s*['\"]((?:https?:)?//[^'\"<>\s]+[.]mp4(?:[?][^'\"<>\s]*)?)['\"]",str(embed),re.I)
+    sources={}
+    for item in addresses:
+        try:
+            url=custom_source_url('HQPorner',urllib.parse.urljoin(address,item),kind='media')
+            match=re.search(r'([0-9]{3,4})[.]mp4$',urllib.parse.urlsplit(url).path)
+            if match:sources.setdefault(match.group(1),url)
+        except ValueError:continue
+    return sources
+
+
 def _is_vstor_url(value):
     try:
         parsed, path = _custom_path(value)
@@ -2873,101 +3069,99 @@ def custom_playwright_available():
     return True
 
 
-def _playwright_provider_default(provider, page_url, *, cancel_check=None, deadline=None):
-    config = CUSTOM_SOURCE_SITES.get(provider)
-    if provider not in {'JoysPorn', 'RexPorn'} or not config or not config['button']:
+def _source_choice(page,provider,captured,*,quality=None,inspect_only=False,cancel_check=None,deadline=None):
+    config=CUSTOM_SOURCE_SITES[provider]
+    selector='#download_v [data-c]' if provider=='RexPorn' else '#loadlinks [data-c]'
+    def stopped():
+        if _custom_cancelled(cancel_check,deadline): raise StopWork()
+    stopped()
+    captured['phase']='bootstrap';captured['bootstrap'].clear()
+    page.locator(config['button']).first.click(timeout=5000)
+    choices=page.locator(selector)
+    # Enumerate even when the bootstrap click already requested the default.
+    try:choices.first.wait_for(state='visible',timeout=3000)
+    except Exception:pass
+    visible={}
+    for index in range(min(choices.count(),32)):
+        stopped()
+        choice=choices.nth(index)
+        if not choice.is_visible():continue
+        match=re.search(r'(?<![0-9])([1-9][0-9]{2,3})(?:\s*p)?(?![0-9])',choice.inner_text(timeout=1000),re.I)
+        if match:visible.setdefault(match.group(1),index)
+    options=sorted(visible,key=int,reverse=True)
+    def wait_for(phase):
+        until=time.monotonic()+8
+        if deadline is not None:until=min(until,deadline)
+        first_at=None
+        while time.monotonic()<until:
+            stopped()
+            urls=captured[phase]
+            if len(urls)>1:raise ValueError('Provider exposed ambiguous media requests')
+            if urls:
+                if first_at is None:first_at=time.monotonic()
+                if time.monotonic()-first_at>=.35:return urls[0]
+            page.wait_for_timeout(100)
+        raise ValueError('Provider default download did not expose a direct media request')
+    if inspect_only:
+        if options:return {'options':options}
+        try:wait_for('bootstrap')
+        except ValueError:return {'options':[]}
+        return {'options':['provider-default']}
+    if quality=='provider-default' and captured['bootstrap']:
+        return {'options':options or ['provider-default'],'quality':'provider-default','url':wait_for('bootstrap')}
+    if options:
+        selected=options[-1] if quality=='lowest' else options[0] if quality in {'highest','provider-default'} else quality
+        if selected not in visible:raise ValueError('Requested provider quality is not available on the current detail page')
+        captured['phase']='selected';captured['selected'].clear()
+        choices.nth(visible[selected]).click(timeout=5000)
+        return {'options':options,'quality':selected,'url':wait_for('selected')}
+    if quality not in {'highest','lowest','provider-default'}:
+        raise ValueError('Requested provider quality is not available on the current detail page')
+    return {'options':['provider-default'],'quality':'provider-default','url':wait_for('bootstrap')}
+
+
+def _playwright_provider_source(provider,page_url,*,quality=None,inspect_only=False,cancel_check=None,deadline=None):
+    config=CUSTOM_SOURCE_SITES.get(provider)
+    if provider not in {'JoysPorn','RexPorn'} or not config or not config['button']:
         raise ValueError('Provider default download is unavailable')
     if not custom_playwright_available():
         raise ValueError('Provider default download is not enabled on this runner')
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        raise ValueError('The standard Playwright browser runtime is not installed') from None
-    if _custom_cancelled(cancel_check, deadline):
-        raise StopWork()
-    timeout = 12000
-    if deadline is not None:
-        timeout = min(timeout, max(1, int((deadline - time.monotonic()) * 1000)))
-    direct = []
+    from playwright.sync_api import sync_playwright
+    if _custom_cancelled(cancel_check,deadline):raise StopWork()
+    timeout=12000 if deadline is None else min(12000,max(1,int((deadline-time.monotonic())*1000)))
+    captured={'phase':'inactive','bootstrap':[],'selected':[]}
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, channel='chromium', timeout=timeout)
+        browser=playwright.chromium.launch(headless=True,channel='chromium',timeout=timeout)
         try:
-            context = browser.new_context(accept_downloads=False)
-
+            context=browser.new_context(accept_downloads=False)
             def filter_request(route):
-                request = route.request
+                request=route.request
                 try:
-                    parsed = urllib.parse.urlsplit(request.url)
-                    host = (parsed.hostname or '').lower()
+                    parsed=urllib.parse.urlsplit(request.url);host=(parsed.hostname or '').lower()
                     if _is_vstor_url(request.url):
-                        if not direct:
-                            direct.append(custom_source_url(provider, request.url, kind='media'))
-                        route.abort()
-                        return
-                    if (parsed.scheme == 'https' and parsed.port in (None, 443)
-                            and (host in config['hosts'] or host in config['script_hosts'])
-                            and request.resource_type != 'media'):
-                        route.continue_()
-                        return
-                except (TypeError, ValueError):
-                    pass
+                        url=custom_source_url(provider,request.url,kind='media')
+                        if captured['phase'] in {'bootstrap','selected'}:
+                            targets=captured[captured['phase']]
+                            if url not in targets:targets.append(url)
+                        route.abort();return
+                    if (parsed.scheme=='https' and parsed.port in (None,443)
+                            and host in config['hosts'] | config['script_hosts'] and request.resource_type!='media'):
+                        route.continue_();return
+                except (TypeError,ValueError):pass
                 route.abort()
-
-            context.route('**/*', filter_request)
-            page = context.new_page()
-            response = page.goto(page_url, wait_until='domcontentloaded', timeout=timeout)
-            if response is None:
-                raise ValueError('Provider detail page was not available')
-            if not 200 <= response.status < 300:
+            context.route('**/*',filter_request)
+            page=context.new_page();response=page.goto(page_url,wait_until='domcontentloaded',timeout=timeout)
+            if response is None:raise ValueError('Provider detail page was not available')
+            if not 200<=response.status<300:
                 raise urllib.error.HTTPError(page_url,response.status,'Provider page request failed',{},None)
-            try:
-                page.locator(config['button']).first.wait_for(state='visible', timeout=timeout)
-            except Exception:
-                pass
-            title_text = page.title().casefold()
-            try:
-                page_text = page.locator('body').inner_text(timeout=min(1000, timeout)).casefold()[:20000]
-            except Exception:
-                page_text = ''
-            control_present = page.locator(config['button']).count() > 0
-            if _custom_is_challenge(title_text, page.content()[:100000], control_present):
+            try:page.locator(config['button']).first.wait_for(state='visible',timeout=timeout)
+            except Exception:pass
+            title=page.title().casefold();control=page.locator(config['button']).first
+            if _custom_is_challenge(title,page.content()[:100000],control.count()>0):
                 raise ValueError('Provider access challenge; automatic download is disabled')
-            if _custom_cancelled(cancel_check, deadline):
-                raise StopWork()
-            button = page.locator(config['button']).first
-            if not button.count() or not button.is_visible():
-                raise ValueError('Provider default download control is unavailable')
-            button.click(timeout=min(5000, timeout))
-            # Some sites expose a visible quality chooser before requesting a
-            # file. Use its normal click handler; do not inspect hidden tokens.
-            if not direct:
-                choices = page.locator('[data-c]')
-                try:
-                    choices.first.wait_for(state='visible', timeout=min(3000, timeout))
-                except Exception:
-                    pass
-                visible = []
-                for index in range(min(choices.count(), 32)):
-                    choice = choices.nth(index)
-                    if not choice.is_visible():
-                        continue
-                    match = re.search(r'(\d{3,4})\s*p?', choice.inner_text(timeout=min(1000, timeout)), re.I)
-                    if match:
-                        visible.append((int(match.group(1)), index))
-                if visible and not direct:
-                    choices.nth(max(visible)[1]).click(timeout=min(5000, timeout))
-            wait_until = time.monotonic() + min(8, max(.1, timeout / 1000))
-            if deadline is not None:
-                wait_until = min(wait_until, deadline)
-            while not direct and time.monotonic() < wait_until:
-                if _custom_cancelled(cancel_check, deadline):
-                    raise StopWork()
-                page.wait_for_timeout(100)
-            if not direct:
-                raise ValueError('Provider default download did not expose a direct media request')
-        finally:
-            browser.close()
-    return direct[0]
+            if not control.count() or not control.is_visible():raise ValueError('Provider default download control is unavailable')
+            return _source_choice(page,provider,captured,quality=quality,inspect_only=inspect_only,cancel_check=cancel_check,deadline=deadline)
+        finally:browser.close()
 
 
 def _probe_custom_media(source_url, referer, *, timeout=8, cancel_check=None, deadline=None):
@@ -3008,8 +3202,39 @@ def _custom_detail(provider, page_url, *, cancel_check=None, deadline=None):
     return _custom_fetch_html(provider, page_url, kind='detail', cancel_check=cancel_check, deadline=deadline)
 
 
-def _custom_metadata_detail(provider, page_url, *, deadline=None):
-    soup = _custom_detail(provider, page_url, deadline=deadline)
+_HQ_PUBLICATION_DATES={}
+
+
+def hq_date_label(value,fetched_at):
+    value=value.strip().casefold()
+    day=datetime.fromtimestamp(fetched_at,timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0)
+    if value=='today':return int(day.timestamp())
+    if value=='yesterday':return int((day-timedelta(days=1)).timestamp())
+    relative=re.fullmatch(r'([0-9]{1,4}) (day|week|hour|minute)s? ago',value)
+    if relative:
+        count=int(relative.group(1));unit=relative.group(2)
+        delta=timedelta(**{unit+'s':count})
+        return int(((day if unit in {'day','week'} else datetime.fromtimestamp(fetched_at,timezone.utc))-delta).timestamp())
+    for pattern in ['%d %B %Y','%d %b %Y','%B %d, %Y','%Y-%m-%d']:
+        try:return int(datetime.strptime(value,pattern).replace(tzinfo=timezone.utc).timestamp())
+        except ValueError:pass
+    return None
+
+
+def hq_publication_date(url,*,deadline=None):
+    url=custom_source_url('HQPorner',url)
+    if url in _HQ_PUBLICATION_DATES:return _HQ_PUBLICATION_DATES[url]
+    page=_custom_detail('HQPorner',url,deadline=deadline)
+    date=page.select_one('li.fa-calendar')
+    result=hq_date_label(date.get_text(' ',strip=True),time.time()) if date else None
+    if result is not None and 0<=result<=time.time()+86400:
+        if len(_HQ_PUBLICATION_DATES)>=1000:_HQ_PUBLICATION_DATES.pop(next(iter(_HQ_PUBLICATION_DATES)))
+        _HQ_PUBLICATION_DATES[url]=result
+    return result
+
+
+def _custom_metadata_detail(provider, page_url, *, detail_soup=None, deadline=None):
+    soup = detail_soup if detail_soup is not None else _custom_detail(provider, page_url, deadline=deadline)
     labels = soup.select('#info_v .rtt')
     if not labels:
         return soup
@@ -3047,7 +3272,7 @@ def custom_display_text(value,font):
 
 def custom_source_metadata(provider, page_url, *, detail_soup=None, deadline=None):
     page_url = custom_source_url(provider,page_url,kind='detail')
-    soup = detail_soup if detail_soup is not None else _custom_metadata_detail(provider,page_url,deadline=deadline)
+    soup = _custom_metadata_detail(provider,page_url,detail_soup=detail_soup,deadline=deadline)
     name = 'source-' + provider.lower()
     proof = {'provider':name,'referenceCode':'','sourceUrl':page_url,
              'fetchedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
@@ -3075,27 +3300,41 @@ def custom_source_metadata(provider, page_url, *, detail_soup=None, deadline=Non
     record=next((row for row in records if isinstance(row,dict) and
                  any(kind in {'Movie','VideoObject'} for kind in values(row.get('@type'))) and
                  (not row.get('url') or row.get('url')==page_url)),{})
-    title=text(record.get('name') or node_text(soup.select_one('h1')) or
-               node_text(soup.select_one('meta[property="og:title"]')),255)
+    raw_title=text(record.get('name') or node_text(soup.select_one('h1')) or
+               node_text(soup.select_one('meta[property="og:title"]')),4096)
+    title=bounded_text(raw_title,255)
     if title: patch['title']=title
-    description=text(record.get('description') or node_text(soup.select_one('[itemprop="description"]')) or
-                     node_text(soup.select_one('.block-details .description')),1000)
-    if description and description.casefold()!=title.casefold(): patch['semanticDescription']=description
+    if raw_title!=title:project['originalTitle']=raw_title
+    raw_description=text(record.get('description') or node_text(soup.select_one('[itemprop="description"]')) or
+                     node_text(soup.select_one('.story_description')) or node_text(soup.select_one('.block-details .description')) or node_text(soup.select_one('meta[name="description"]')),4096)
+    if raw_description and raw_description.casefold()!=raw_title.casefold(): patch['semanticDescription']=bounded_text(raw_description,1000)
     cast=values(record.get('actor'))+values(record.get('actors'))
     tags=values(record.get('genre'))
     if provider=='FullPorn':
         cast += [node.get_text(' ',strip=True) for node in soup.select('.block-details a[href*="/models/"]')]
         tags += [node.get_text(' ',strip=True) for node in soup.select('.block-details a[href*="/categories/"]')]
+    elif provider=='HQPorner':
+        cast += [node.get_text(' ',strip=True) for node in soup.select('li.fa-star-o a[href*="/actress/"]')]
+        tags += [node.get_text(' ',strip=True) for node in soup.select('a.tag-link[href*="/category/"]')]
+    elif provider=='JoysPorn':
+        cast += [node.get_text(' ',strip=True) for node in soup.select('.vid_info a[href*="/models/"],.vid_info a[href*="/pornstars/"]')]
+        tags += [node.get_text(' ',strip=True) for node in soup.select('.vid_info a[href*="/tags/"]')]
+    elif provider=='JOSPorn':
+        story=soup.select_one('.story_description')
+        if story:
+            raw=story.get_text(' ',strip=True)
+            names=re.match(r'^Pornstars?\s*:\s*(.+?)(?:\s+-\s+|$)',raw,re.I)
+            if names:cast += [part.strip() for part in names.group(1).split(',')]
+            known={urllib.parse.urljoin(page_url,node.get('href','')) for node in soup.select('#leftcategories a[href]')}
+            scope=story.find_parent(id='dle-content') or story.parent
+            tag_nodes=scope.select('a[href]') if 'contentlist' in (scope.get('class') or []) else scope.select('.contentlist a[href]')
+            tags += [node.get_text(' ',strip=True) for node in tag_nodes if urllib.parse.urljoin(page_url,node.get('href','')) in known]
     elif provider=='RexPorn':
-        cast += [node.get_text(' ',strip=True) for node in soup.select('#info_v a[href*="/pornstar/"]') if not node.find_parent(class_='rtt')]
-        # Rendered labels retain the marker, so accept them only when this
-        # collector actually requested the ordinary rendered page.
-        if detail_soup is None:
-            cast += [node.get_text(' ',strip=True) for node in soup.select('#info_v .rtt a[href*="/pornstar/"]')]
+        cast += [node.get_text(' ',strip=True) for node in soup.select('#info_v a[href*="/pornstar/"]')]
         tags += [node.get_text(' ',strip=True).lstrip('#') for node in soup.select('#info_v a[href*="/videos/"]')]
     studio_values=values(record.get('productionCompany'))
     if provider=='FullPorn': studio_values += [node.get_text(' ',strip=True) for node in soup.select('.block-details a[href*="/sites/"]')]
-    if provider=='RexPorn' and detail_soup is None: studio_values += [node.get_text(' ',strip=True) for node in soup.select('#info_v a[href*="/channel/"]')]
+    if provider=='RexPorn': studio_values += [node.get_text(' ',strip=True) for node in soup.select('#info_v a[href*="/channel/"]')]
     cast=unique(cast)
     if cast and len(cast)<=128: patch['performers']=cast
     tags=unique(tags)
@@ -3103,7 +3342,35 @@ def custom_source_metadata(provider, page_url, *, detail_soup=None, deadline=Non
     if tags: patch['tags']=tags[:24]
     studios=unique(studio_values,255)
     if len(studios)==1: patch['studio']=studios[0]
+    if provider=='FullPorn' and title:
+        parts=raw_title.split(' - ');credit_names={value.casefold() for value in cast+studios}
+        while len(parts)>1 and parts[0].strip().casefold() in credit_names:parts.pop(0)
+        cleaned=' - '.join(parts).strip()
+        if cleaned and cleaned!=title:
+            project['originalTitle']=raw_title
+            project['titleCleanup']={'method':'leading-source-credits','originalTitle':raw_title}
+            title=bounded_text(cleaned,255);patch['title']=title
     if not title: raise ValueError('Provider metadata page did not expose a video title')
+    duration=text(record.get('duration') or node_text(soup.select_one('[itemprop="duration"]')) or node_text(soup.select_one('li.fa-clock-o')),80)
+    if not duration and provider=='JoysPorn':
+        match=re.search(r'Duration:\s*((?:[0-9]+:)?[0-9]{1,2}:[0-9]{2})',' '.join(node.get_text(' ',strip=True) for node in soup.select('.vid_info')),re.I)
+        if match:duration=match.group(1)
+    if duration:
+        project['duration']=duration
+        clock=re.fullmatch(r'(?:(\d+):)?([0-5]?\d):([0-5]\d)',duration)
+        iso=re.fullmatch(r'PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?',duration,re.I)
+        if clock or iso:
+            units=(clock or iso).groups();seconds=sum(int(value or 0)*factor for value,factor in zip(units,[3600,60,1]))
+            if seconds:project['durationMinutes']=round(seconds/60,3)
+    date_node=soup.select_one('time,[itemprop="uploadDate"],li.fa-calendar')
+    date_label=text(record.get('uploadDate') or (date_node.get('datetime') or node_text(date_node) if date_node else ''),100)
+    if date_label:
+        project['sourcePublicationLabel']=date_label
+        published=parse_date(date_label) or hq_date_label(date_label,time.time())
+        if published is not None and 0<=published<=time.time()+86400:
+            project['publishedAt']=published
+            project['publicationDatePrecision']='day' if date_label.casefold() in {'today','yesterday'} or 'ago' in date_label.casefold() else 'source'
+    project['fieldProvenance']={field:dict(proof) for field in ['duration','durationMinutes','publishedAt','sourcePublicationLabel'] if field in project}
     project['missingFields']=[key for key in ['semanticDescription','performers','tags','studio'] if key not in patch]
     return {'provider':name,'referenceCode':'','patch':patch,
             'provenance':{field:dict(proof) for field in patch},'projectData':project}
@@ -3123,17 +3390,16 @@ def _jos_quality_sources(soup, page_url):
 def custom_quality(provider, page_url, *, cancel_check=None, deadline=None, detail_soup=None):
     """Resolve truthful quality options without returning signed media URLs."""
     page_url = custom_source_url(provider, page_url, kind='detail')
-    if provider in {'FullPorn','JOSPorn'}:
+    if provider in {'FullPorn','JOSPorn','HQPorner'}:
         soup = detail_soup or _custom_detail(provider, page_url, cancel_check=cancel_check, deadline=deadline)
-        sources = _jos_quality_sources(soup,page_url) if provider == 'JOSPorn' else _full_quality_sources(provider, page_url, soup)
+        sources = _hq_quality_sources(soup,page_url,cancel_check=cancel_check,deadline=deadline) if provider=='HQPorner' else _jos_quality_sources(soup,page_url) if provider == 'JOSPorn' else _full_quality_sources(provider, page_url, soup)
         options = sorted(sources, key=int, reverse=True)
         return {'status': 'available' if options else 'unavailable', 'options': options}
     if provider in {'JoysPorn', 'RexPorn'}:
         if not custom_playwright_available():
             return {'status': 'unavailable', 'options': []}
-        source_url = _playwright_provider_default(provider, page_url, cancel_check=cancel_check, deadline=deadline)
-        _probe_custom_media(source_url, page_url, cancel_check=cancel_check, deadline=deadline)
-        return {'status': 'available', 'options': ['provider-default']}
+        result=_playwright_provider_source(provider,page_url,inspect_only=True,cancel_check=cancel_check,deadline=deadline)
+        return {'status':'available' if result['options'] else 'unavailable','options':result['options']}
     # JOSPorn is intentionally unsupported when the public endpoint returns a
     # challenge. No browser challenge-solving or hidden-token path is used.
     soup = _custom_detail(provider, page_url, cancel_check=cancel_check, deadline=deadline)
@@ -3146,13 +3412,11 @@ def resolve_custom_media_source(provider, page_url, quality, *, cancel_check=Non
     """Resolve one source for a transfer; the ephemeral URL must not be persisted."""
     page_url = custom_source_url(provider, page_url, kind='detail')
     if provider in {'JoysPorn', 'RexPorn'}:
-        if quality != 'provider-default':
-            raise ValueError('This provider exposes only its visible default download quality')
-        source_url = _playwright_provider_default(provider, page_url, cancel_check=cancel_check, deadline=deadline)
-        custom_source_url(provider, source_url, kind='media')
-        return {'url': source_url, 'quality': quality, 'referer': page_url, 'provider': provider}
+        result=_playwright_provider_source(provider,page_url,quality=quality,cancel_check=cancel_check,deadline=deadline)
+        source_url=custom_source_url(provider,result['url'],kind='media')
+        return {'url':source_url,'quality':result['quality'],'referer':page_url,'provider':provider}
     soup = _custom_detail(provider, page_url, cancel_check=cancel_check, deadline=deadline)
-    sources = _jos_quality_sources(soup,page_url) if provider == 'JOSPorn' else _full_quality_sources(provider, page_url, soup)
+    sources = _hq_quality_sources(soup,page_url,cancel_check=cancel_check,deadline=deadline) if provider=='HQPorner' else _jos_quality_sources(soup,page_url) if provider == 'JOSPorn' else _full_quality_sources(provider, page_url, soup)
     if not sources:
         raise ValueError('Provider detail page did not expose a direct MP4 source')
     available = sorted(sources, key=int)
@@ -3175,6 +3439,7 @@ def custom_download_failure(error):
         'Provider detail page was not available': 'source_page_unavailable',
         'Provider access challenge; automatic download is disabled': 'source_access_challenge',
         'Provider default download control is unavailable': 'source_control_missing',
+        'Provider exposed ambiguous media requests': 'source_ambiguous_media',
         'Provider default download did not expose a direct media request': 'source_link_missing',
         'Provider detail page did not expose a direct MP4 source': 'source_link_missing',
         'Requested provider quality is not available on the current detail page': 'source_quality_unavailable',
@@ -3222,7 +3487,8 @@ def download_custom_media_source(provider, page_url, quality, folder, cancel, pr
     if timeout <= 0 or cancel.is_set():
         raise StopWork()
     try:
-        with urllib.request.build_opener(StrictSourceRedirect()).open(request, timeout=timeout) as response:
+        opened=(_curl_media_open(provider,source_url,referer=resolved['referer'],timeout=timeout) if provider in {'HQPorner','FullPorn'} else urllib.request.build_opener(StrictSourceRedirect()).open(request, timeout=timeout))
+        with opened as response:
             final_url = response.geturl()
             custom_source_url(provider,final_url,kind='media')
             content_type = (response.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
@@ -3267,21 +3533,33 @@ def custom_browse_listing(task, *, cancel_check=None, deadline=None):
         category = 'feed:latest'
     page, offset = task.get('page', 1), task.get('offset', 0)
     query = str(task.get('query') or '').strip()
-    if type(page) is not int or not 1 <= page <= 10000 or type(offset) is not int or not 0 <= offset <= 100000 or len(query) > 120:
+    if type(page) is not int or not 1 <= page <= 10000 or type(offset) is not int or not 0 <= offset <= 100000 or len(query) > (2048 if category in {'__quality__','__details__'} or provider=='HQPorner' and category=='feed:performer' else 120):
         raise ValueError('Invalid browse request')
     if category == '__categories__':
         if query or page != 1 or offset:
             raise ValueError('Invalid category discovery request')
         return {'categories': _custom_categories(provider, cancel_check=cancel_check, deadline=deadline),
                 'items': [], 'hasNext': False, 'nextOffset': None}
-    if category == '__quality__':
+    if category in {'__quality__','__details__'}:
         page_url = custom_source_url(provider, query, kind='detail')
         detail = _custom_detail(provider, page_url, cancel_check=cancel_check, deadline=deadline)
         title_node = detail.select_one('h1') or detail.select_one('meta[property="og:title"]') or detail.select_one('title')
         title = (title_node.get('content') if title_node and title_node.name == 'meta' else title_node.get_text(' ', strip=True) if title_node else '')
         title = bounded_text(title, 200).strip()
-        item = {'url': page_url, 'title': title or 'Video detail', 'thumbnail': '', 'duration': '', 'referenceCode': infer_reference_code(page_url, title),
-            'quality': custom_quality(provider, page_url, cancel_check=cancel_check, deadline=deadline, detail_soup=detail)}
+        try:
+            qualities=custom_quality(provider,page_url,cancel_check=cancel_check,deadline=deadline,detail_soup=detail)
+        except (StopWork,RemoteError):raise
+        except Exception:
+            if category!='__details__':raise
+            qualities={'status':'unavailable','options':[]}
+        item = {'url': page_url, 'title': title or 'Video detail', 'thumbnail': '', 'duration': '', 'referenceCode': '',
+            'quality': qualities}
+        if category=='__details__':
+            metadata=custom_source_metadata(provider,page_url,detail_soup=detail,deadline=deadline)
+            item['metadata']=metadata
+            item['title']=bounded_text(metadata['patch'].get('title') or title,200)
+            item['duration']=metadata['projectData'].get('duration','')
+            item['publishedAt']=metadata['projectData'].get('publishedAt')
         return {'items': [item], 'hasNext': False, 'nextOffset': None}
     category_url = query if category.startswith('category:') else None
     search_query = '' if category_url else query
@@ -3306,7 +3584,7 @@ def custom_browse_listing(task, *, cancel_check=None, deadline=None):
     else:
         url = _custom_page_url(provider, base, page)
     soup = _custom_fetch_html(provider, url, kind='listing', form=form, cancel_check=cancel_check, deadline=deadline)
-    rows = _custom_video_rows(provider, soup, url)
+    rows = (_hq_random_rows(soup,url,cancel_check=cancel_check,deadline=deadline) if provider=='HQPorner' and category=='feed:random' else _custom_video_rows(provider, soup, url))
     has_source_next = _custom_has_next(provider, soup, base, page)
     items, next_offset = [], None
     for index in range(offset, len(rows)):
@@ -3455,7 +3733,7 @@ class Worker:
             if timeout <= 0:
                 raise TimeoutError('Control API recovery deadline expired')
         try:
-            return json_request(self.origin + '/api/worker' + path, self.token, data, headers={'X-Flow-Metadata-Scopes':'jav321,saved-text,avdanyu,release-cohort,source-page'},expected_origin=self.origin, timeout=timeout)
+            return json_request(self.origin + '/api/worker' + path, self.token, data, headers={'X-Flow-Metadata-Scopes':'jav321,saved-text,avdanyu,release-cohort,source-page','X-Flow-Source-Protocol':'3'},expected_origin=self.origin, timeout=timeout)
         except RemoteError as error:
             error.operation=error.operation or operation
             raise
@@ -3587,7 +3865,7 @@ class Worker:
                 exception_type=type(error).__name__
                 if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}',exception_type): exception_type='Exception'
                 print('Flow source failure provider='+provider+' operation='+operation[0]+' code='+reason+' exception='+exception_type,file=sys.stderr,flush=True)
-                status=403 if reason in {'source_http_403','source_access_challenge'} else 404 if reason=='source_http_404' else 410 if reason=='source_http_410' else 409 if reason in {'source_quality_unavailable','source_browser_missing'} else 502
+                status=403 if reason in {'source_http_403','source_access_challenge'} else 404 if reason=='source_http_404' else 410 if reason=='source_http_410' else 409 if reason in {'source_quality_unavailable','source_browser_missing','source_ambiguous_media'} else 502
                 raise RemoteError(status, reason, 'The selected source could not be resolved or downloaded.',
                                   operation=operation[0]) from None
         else:
@@ -3744,7 +4022,7 @@ class Worker:
             outcome='blocked' if blocked else 'retry' if error.status>=500 or error.status==429 else 'failed'
             code='dashboard_authorization_required' if dashboard_blocked else 'panel_approval_required' if blocked else error.code
             self.release(job,outcome,code)
-            safe_code=code if code in {'dashboard_authorization_required','panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete','source_settings_invalid','source_resolution_failed','source_download_failed','source_browser_missing','source_page_unavailable','source_access_challenge','source_control_missing','source_link_missing','source_storage_insufficient','source_not_video','source_timeout','source_connection_failed','source_quality_unavailable','source_http_403','source_http_404','source_http_410','source_http_429','source_http_500','source_http_502','source_http_503','source_http_504','source_http_failed','unsafe_download_destination'} else 'request_failed'
+            safe_code=code if code in {'dashboard_authorization_required','panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete','source_settings_invalid','source_resolution_failed','source_download_failed','source_browser_missing','source_page_unavailable','source_access_challenge','source_control_missing','source_link_missing','source_storage_insufficient','source_not_video','source_timeout','source_connection_failed','source_quality_unavailable','source_ambiguous_media','source_http_403','source_http_404','source_http_410','source_http_429','source_http_500','source_http_502','source_http_503','source_http_504','source_http_failed','unsafe_download_destination'} else 'request_failed'
             asset=job['asset_id'] if re.fullmatch(r'[0-9a-fA-F-]{36}',str(job.get('asset_id') or '')) else 'unknown'
             stage=job.get('stage') if job.get('stage') in STAGES else 'unknown'
             operation=error.operation if error.operation in {'claim_transfer','sync_metadata','checkpoint','destination','heartbeat','release','panel_upload_status','panel_create_upload','panel_upload_part_grant','panel_complete_upload','panel_registration','validate_source','resolve_source','download_source'} else 'transfer'
@@ -3824,8 +4102,8 @@ class Worker:
                     return outcomes
                 if metadata.get('task') or scan or result.get('hasAuxiliary'):
                     continue
-                if valid_epoch(result.get('nextWakeAt')) and 0 < result['nextWakeAt'] - time.time() <= 90:
-                    remaining = min(epoch_deadline(result['nextWakeAt'], 90), self.deadline - 45) - time.monotonic()
+                if valid_epoch(result.get('nextWakeAt')) and 0 < result['nextWakeAt'] - time.time() <= 300:
+                    remaining = min(epoch_deadline(result['nextWakeAt'], 300), self.deadline - 45) - time.monotonic()
                     if remaining > 0:
                         self.stop.wait(min(30, remaining))
                         continue
@@ -3845,9 +4123,41 @@ class Worker:
 
     def _lookup_metadata(self, task):
         task = dict(task)
+        explicit_selection='metadataSystem' in task or 'selectedProviders' in task
+        system=task.get('metadataSystem')
+        selected=None
+        def selection_error(message):
+            self.api('/metadata/'+task['id']+'/result',{'claimToken':task['claimToken'],'candidates':[],
+                     'errors':[{'provider':'metadata-selection','error':message}]})
+        if explicit_selection:
+            providers=task.get('selectedProviders')
+            if not isinstance(system,str) or system not in {'jav','source','by-source'}:
+                selection_error('Unsupported metadata system.');return
+            if not isinstance(providers,list) or any(not isinstance(provider,str) or provider not in METADATA_PROVIDERS for provider in providers):
+                selection_error('Unsupported metadata provider selection.');return
+            selected=frozenset(providers)
+            if system in {'jav','by-source'} and not selected:
+                selection_error('Select at least one JAV metadata provider.');return
+            if system=='source' and selected:
+                selection_error('Source-page metadata does not accept JAV metadata providers.');return
         scope=task.get('lookupProviders')
-        if scope is not None and scope not in (['jav321'],['saved-text'],['avdanyu'],['release-cohort']):raise ValueError('Unsupported metadata lookup scope')
-        source_provider = custom_provider_for_url(task.get('sourceUrl','')) if scope is None else None
+        if scope is not None and scope not in (['jav321'],['saved-text'],['avdanyu'],['release-cohort']):
+            if explicit_selection:selection_error('Unsupported metadata lookup scope.');return
+            raise ValueError('Unsupported metadata lookup scope')
+        if explicit_selection and system=='source' and scope is not None:
+            selection_error('Source-page metadata cannot run a JAV metadata repair.');return
+        custom_provider=custom_provider_for_url(task.get('sourceUrl','')) if scope is None or explicit_selection else None
+        source_provider = custom_provider if scope is None and system!='jav' else None
+        if explicit_selection and system=='source' and not source_provider:
+            selection_error('Source-page metadata is unavailable for this URL.');return
+        if explicit_selection and system=='by-source' and custom_provider and scope is not None:
+            selection_error('This source page cannot run a JAV metadata repair.');return
+        if explicit_selection and system=='jav':
+            release=task.get('referenceCode')
+            normalized=re.sub('[\u2010\u2011\u2013\u2014_]', '-',unicodedata.normalize('NFKC',release)).strip().upper() if isinstance(release,str) else ''
+            if not normalized or infer_reference_code(normalized)!=normalized:
+                selection_error('JAV metadata requires an explicit Release code.');return
+            task['referenceCode']=normalized
         if source_provider:
             try:
                 value = custom_source_metadata(source_provider,task['sourceUrl'],deadline=_metadata_deadline.get())
@@ -3864,8 +4174,11 @@ class Worker:
             self.api('/metadata/'+task['id']+'/result',payload)
             return
         repair=scope==['release-cohort']
-        target=_release_target(task['referenceCode'],task.get('contentIdentity')) if repair else task.get('contentIdentity')
-        if task.get('sourceUrl') and scope is None:
+        try:target=_release_target(task['referenceCode'],task.get('contentIdentity')) if repair else task.get('contentIdentity')
+        except (ValueError,TypeError,KeyError):
+            if not explicit_selection:raise
+            selection_error('JAV metadata repair requires a verified target release identity.');return
+        if task.get('sourceUrl') and scope is None and system!='jav':
             try:
                 address = task['sourceUrl']
                 host = checked_url(address).hostname
@@ -3898,7 +4211,12 @@ class Worker:
                     return
                 self.api('/metadata/' + task['id'] + '/result', {'claimToken': task['claimToken'], 'candidates': [], 'errors': [{'provider': 'source-identifier', 'error': 'No unambiguous release identity could be established. Check the source and reference code.'}]})
                 return
-        candidates, errors = ([] if scope==['avdanyu'] or repair else metadata_text_candidates(task['referenceCode'],task.get('textHints',[]))), []
+        if explicit_selection and (not isinstance(task.get('referenceCode'),str) or not task['referenceCode'] or infer_reference_code(task['referenceCode'])!=task['referenceCode'].upper()):
+            selection_error('JAV metadata requires an explicit Release code.');return
+        text_hints=task.get('textHints',[])
+        if selected is not None and isinstance(text_hints,list):
+            text_hints=[hint for hint in text_hints if isinstance(hint,dict) and hint.get('provider') in selected]
+        candidates, errors = ([] if scope==['avdanyu'] or repair else metadata_text_candidates(task['referenceCode'],text_hints)), []
         overall_deadline = _metadata_deadline.get()
         # Slow optional catalogs must not consume the time needed to resolve
         # credited identities and translate an already fetched synopsis.
@@ -3918,9 +4236,13 @@ class Worker:
             elif re.fullmatch(r'(?:MUSUME-\d{6}-\d{2}|PACOPACOMAMA-\d{6}-\d{3})',requested):
                 candidates=[]
                 lookups=[('10musume' if requested.startswith('MUSUME-') else 'pacopacomama',studio_release_metadata)]
+        lookups=[(provider,lookup) for provider,lookup in lookups if (selected is None or provider in selected) and (scope is None or repair or provider in scope)]
+        if selected is not None and not lookups and not candidates:
+            errors.append({'provider':'metadata-selection','error':'No selected metadata provider is compatible with this Release and lookup scope.'})
         for provider, lookup in lookups:
-            if scope is not None and not repair and provider not in scope:continue
-            if provider=='avdanyu' and scope is None and avdanyu_identity_candidate(task['referenceCode'],candidates) is None:continue
+            if provider=='avdanyu' and scope is None and avdanyu_identity_candidate(task['referenceCode'],candidates) is None:
+                if selected is not None:errors.append({'provider':provider,'error':'This provider requires a verified release identity from a selected provider.'})
+                continue
             phase_budget = _metadata_deadline.set(provider_deadline)
             try:
                 _phase.set('looking up reference-code metadata')
@@ -3954,7 +4276,8 @@ class Worker:
                     try:
                         if candidates:
                             reuse_identity_hints(candidates,[] if repair else task.get('identityHints',[]))
-                            enrich_cast_profiles(candidates)
+                            if selected is None:enrich_cast_profiles(candidates)
+                            else:enrich_cast_profiles(candidates,selected_providers=selected)
                     finally:
                         _metadata_deadline.reset(profile_budget)
                     candidates=[english_metadata(task['referenceCode'],candidates,None if repair else task.get('sourceTitle'),translate_missing=True,protected_cast=text_identity_protection([] if repair else task.get('identityHints',[])),cohort=cohort)]
@@ -3962,7 +4285,7 @@ class Worker:
                 if candidates and scope==['saved-text'] and not any(field!='referenceCode' for field in candidates[0].get('patch',{})):
                     errors.extend({'provider':'translation','error':row['error']} for row in candidates[0].get('projectData',{}).get('translationErrors',[])[:3])
                     candidates=[]
-                if candidates and task.get('sourceUrl') and scope is None:
+                if candidates and task.get('sourceUrl') and scope is None and system!='jav':
                     candidates[0].setdefault('projectData', {})['sourceReference'] = resolution
             except Exception as error:
                 report_failure(error,phase='validating English metadata')
@@ -4085,6 +4408,8 @@ class Worker:
                         if custom:
                             value = row.get('publishedAt')
                             published = value if type(value) is int else parse_date(value)
+                            if provider=='HQPorner' and published is None:
+                                published=hq_publication_date(row['url'],deadline=self.deadline-60)
                         else:
                             published = published_date(row, browser)
                     except Exception:
@@ -4092,7 +4417,7 @@ class Worker:
                     if published is not None and published < scan['baseline']:
                         historical += 1
                     items.append({'url': row['url'], 'title': (row.get('title') or row['url'])[:200],
-                                  'referenceCode': infer_reference_code(row['url'], row.get('title') or ''), 'publishedAt': published})
+                                  'referenceCode': '' if provider=='HQPorner' else infer_reference_code(row['url'], row.get('title') or ''), 'publishedAt': published})
                 self.api('/scans/' + scan['id'] + '/result', {'claimToken': scan['claimToken'], 'items': items, 'complete': False})
                 if historical == len(rows) or has_next is False:
                     break

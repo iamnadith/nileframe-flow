@@ -44,7 +44,7 @@ function validateTargets(catalog:Catalog,mappings:Mappings,explicit:Record<strin
   for(const id of [...Object.values(mappings),...Object.keys(explicit)])
     if(!id||!available.has(id))fail('A mapped group is disabled, removed or unavailable for videos. Refresh the panel groups.');
 }
-async function groupCatalog(env:Env,panelId:string):Promise<Catalog|null>{
+export async function groupCatalog(env:Env,panelId:string):Promise<Catalog|null>{
   const panel=await destination(env,panelId);
   const response=await fetch(panel.url+'/api/v1/integrations/groups',{headers:{authorization:'Bearer '+panel.token,'X-Nileframe-Installation':panel.installationId},
     cache:'no-store',redirect:'manual',signal:AbortSignal.timeout(12000)});

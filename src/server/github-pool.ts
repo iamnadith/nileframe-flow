@@ -244,7 +244,7 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
         AND ${workerTransferDue} AND attempts<max_attempts
         AND (status='queued' AND available_at<=? OR status='running' AND lease_until<?)) OR
       EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE ${metadataDemand}) OR
-      EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS auxiliary,
+      EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND metadata_mapping_id IS NOT NULL AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS auxiliary,
       EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
         WHERE t.provider_scope IN (${scopedMetadataProviders}) AND ${metadataDemand}) AS scoped_metadata`)
       .bind(now(),now()+90,now(),now(),now(),now(),now(),now(),now(),now(),now()).first<{files:number;auxiliary:boolean;scoped_metadata:boolean}>():null;

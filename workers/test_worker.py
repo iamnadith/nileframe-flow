@@ -1135,6 +1135,173 @@ class UavContract(unittest.TestCase):
                 worker.download(job,Path(root),threading.Event())
 
 
+class MetadataSelectionContract(unittest.TestCase):
+    def task(self,**changes):
+        return {'id':'selection','claimToken':'claim','referenceCode':'ABC-001','metadataVersion':0,
+                'metadataSystem':'jav','selectedProviders':['javbus'],**changes}
+
+    def run_task(self,task,**mocks):
+        from contextlib import ExitStack
+        worker=object.__new__(runner.Worker);worker.api=unittest.mock.Mock(return_value={})
+        with ExitStack() as stack:
+            for name,value in mocks.items():stack.enter_context(patch.object(runner,name,**value))
+            worker._lookup_metadata(task)
+        return worker.api
+
+    def test_invalid_selections_report_safe_results_without_requests(self):
+        invalid=[{'metadataSystem':'other'},{'metadataSystem':[]},{'metadataSystem':None},
+                 {'selectedProviders':None},{'selectedProviders':'javbus'}, {'selectedProviders':[{}]},
+                 {'selectedProviders':['unknown']},{'selectedProviders':[]},
+                 {'metadataSystem':'source','selectedProviders':['javbus']},
+                 {'metadataSystem':'by-source','selectedProviders':[]}, {'lookupProviders':['javbus']}]
+        for change in invalid:
+            with self.subTest(change=change),patch.object(runner,'public_html',side_effect=AssertionError('No external request')):
+                api=self.run_task(self.task(**change))
+                self.assertEqual(api.call_count,1)
+                self.assertEqual(api.call_args.args[0],'/metadata/selection/result')
+                self.assertEqual(api.call_args.args[1]['candidates'],[])
+                self.assertEqual(api.call_args.args[1]['errors'][0]['provider'],'metadata-selection')
+        missing=self.task();missing.pop('metadataSystem')
+        self.assertIn('system',self.run_task(missing).call_args.args[1]['errors'][0]['error'])
+
+    def test_only_selected_main_catalog_runs(self):
+        task=self.task(sourceUrl='https://rexporn.pro/watch/123')
+        with patch.object(runner,'javbus_metadata',side_effect=ValueError('fixture unavailable')) as selected, \
+             patch.object(runner,'public_html',side_effect=AssertionError('No source or unselected catalog request')), \
+             patch.object(runner,'custom_source_metadata',side_effect=AssertionError('No source route')), \
+             patch.object(runner,'libredmm_metadata',side_effect=AssertionError('Unselected catalog')):
+            api=self.run_task(task)
+        selected.assert_called_once_with('ABC-001')
+        self.assertEqual([error['provider'] for error in api.call_args.args[1]['errors']],['javbus'])
+        self.assertEqual(task['referenceCode'],'ABC-001')
+
+    def test_jav_requires_explicit_release_and_never_infers_custom_source_id(self):
+        for release in ['',None,'RexPorn 123','https://missav.ai/abc-001','Title ABC-001']:
+            with self.subTest(release=release),patch.object(runner,'public_html',side_effect=AssertionError('No source request')), \
+                 patch.object(runner,'custom_source_metadata',side_effect=AssertionError('No source route')), \
+                 patch.object(runner,'javbus_metadata') as catalog:
+                api=self.run_task(self.task(referenceCode=release,sourceUrl='https://rexporn.pro/watch/123'))
+                catalog.assert_not_called()
+                self.assertIn('explicit Release',api.call_args.args[1]['errors'][0]['error'])
+
+    def test_source_and_by_source_use_exact_custom_page(self):
+        address='https://rexporn.pro/watch/123'
+        for system,providers in [('source',[]),('by-source',['javbus'])]:
+            value={'provider':'source-rexporn','patch':{'title':'Actual page title'},'provenance':{'title':{}},'projectData':{}}
+            with self.subTest(system=system),patch.object(runner,'custom_source_metadata',return_value=value) as source, \
+                 patch.object(runner,'public_html',side_effect=AssertionError('No catalog request')), \
+                 patch.object(runner,'javbus_metadata') as catalog:
+                api=self.run_task(self.task(metadataSystem=system,selectedProviders=providers,referenceCode='',sourceUrl=address))
+                source.assert_called_once_with('RexPorn',address,deadline=None)
+                catalog.assert_not_called()
+                self.assertEqual(api.call_args.args[1]['candidates'][0]['referenceCode'],'')
+
+    def test_source_unavailable_and_incompatible_repairs_never_fallback(self):
+        for task in [self.task(metadataSystem='source',selectedProviders=[],sourceUrl='https://jable.tv/videos/abc-001/'),
+                     self.task(metadataSystem='source',selectedProviders=[],sourceUrl='https://rexporn.pro/watch/123',lookupProviders=['saved-text']),
+                     self.task(metadataSystem='by-source',sourceUrl='https://rexporn.pro/watch/123',lookupProviders=['jav321'])]:
+            with self.subTest(task=task),patch.object(runner,'public_html',side_effect=AssertionError('No request')),patch.object(runner,'javbus_metadata') as catalog:
+                api=self.run_task(task)
+                catalog.assert_not_called()
+                self.assertEqual(api.call_args.args[1]['errors'][0]['provider'],'metadata-selection')
+
+    def test_by_source_jav_retains_source_release_guard_and_selection(self):
+        worker=object.__new__(runner.Worker)
+        worker.api=unittest.mock.Mock(side_effect=[{'referenceCode':'IPTD-318'},{}])
+        task=self.task(metadataSystem='by-source',sourceUrl='https://missav.ai/dm80/iptd-318',referenceCode='DM-80')
+        with patch.object(runner,'public_html',return_value='<meta itemprop="productID" content="IPTD-318">'), \
+             patch.object(runner,'javbus_metadata',side_effect=ValueError('fixture unavailable')) as selected, \
+             patch.object(runner,'libredmm_metadata',side_effect=AssertionError('Unselected catalog')):
+            worker._lookup_metadata(task)
+        selected.assert_called_once_with('IPTD-318')
+        self.assertEqual(worker.api.call_args_list[0].args[0],'/metadata/selection/reference')
+        self.assertEqual(task['referenceCode'],'DM-80')
+
+    def test_dedicated_catalogs_require_exact_selected_provider(self):
+        for release,provider,function in [('FC2-PPV-123456','fc2','fc2_metadata'),('MUSUME-122526-01','10musume','studio_release_metadata'),('PACOPACOMAMA-122526-100','pacopacomama','studio_release_metadata')]:
+            for allowed in [False,True]:
+                with self.subTest(release=release,allowed=allowed),patch.object(runner,function,side_effect=ValueError('fixture unavailable')) as catalog, \
+                     patch.object(runner,'javbus_metadata',side_effect=AssertionError('Wrong release catalog')):
+                    api=self.run_task(self.task(referenceCode=release,selectedProviders=[provider] if allowed else ['javbus']))
+                    self.assertEqual(catalog.call_count,1 if allowed else 0)
+                    if allowed:catalog.assert_called_once_with(release)
+                    else:self.assertEqual(api.call_args.args[1]['errors'][0]['provider'],'metadata-selection')
+
+    def test_scoped_repair_intersects_selection(self):
+        for allowed in [False,True]:
+            with self.subTest(allowed=allowed),patch.object(runner,'jav321_metadata',side_effect=ValueError('fixture unavailable')) as catalog, \
+                 patch.object(runner,'javbus_metadata',side_effect=AssertionError('Outside repair scope')):
+                api=self.run_task(self.task(lookupProviders=['jav321'],selectedProviders=['jav321'] if allowed else ['javbus']))
+                self.assertEqual(catalog.call_count,1 if allowed else 0)
+                if not allowed:self.assertEqual(api.call_args.args[1]['errors'][0]['provider'],'metadata-selection')
+
+    def test_saved_text_is_filtered_to_selected_provider(self):
+        hints=[{'provider':'javbus'},{'provider':'jav321'}]
+        with patch.object(runner,'metadata_text_candidates',return_value=[]) as saved, \
+             patch.object(runner,'javbus_metadata',side_effect=AssertionError('Saved text must not fetch catalog')):
+            self.run_task(self.task(lookupProviders=['saved-text'],textHints=hints))
+        saved.assert_called_once_with('ABC-001',[{'provider':'javbus'}])
+
+    def test_release_cohort_repair_does_not_widen_selection(self):
+        with patch.object(runner,'_release_target',return_value={'contentId':'fixture'}), \
+             patch.object(runner,'javbus_metadata',side_effect=ValueError('fixture unavailable')) as selected, \
+             patch.object(runner,'r18dev_metadata',side_effect=AssertionError('Unselected anchor')), \
+             patch.object(runner,'libredmm_metadata',side_effect=AssertionError('Unselected anchor')):
+            api=self.run_task(self.task(lookupProviders=['release-cohort']))
+        selected.assert_called_once_with('ABC-001')
+        self.assertIn('release-cohort',[error['provider'] for error in api.call_args.args[1]['errors']])
+
+    def test_invalid_release_repair_target_reports_result(self):
+        api=self.run_task(self.task(lookupProviders=['release-cohort']))
+        self.assertIn('verified target',api.call_args.args[1]['errors'][0]['error'])
+
+    def test_explicit_profile_enrichment_does_not_expand_provider_selection(self):
+        candidate={'provider':'javbus','projectData':{'entities':[{'kind':'performer','name':'\u5c71\u7530\u592a\u90ce','provider':'javbus','sourceId':'fixture'}]}}
+        with patch.object(runner,'enrich_javguru_profiles') as guru,patch.object(runner,'releaseindex_performer') as index,patch.object(runner,'wikidata_performer') as wiki:
+            runner.enrich_cast_profiles([candidate],selected_providers={'javbus'})
+            guru.assert_not_called();index.assert_not_called();wiki.assert_not_called()
+            runner.enrich_cast_profiles([candidate],selected_providers={'javguru'})
+            guru.assert_called_once_with([candidate]);index.assert_not_called();wiki.assert_not_called()
+        self.assertEqual(candidate['projectData']['entities'][0]['name'],'\u5c71\u7530\u592a\u90ce')
+
+    def test_selected_success_preserves_real_cast_and_identity_validation(self):
+        candidate=runner.javbus_metadata('ABC-001',HTML)
+        with patch.object(runner,'javbus_metadata',return_value=candidate), \
+             patch.object(runner,'public_html',side_effect=AssertionError('No extra provider requests')), \
+             patch.object(runner,'releaseindex_performer',side_effect=AssertionError('Unselected identity service')), \
+             patch.object(runner,'wikidata_performer',side_effect=AssertionError('Unselected identity service')):
+            api=self.run_task(self.task())
+        result=api.call_args.args[1]
+        self.assertEqual(result['errors'],[])
+        self.assertEqual(result['candidates'][0]['patch']['performers'],['Sample performer'])
+        self.assertEqual(result['candidates'][0]['patch']['referenceCode'],'ABC-001')
+        self.assertEqual(result['candidates'][0]['projectData']['releaseCohort']['status'],'unanchored')
+        candidate['referenceCode']='ABC-002'
+        with patch.object(runner,'javbus_metadata',return_value=candidate):
+            result=self.run_task(self.task()).call_args.args[1]
+        self.assertEqual(result['candidates'],[])
+        self.assertEqual(result['errors'][0]['provider'],'multi-source')
+
+    def test_legacy_unscoped_lookup_still_uses_all_general_catalogs(self):
+        from contextlib import ExitStack
+        task=self.task();task.pop('metadataSystem');task.pop('selectedProviders')
+        names=['libredmm_metadata','r18dev_metadata','jav321_metadata','english_catalog_metadata',
+               'avchecker_metadata','javtrailers_metadata','javlibrary_metadata','javdb_with_hints',
+               'javbus_metadata','javguru_metadata']
+        with ExitStack() as stack:
+            calls={name:stack.enter_context(patch.object(runner,name,side_effect=ValueError('fixture unavailable'))) for name in names}
+            self.run_task(task)
+        for name,lookup in calls.items():
+            with self.subTest(provider=name):self.assertEqual(lookup.call_count,2 if name=='english_catalog_metadata' else 1)
+
+    def test_legacy_scoped_repair_keeps_existing_catalog_selection(self):
+        task=self.task(lookupProviders=['jav321']);task.pop('metadataSystem');task.pop('selectedProviders')
+        with patch.object(runner,'jav321_metadata',side_effect=ValueError('fixture unavailable')) as catalog, \
+             patch.object(runner,'javbus_metadata',side_effect=AssertionError('Outside repair scope')):
+            self.run_task(task)
+        catalog.assert_called_once_with('ABC-001')
+
+
 class BrowseContract(unittest.TestCase):
     def test_metadata_resolves_source_before_lookup_and_preserves_original_task(self):
         class LookupReached(BaseException): pass
@@ -2063,20 +2230,19 @@ class CustomSourceAdapterContract(unittest.TestCase):
         self.assertEqual(result['items'][0]['quality'], quality)
         self.assertNotIn('/media/', json.dumps(result))
 
-    def test_joys_and_rex_expose_only_the_normal_default_download_option(self):
+    def test_joys_and_rex_preserve_source_advertised_resolutions(self):
         for provider, page in (('JoysPorn', 'https://joysporn.com/view/123/'),
                                ('RexPorn', 'https://rexporn.pro/watch/123/')):
             with self.subTest(provider=provider), patch.object(runner, 'custom_playwright_available', return_value=True), \
-                    patch.object(runner, '_playwright_provider_default',
-                    return_value='https://edge.vstor.top/path/video.mp4?ephemeral=secret') as click, \
+                    patch.object(runner, '_playwright_provider_source',
+                    return_value={'options':['1080','720'],'quality':'720','url':'https://edge.vstor.top/path/video.mp4?ephemeral=secret'}) as click, \
                     patch.object(runner, '_probe_custom_media', return_value={'contentType': 'video/mp4'}):
                 quality = runner.custom_quality(provider, page)
-                self.assertEqual(quality, {'status': 'available', 'options': ['provider-default']})
+                self.assertEqual(quality, {'status': 'available', 'options': ['1080','720']})
                 click.assert_called_once()
-                resolved = runner.resolve_custom_media_source(provider, page, 'provider-default')
-                self.assertEqual(resolved['quality'], 'provider-default')
-                with self.assertRaises(ValueError):
-                    runner.resolve_custom_media_source(provider, page, '720')
+                resolved = runner.resolve_custom_media_source(provider, page, '720')
+                self.assertEqual(resolved['quality'], '720')
+                self.assertNotIn('secret',json.dumps(quality))
 
     def test_joys_and_rex_are_browse_only_until_playwright_is_provisioned(self):
         for provider, page in (('JoysPorn', 'https://joysporn.com/view/123/'),
@@ -2133,7 +2299,7 @@ class CustomSourceAdapterContract(unittest.TestCase):
         page = 'https://www.fullporn.to/videos/123/example-title/'
         resolved = {'url': 'https://www.fullporn.to/media/video.mp4', 'quality': '720', 'referer': page, 'provider': 'FullPorn'}
         with TemporaryDirectory() as root, patch.object(runner, 'resolve_custom_media_source', return_value=resolved), \
-                patch.object(runner.urllib.request, 'build_opener', return_value=Opener()):
+                patch.object(runner, '_curl_media_open', side_effect=lambda *_args,**_kwargs:Response()):
             progress = []
             path = runner.download_custom_media_source('FullPorn', page, '720', root, threading.Event(),
                                                        lambda done, total, *_: progress.append((done, total)))
@@ -2191,6 +2357,98 @@ class CustomSourceAdapterContract(unittest.TestCase):
             self.assertEqual(reported[0]['url'], 'https://www.fullporn.to/videos/123/example-title/')
             self.assertTrue(sent[-1][1]['complete'])
 
+
+class HQSourceAdapterContract(unittest.TestCase):
+    @staticmethod
+    def soup(value):
+        from bs4 import BeautifulSoup
+        return BeautifulSoup(value,'html.parser')
+
+    def test_exact_routes_case_sensitive_identity_and_cdn_boundaries(self):
+        page='https://hqporner.com/hdporn/129158-source_4K_title.html'
+        self.assertEqual(runner.custom_provider_for_url(page),'HQPorner')
+        for address in ['https://hqporner.com/hdporn/2','https://hqporner.com/category/big-tits/2','https://hqporner.com/?q=fixture&p=2']:
+            self.assertEqual(runner.custom_source_url('HQPorner',address,kind='listing'),address)
+        for address in ['https://hqporner.com.evil.test/hdporn/1-test.html','https://hqporner.com/hdporn/1-test.html?q=other','https://hqporner.com/hdporn/../1-test.html']:
+            with self.assertRaises(ValueError):runner.custom_source_url('HQPorner',address)
+        self.assertEqual(runner._hq_embed_url('https://mydaddy.cc/video/fixture/'),'https://mydaddy.cc/video/fixture/')
+        self.assertEqual(runner.custom_source_url('HQPorner','https://s70.bigcdn.cc/source/720.mp4',kind='media'),'https://s70.bigcdn.cc/source/720.mp4')
+        for address in ['https://mydaddy.cc.evil.test/video/fixture/','http://mydaddy.cc/video/fixture/','https://mydaddy.cc/%252e%252e/private']:
+            with self.assertRaises(ValueError):runner._hq_embed_url(address)
+
+    def test_live_site_pagination_patterns_keep_search_and_do_not_repeat_home(self):
+        self.assertEqual(runner._custom_page_url('HQPorner','https://hqporner.com/',2),'https://hqporner.com/hdporn/2')
+        self.assertEqual(runner._custom_page_url('HQPorner','https://hqporner.com/?q=sample',3),'https://hqporner.com/?q=sample&p=3')
+        self.assertEqual(runner._custom_page_url('HQPorner','https://hqporner.com/top/week',2),'https://hqporner.com/top/week/2')
+        self.assertTrue(runner._custom_has_next('HQPorner',self.soup('<a href="/hdporn/2">Next</a>'),'https://hqporner.com/',1))
+        self.assertTrue(runner._custom_has_next('HQPorner',self.soup('<a href="/?q=sample&amp;p=3">3</a>'),'https://hqporner.com/?q=sample',2))
+
+    def test_categories_deduplicate_routes_and_cards_preserve_uppercase_slugs(self):
+        categories=self.soup('<h3><a href="/category/test">Test</a><a href="/category/test">Alias</a><a href="/studio/unrelated">Studio</a></h3>')
+        with patch.object(runner,'_custom_fetch_html',return_value=categories):
+            result=runner._custom_categories('HQPorner')
+            self.assertEqual(len(result),1);self.assertEqual(result[0]['id'],'category:test')
+        cards=self.soup('<div class="6u"><a href="/hdporn/1-Sample_4K.html"><img src="https://fastporndelivery.hqporner.com/one.jpg"></a><h3 class="meta-data-title"><a href="/hdporn/1-Sample_4K.html">Source title</a></h3><span class="fa-clock-o">12:34</span></div>')
+        rows=runner._hq_video_rows(cards,'https://hqporner.com/')
+        self.assertEqual(len(rows),1);self.assertTrue(rows[0]['url'].endswith('Sample_4K.html'))
+        self.assertEqual(rows[0]['duration'],'12:34');self.assertIsNone(rows[0]['publishedAt'])
+        self.assertEqual(rows[0]['referenceCode'],'')
+
+    def test_quality_uses_only_public_embed_download_links_and_trusted_hosts(self):
+        page=self.soup('<script>var video={url:"/blocks/altplayer.php?i=//mydaddy.cc/video/fixture/"};</script>')
+        embed=self.soup('<a href="https://s70.bigcdn.cc/one/360.mp4?signature=fixture">360p</a><a href="https://s70.bigcdn.cc/one/1080.mp4">1080p</a><a href="https://evil.test/720.mp4">720p</a>')
+        with patch.object(runner,'_hq_html',return_value=embed):
+            sources=runner._hq_quality_sources(page,'https://hqporner.com/hdporn/1-fixture.html')
+            self.assertEqual(set(sources),{'360','1080'})
+
+    def test_details_carry_source_fields_without_signed_media_urls(self):
+        url='https://hqporner.com/hdporn/1-fixture.html'
+        page=self.soup('<h1>Actual source title</h1><li class="fa-clock-o">12:34</li><li class="fa-calendar">today</li><li class="fa-star-o"><a href="/actress/person-one">Person One</a><a href="/actress/person-two">Person Two</a></li><a class="tag-link" href="/category/drama">Drama</a><a href="/actress/recommended">Unrelated</a>')
+        with patch.object(runner,'_custom_detail',return_value=page),patch.object(runner,'custom_quality',return_value={'status':'available','options':['1080','720']}):
+            result=runner.custom_browse_listing({'provider':'HQPorner','category':'__details__','query':url,'page':1,'offset':0})
+        item=result['items'][0];self.assertEqual(item['title'],'Actual source title')
+        self.assertEqual(item['metadata']['patch']['performers'],['Person One','Person Two'])
+        self.assertEqual(item['metadata']['patch']['tags'],['Drama'])
+        self.assertEqual(item['duration'],'12:34');self.assertIsInstance(item['publishedAt'],int)
+        self.assertEqual(item['metadata']['projectData']['publicationDatePrecision'],'day')
+
+    def test_relative_day_dates_anchor_source_evidence_not_first_discovery(self):
+        fetched=runner.datetime(2026,12,28,15,30,tzinfo=runner.timezone.utc).timestamp()
+        today=int(runner.datetime(2026,12,28,tzinfo=runner.timezone.utc).timestamp())
+        self.assertEqual(runner.hq_date_label('today',fetched),today)
+        self.assertEqual(runner.hq_date_label('yesterday',fetched),today-86400)
+        self.assertEqual(runner.hq_date_label('2 days ago',fetched),today-2*86400)
+        self.assertIsNone(runner.hq_date_label('a while ago',fetched))
+
+    def test_jos_labeled_cast_and_current_story_tags_do_not_collect_sidebar_people(self):
+        page=self.soup('<aside id="leftcategories"><a href="/drama/">Drama</a></aside><h1>Actual title</h1><div class="contentlist"><p class="story_description">Pornstars: First Person, Second Person - Source synopsis.</p><a href="/drama/">Drama</a><a href="/not-a-category/">Not a category</a></div><aside><a href="/actress/other">Other Person</a></aside>')
+        value=runner.custom_source_metadata('JOSPorn','https://josporn.club/videos/1-fixture',detail_soup=page)
+        self.assertEqual(value['patch']['performers'],['First Person','Second Person'])
+        self.assertEqual(value['patch']['tags'],['Drama'])
+
+    def test_long_source_titles_are_not_repurposed_as_descriptions(self):
+        title='Actual source title '+('extended '*50)
+        page=self.soup('<h1>'+title+'</h1><meta name="description" content="'+title+'">')
+        value=runner.custom_source_metadata('HQPorner','https://hqporner.com/hdporn/1-fixture.html',detail_soup=page)
+        self.assertEqual(len(value['patch']['title']),255)
+        self.assertNotIn('semanticDescription',value['patch'])
+        self.assertEqual(value['projectData']['originalTitle'],title.strip())
+
+    def test_hq_sdk_targets_have_equivalent_source_navigation(self):
+        self.assertEqual(runner._custom_base('HQPorner','feed:performer','Lexi Luna')[0],'https://hqporner.com/actress/lexi-luna')
+        self.assertEqual(runner._custom_base('HQPorner','performer:Lexi_Luna','')[0],'https://hqporner.com/actress/Lexi_Luna')
+        self.assertEqual(runner._custom_base('HQPorner','feed:brazzers','')[0],'https://hqporner.com/studio/free-brazzers-videos')
+        self.assertEqual(runner._custom_base('HQPorner','feed:random','')[0],'https://hqporner.com/random-porn')
+        with self.assertRaises(ValueError):runner._custom_base('HQPorner','feed:performer','https://evil.test/actress/name')
+
+    def test_details_retain_metadata_when_source_download_inspection_is_rejected(self):
+        page=self.soup('<h1>Source EPISODE-123 title</h1>')
+        with patch.object(runner,'_custom_detail',return_value=page),patch.object(runner,'custom_quality',side_effect=urllib.error.HTTPError('https://hqporner.com/',403,'Denied',{},None)):
+            result=runner.custom_browse_listing({'provider':'HQPorner','category':'__details__','query':'https://hqporner.com/hdporn/1-fixture.html','page':1,'offset':0})
+        item=result['items'][0]
+        self.assertEqual(item['quality'],{'status':'unavailable','options':[]})
+        self.assertEqual(item['metadata']['patch']['title'],'Source EPISODE-123 title')
+        self.assertEqual(item['referenceCode'],'')
 
 if __name__ == '__main__':
     unittest.main()

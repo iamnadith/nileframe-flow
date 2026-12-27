@@ -139,21 +139,38 @@ if(process.argv.includes('--test-build')){
     assert.equal((await fetch(origin+'/api/health')).status,200);
     console.log('PASS Runtime API remains protected and healthy after the startup wake.');
   }finally{await cleanup();}
-}else if(['--test-transfer-config-ui','--test-library-videos-ui','--test-reset-ui','--test-site-browser','--test-metadata-ui','--test-console-ui','--test-group-mappings-ui','--test-panel-access-ui','--test-browse-runner-ui','--test-auth-recovery-ui'].some(flag=>process.argv.includes(flag))){
+}else if(['--test-source-details-ui','--test-transfer-config-ui','--test-library-videos-ui','--test-reset-ui','--test-site-browser','--test-metadata-ui','--test-console-ui','--test-group-mappings-ui','--test-panel-access-ui','--test-browse-runner-ui','--test-auth-recovery-ui'].some(flag=>process.argv.includes(flag))){
   try{
     const pg=await database(),flowPort=await port(),flowOrigin='http://127.0.0.1:'+flowPort;
     const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:pg.url}});
     assert.equal(await migrate.done,0,migrate.auditLog);
-    const accountId=randomUUID(),connectionId=randomUUID(),token=secret(),key=secret();
+    const accountId=randomUUID(),connectionId=randomUUID(),token=secret(),key=secret(),encryptionSecret=randomBytes(32).toString('hex');
     const time=Math.floor(Date.now()/1000);
+    const mappingUi=process.argv.includes('--test-transfer-config-ui')||process.argv.includes('--test-source-details-ui');
+    let panelOrigin='https://panel.example.test',connectionTokens='fixture-token';
+    if(mappingUi){
+      const fixturePort=await port();panelOrigin='http://127.0.0.1:'+fixturePort;
+      storage=httpServer((request,response)=>{
+        const path=new URL(request.url,panelOrigin).pathname;
+        if(request.headers.authorization!=='Bearer fixture-mapping-access'){response.writeHead(401);return response.end();}
+        response.setHeader('Content-Type','application/json');
+        if(path==='/api/v1/integrations/capabilities'){response.end(JSON.stringify({metadataFields:['title','semanticDescription','performers','tags','categories','studio','referenceCode']}));return;}
+        if(path==='/api/v1/integrations/groups'){response.end(JSON.stringify({revision:0,groups:[]}));return;}
+        response.writeHead(404);response.end(JSON.stringify({error:'Not supported by this fixture.'}));
+      }).listen(fixturePort,'127.0.0.1');await once(storage,'listening');
+      const fixtureKey=await crypto.subtle.importKey('raw',Buffer.from(encryptionSecret,'hex'),{name:'AES-GCM'},false,['encrypt']);
+      const sealFixture=async(value,purpose)=>{const iv=randomBytes(12),data=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:new TextEncoder().encode(purpose)},fixtureKey,new TextEncoder().encode(JSON.stringify(value)));return iv.toString('base64')+'.'+Buffer.from(data).toString('base64');};
+      connectionTokens=await sealFixture({access_token:'fixture-mapping-access',expires_in:3600},'connection:'+connectionId);
+      await pg.db.query('INSERT INTO settings(id,value,updated_at) VALUES(1,$1,$2)',[await sealFixture({dashboard:'https://hub.example.test',instanceId:randomUUID()},'settings'),time]);
+    }
     await pg.db.query("INSERT INTO accounts(id,login,token,repository_id,state,updated_at) VALUES($1,'browse-fixture','fixture-token','fixture-repo','ready',$2)",[accountId,time]);
     await pg.db.query('INSERT INTO worker_credentials(hash,account_id,expires_at,purpose) VALUES($1,$2,$3,\'browse\')',[hash(token),accountId,time+21600]);
-    await pg.db.query("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES($1,'https://hub.example.test','fixture-operator','Fixture connection','fixture-token',$2)",[connectionId,time+3600]);
-    await pg.db.query("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('fixture-panel',$1,'Fixture Media Panel','https://panel.example.test',$2,'admin')",[connectionId,randomUUID()]);
-    const server=processRun('flow',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,NODE_ENV:'production',DATABASE_URL:pg.url,PUBLIC_ORIGIN:flowOrigin,SETUP_KEY:key,ENCRYPTION_KEY:randomBytes(32).toString('hex'),ALLOW_LOOPBACK:'true',GITHUB_CLIENT_ID:'',GITHUB_CLIENT_SECRET:'',NILEFRAME_DASHBOARD_URL:''}});
+    await pg.db.query("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES($1,'https://hub.example.test','fixture-operator','Fixture connection',$2,$3)",[connectionId,connectionTokens,time+3600]);
+    await pg.db.query("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('fixture-panel',$1,'Fixture Media Panel',$2,$3,'admin')",[connectionId,panelOrigin,randomUUID()]);
+    const server=processRun('flow',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,NODE_ENV:'production',DATABASE_URL:pg.url,PUBLIC_ORIGIN:flowOrigin,SETUP_KEY:key,ENCRYPTION_KEY:encryptionSecret,ALLOW_LOOPBACK:'true',GITHUB_CLIENT_ID:'',GITHUB_CLIENT_SECRET:'',NILEFRAME_DASHBOARD_URL:''}});
     await waitHttp(flowOrigin+'/api/health',server);
     const metadataUi=process.argv.includes('--test-metadata-ui'),consoleUi=process.argv.includes('--test-console-ui'),groupMappingsUi=process.argv.includes('--test-group-mappings-ui'),panelAccessUi=process.argv.includes('--test-panel-access-ui');
-    const script=process.argv.includes('--test-transfer-config-ui')?'transfer-config-ui':process.argv.includes('--test-library-videos-ui')?'library-videos-ui':process.argv.includes('--test-reset-ui')?'reset-ui':metadataUi?'metadata-ui':consoleUi?'console-ui':groupMappingsUi?'group-mappings-ui':panelAccessUi?'panel-access-ui':process.argv.includes('--test-browse-runner-ui')?'browse-runner-ui':process.argv.includes('--test-auth-recovery-ui')?'auth-recovery-ui':'site-browser';
+    const script=process.argv.includes('--test-source-details-ui')?'source-details-ui':process.argv.includes('--test-transfer-config-ui')?'transfer-config-ui':process.argv.includes('--test-library-videos-ui')?'library-videos-ui':process.argv.includes('--test-reset-ui')?'reset-ui':metadataUi?'metadata-ui':consoleUi?'console-ui':groupMappingsUi?'group-mappings-ui':panelAccessUi?'panel-access-ui':process.argv.includes('--test-browse-runner-ui')?'browse-runner-ui':process.argv.includes('--test-auth-recovery-ui')?'auth-recovery-ui':'site-browser';
     const check=processRun(script,process.execPath,['tools/audit-'+script+'.mjs'],{cwd:root,env:{...process.env,FLOW_TEST_URL:flowOrigin,FLOW_TEST_SETUP_KEY:key,FLOW_TEST_WORKER_TOKEN:token}});
     const code=await check.done;
     console.log(check.auditLog);
@@ -183,10 +200,10 @@ if(process.argv.includes('--test-build')){
     assert.deepEqual(row,{state:'removed',token:'',enabled:'0'});
     assert.equal((await pg.db.query('SELECT * FROM worker_credentials WHERE account_id=$1',[fixtureId])).rowCount,0);
   }finally{await cleanup();}
-}else if(['--test-metadata-auto','--test-workflow-trust','--test-github-origin','--test-reset','--test-api','--test-migrations','--test-library','--test-videos','--test-pool','--test-database','--test-progress','--test-metadata-sync','--test-panel-groups','--test-panel-access-recovery','--test-github-auth','--test-dashboard-refresh','--test-connection-recovery','--test-metadata-preferences'].some(flag=>process.argv.includes(flag))){
+}else if(['--test-metadata-mappings','--test-metadata-auto','--test-workflow-trust','--test-github-origin','--test-reset','--test-api','--test-migrations','--test-library','--test-videos','--test-pool','--test-database','--test-progress','--test-metadata-sync','--test-panel-groups','--test-panel-access-recovery','--test-github-auth','--test-dashboard-refresh','--test-connection-recovery','--test-metadata-preferences'].some(flag=>process.argv.includes(flag))){
   try{
     const pg=await database();
-    const entry=process.argv.includes('--test-metadata-auto')?'test/metadata-auto.test.ts':process.argv.includes('--test-workflow-trust')?'test/github-workflow-trust.test.ts':process.argv.includes('--test-github-origin')?'test/github-origin.test.ts':process.argv.includes('--test-metadata-preferences')?'test/metadata-preferences.test.ts':process.argv.includes('--test-videos')?'test/metadata-videos.test.ts':process.argv.includes('--test-connection-recovery')?'test/connection-recovery.test.ts':process.argv.includes('--test-dashboard-refresh')?'test/dashboard-refresh.test.ts':process.argv.includes('--test-github-auth')?'test/github-token-refresh.test.ts':process.argv.includes('--test-panel-access-recovery')?'test/panel-access-recovery.test.ts':process.argv.includes('--test-reset')?'test/workspace-reset.test.ts':process.argv.includes('--test-panel-groups')?'test/panel-groups.test.ts':process.argv.includes('--test-metadata-sync')?'test/metadata-sync.test.ts':process.argv.includes('--test-progress')?'test/transfer-progress.test.ts':process.argv.includes('--test-database')?'test/database-recovery.test.ts':process.argv.includes('--test-pool')?'test/github-pool.test.ts':process.argv.includes('--test-library')?'test/metadata-library.test.ts':process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
+    const entry=process.argv.includes('--test-metadata-mappings')?'test/metadata-mappings.test.ts':process.argv.includes('--test-metadata-auto')?'test/metadata-auto.test.ts':process.argv.includes('--test-workflow-trust')?'test/github-workflow-trust.test.ts':process.argv.includes('--test-github-origin')?'test/github-origin.test.ts':process.argv.includes('--test-metadata-preferences')?'test/metadata-preferences.test.ts':process.argv.includes('--test-videos')?'test/metadata-videos.test.ts':process.argv.includes('--test-connection-recovery')?'test/connection-recovery.test.ts':process.argv.includes('--test-dashboard-refresh')?'test/dashboard-refresh.test.ts':process.argv.includes('--test-github-auth')?'test/github-token-refresh.test.ts':process.argv.includes('--test-panel-access-recovery')?'test/panel-access-recovery.test.ts':process.argv.includes('--test-reset')?'test/workspace-reset.test.ts':process.argv.includes('--test-panel-groups')?'test/panel-groups.test.ts':process.argv.includes('--test-metadata-sync')?'test/metadata-sync.test.ts':process.argv.includes('--test-progress')?'test/transfer-progress.test.ts':process.argv.includes('--test-database')?'test/database-recovery.test.ts':process.argv.includes('--test-pool')?'test/github-pool.test.ts':process.argv.includes('--test-library')?'test/metadata-library.test.ts':process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
     const tests=processRun('tests',process.execPath,['--import','tsx','--test',entry],{cwd:root,env:{...process.env,TEST_DATABASE_URL:pg.url}});
     process.exitCode=await tests.done;
     console.log(tests.auditLog);

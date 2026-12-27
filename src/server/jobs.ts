@@ -1,3 +1,4 @@
+import {jobMetadataMapping} from './metadata-job-mapping';
 import {requireTransferConfiguration,linkConfigurationJob} from './transfer-configurations';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
@@ -6,12 +7,14 @@ import { destination } from './connections';
 import { digest, now, random, externalJson } from './security';
 import {referenceCode,normalizeReferenceCode} from '../lib/reference-code';
 import {queueInitialMetadata} from './metadata-preferences';
+import {sourceTransferCompatibleSql} from './source-protocol';
+import {sourceQualityInput} from '../lib/source-quality';
 
 const hosts=['jable.tv','fs1.app','jablet.com','jablet.tv','supjav.com','missav.ws','missav.ai','missav.live','missav123.com','www.missav.ws','www.missav.ai','www.missav.live','www.missav123.com','hanime1.me','www.hanime1.me','huangguoai.com','www.huangguoai.com',
-  'josporn.club','www.josporn.club','joysporn.com','www.joysporn.com','rexporn.pro','www.rexporn.pro','fullporn.to','www.fullporn.to'];
-export const qualityInput=z.enum(['highest','2160','1080','720','480','360','240','lowest','provider-default']);
+  'josporn.club','www.josporn.club','joysporn.com','www.joysporn.com','rexporn.pro','www.rexporn.pro','fullporn.to','www.fullporn.to','hqporner.com','www.hqporner.com','m.hqporner.com'];
+export const qualityInput=sourceQualityInput;
 export const jobInput=z.object({sourceUrl:z.string().url().max(2048),panelId:z.string().min(1).max(200),title:z.string().trim().min(1).max(200),
-  configurationId:z.uuid().optional(),referenceCode:z.string().trim().max(255).default(''),quality:qualityInput.default('highest')});
+  configurationId:z.uuid().optional(),metadataMappingId:z.uuid().optional(),referenceCode:z.string().trim().max(255).default(''),quality:qualityInput.default('highest')});
 export function sourceUrl(value: string, env: Env) {
   const url=new URL(value);
   if(url.username || url.password || url.hash || url.port || url.protocol!=='https:' || !hosts.includes(url.hostname)) {
@@ -22,20 +25,21 @@ export function sourceUrl(value: string, env: Env) {
 }
 export async function createJob(env: Env, input: z.infer<typeof jobInput>, watcherId: string|null=null,scanHash:string|null=null) {
   await requireTransferConfiguration(env,input.configurationId);
-  input={...input,referenceCode:referenceCode(input.referenceCode,input.sourceUrl,input.title)};
-  const providerHost=new URL(input.sourceUrl).hostname.replace(/^www[.]/,'');
-  if(['joysporn.com','rexporn.pro'].includes(providerHost)){
-    if(!['highest','lowest','provider-default'].includes(input.quality))throw new HTTPException(400,{message:'This source offers Site default quality. A specific resolution is not supported.'});
-    input={...input,quality:'provider-default'};
-  }
+  const source=new URL(input.sourceUrl),providerHost=source.hostname.replace(/^www[.]/,'');
+  const customSource=['josporn.club','joysporn.com','rexporn.pro','fullporn.to','hqporner.com','m.hqporner.com'].includes(providerHost);
+  input={...input,referenceCode:customSource?input.referenceCode.trim():referenceCode(input.referenceCode,input.sourceUrl,input.title)};
+  if(['hqporner.com','m.hqporner.com'].includes(providerHost)&&
+    (!/^\/hdporn\/[0-9]+-[a-zA-Z0-9_-]+[.]html$/.test(source.pathname)||source.search))
+    throw new HTTPException(400,{message:'Choose an HQPorner video detail URL.'});
   const panel=await env.DB.prepare('SELECT id FROM panels WHERE id=? AND enabled=1').bind(input.panelId).first();
   if(!panel) throw new HTTPException(409,{message:'Choose a connected, accessible panel.'});
   const url=sourceUrl(input.sourceUrl,env), sourceKey=await digest(url), id=crypto.randomUUID();
-  await env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,watcher_id,available_at,created_at,updated_at)
-    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ?::text IS NULL OR EXISTS(
+  const mapping=await jobMetadataMapping(env,input,watcherId);
+  await env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,watcher_id,metadata_mapping_snapshot,available_at,created_at,updated_at)
+    SELECT ?,?,?,?,?,?,?,?,?,?,?::jsonb,?,?,? WHERE ?::text IS NULL OR EXISTS(
       SELECT 1 FROM watchers WHERE id=? AND enabled=1 AND scan_token=? AND scan_until>?)
     ON CONFLICT(source_key,quality,panel_id) DO NOTHING`)
-    .bind(id,crypto.randomUUID(),crypto.randomUUID(),sourceKey,url,input.quality,input.title,input.referenceCode,input.panelId,watcherId,now(),now(),now(),watcherId,watcherId,scanHash,now()).run();
+    .bind(id,crypto.randomUUID(),crypto.randomUUID(),sourceKey,url,input.quality,input.title,input.referenceCode,input.panelId,watcherId,JSON.stringify(mapping),now(),now(),now(),watcherId,watcherId,scanHash,now()).run();
   let job=(await env.DB.prepare('SELECT * FROM jobs WHERE source_key=? AND quality=? AND panel_id=?').bind(sourceKey,input.quality,input.panelId).first<Job>())!;
   if(!job) throw new HTTPException(409,{message:'This watcher stopped or the scan expired.'});
   if(job.id===id) await appendEvent(env,id,'queued',{assetId:job.asset_id,uploadId:job.upload_id},'created:'+id);
@@ -81,13 +85,14 @@ export async function appendEvent(env: Env, jobId: string, kind: string, data: u
     .bind(jobId,kind,JSON.stringify(data),dedupe,now()).run();
 }
 // Registered media processing is observed by Flow, not by idle Actions runs.
-export const workerTransferDue="panel_deleted_at=0 AND (media_id IS NULL OR stage NOT IN ('registered','processing','completed') OR (metadata_version>0 AND metadata_version<>metadata_synced_version AND NOT EXISTS(SELECT 1 FROM metadata_tasks review WHERE review.job_id=jobs.id AND review.require_review=1)))";
-export async function claimJob(env: Env, account: string, worker: string) {
+export const workerTransferDue="panel_deleted_at=0 AND (media_id IS NULL OR stage NOT IN ('registered','processing','completed') OR (metadata_mapping_snapshot IS NOT NULL AND metadata_status<>'mapping_required' AND metadata_version>0 AND metadata_version<>metadata_synced_version AND NOT EXISTS(SELECT 1 FROM metadata_tasks review WHERE review.job_id=jobs.id AND review.require_review=1)))";
+export async function claimJob(env: Env, account: string, worker: string,sourceProtocol?:string) {
   const claim=random(), hash=await digest(claim);
   // A single conditional UPDATE is the serialization point across all runners.
   const job=await env.DB.prepare(`UPDATE jobs SET status='running',error=NULL,generation=generation+1,uploaded_bytes=CASE WHEN stage='uploading' THEN 0 ELSE uploaded_bytes END,claim_hash=?,worker_id=?,account_id=?,
     segments_done=NULL,segments_total=NULL,lease_until=?,attempts=attempts+1,updated_at=? WHERE id=(SELECT id FROM jobs
     WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts AND ${workerTransferDue}
+    AND ${sourceTransferCompatibleSql(sourceProtocol)}
     ORDER BY priority DESC,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now()).first<Job>();
   if(!job) return null;
   await appendEvent(env,job.id,'claimed',{generation:job.generation,worker},`claim:${job.id}:${job.generation}`);

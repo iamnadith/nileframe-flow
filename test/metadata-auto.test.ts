@@ -244,7 +244,7 @@ test('automatic metadata promotion uses current exact verified candidates with i
     assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE id=?').bind(f.taskId).first('status'),'queued');
     assert.equal(await db.prepare('SELECT attempts FROM metadata_tasks WHERE id=?').bind(f.taskId).first('attempts'),1);
     assert.equal(await db.prepare("SELECT count(*)::int AS n FROM events WHERE job_id=? AND kind='metadata_source_routing_recovered'").bind(f.id).first('n'),1);
-    const claim=async(capability:string)=>{const response=await api.request('/metadata/claim',{method:'POST',headers:{'Content-Type':'application/json','X-Flow-Metadata-Scopes':capability},body:'{}'},env);assert.equal(response.status,200);return response.json();};
+    const claim=async(capability:string)=>{const response=await api.request('/metadata/claim',{method:'POST',headers:{'Content-Type':'application/json','X-Flow-Metadata-Scopes':capability,...(capability.includes('source-page')?{'X-Flow-Source-Protocol':'2'}:{})},body:'{}'},env);assert.equal(response.status,200);return response.json();};
     assert.equal((await claim('jav321,saved-text')).task,null);
     assert.equal((await claim('jav321,saved-text,source-page')).task.jobId,f.id);
     assert.equal(await db.prepare('SELECT attempts FROM jobs WHERE id=?').bind(f.id).first('attempts'),5);

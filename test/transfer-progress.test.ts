@@ -30,10 +30,16 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
   const call=(path:string,data?:unknown,worker=false,authenticated=true)=>app.request(env.PUBLIC_ORIGIN+'/api'+path,{method:data?'POST':'GET',headers:{origin:env.PUBLIC_ORIGIN,...(data?{'Content-Type':'application/json'}:{}),...(worker?{authorization:'Bearer '+token}:authenticated?{cookie:'__Host-nileframe-flow='+session}:{})},body:data?JSON.stringify(data):undefined},env);
   const expect=async(response:Response,status:number)=>{const text=await response.text();assert.equal(response.status,status,text);return text?JSON.parse(text):null;};
   const read=async(id:string)=>{const value=await db.prepare('SELECT * FROM jobs WHERE id=?').bind(id).first<Job>();assert.ok(value);return value;};
+  const metadataMappingId=crypto.randomUUID(),definition={name:'Progress fixture',panelId:'panel',system:'by-source',providers:['libredmm'],mappings:[{source:'title',target:'title'}],groupCatalogRevision:null};
+  await db.prepare('INSERT INTO metadata_mapping_profiles(id,panel_id,name,definition,created_at,updated_at) VALUES(?,?,?,?::jsonb,?,?)').bind(metadataMappingId,'panel',definition.name,JSON.stringify(definition),now(),now()).run();
+  const nativeFetch=globalThis.fetch;
+  function capabilities(value:Parameters<typeof fetch>[0]){return String(value)==='https://panel.example.test/api/v1/integrations/capabilities'?Response.json({metadataFields:['title']}):null;}
+  globalThis.fetch=async(value,init)=>capabilities(value)??nativeFetch(value,init);
+  t.after(()=>{globalThis.fetch=nativeFetch;});
   let job:Job,claim:Job&{claimToken:string};
   const checkpoint=(input:Record<string,unknown>,current=claim)=>call('/worker/jobs/'+job.id+'/checkpoint',{claimToken:current.claimToken,generation:current.generation,eventId:crypto.randomUUID(),...input},true);
   await t.test('worker progress is monotonic, bounded, and fenced to one upload generation',async()=>{
-    job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/progress-fixture/',panelId:'panel',title:'Progress fixture'}),201)).job;
+    job=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/progress-fixture/',panelId:'panel',metadataMappingId,title:'Progress fixture'}),201)).job;
     claim=(await expect(await call('/worker/claim',{workerId:'fixture'},true),200)).job;
     await expect(await checkpoint({stage:'downloading',bytes:500,totalBytes:1000,uploadedBytes:1}),400);
     await expect(await checkpoint({stage:'downloading'}),200);
@@ -127,7 +133,7 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
     const original=globalThis.fetch;
     await db.prepare("UPDATE jobs SET status='completed',stage='completed',processing_checked_at=0 WHERE id=?").bind(job.id).run();
     const bound=await read(job.id);
-    const pending=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/not-registered-yet/',panelId:'panel',title:'Not registered yet'}),201)).job;
+    const pending=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/not-registered-yet/',panelId:'panel',metadataMappingId,title:'Not registered yet'}),201)).job;
     const visibleBefore=(await expect(await call('/jobs?scope=metadata'),200)).jobs;
     assert.equal(visibleBefore.some((row:{id:string})=>row.id===bound.id),true);assert.equal(visibleBefore.some((row:{id:string})=>row.id===pending.id),false);
     await db.prepare("INSERT INTO metadata_tasks(id,job_id,status,created_at) VALUES(?,?,'queued',?) ON CONFLICT(job_id) DO UPDATE SET status='queued'").bind(crypto.randomUUID(),job.id,now()).run();
@@ -173,12 +179,13 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
   await t.test('restarting a browser upload clears prior-attempt telemetry and fences the old tab',async()=>{
     const original=globalThis.fetch;
     globalThis.fetch=async(url,init)=>{
+      const discovery=capabilities(url);if(discovery)return discovery;
       assert.equal(String(url),'https://panel.example.test/api/v1/integrations/uploads');
       const body=JSON.parse(String(init?.body));
       return Response.json({assetId:body.assetId,workId:body.workId,uploadId:body.upload.id,declaredSha256:body.sha256,generation:body.generation,installationId,status:'pending',assets:[{parts:1,partSize:128}]});
     };
     try{
-      const input={title:'Restart fixture',panelId:'panel',name:'restart.mp4',mime:'video/mp4',size:128,sha256:'b'.repeat(64)};
+      const input={title:'Restart fixture',panelId:'panel',metadataMappingId,name:'restart.mp4',mime:'video/mp4',size:128,sha256:'b'.repeat(64)};
       const first=await expect(await call('/uploads',input),200),path='/uploads/'+first.id+'/progress';
       await expect(await call(path,{generation:first.generation,uploadedBytes:96}),200);
       const originalJob=await read(first.id),replacement=await expect(await call('/uploads',input),200);
@@ -202,4 +209,23 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
     assert.equal(transferProgress({...fixture,stage:'completed'}).label,'Media processed');
     assert.equal(transferProgress({...fixture,status:'completed',stage:'completed'}).label,'Media ready');
   });
+  await t.test('legacy workers cannot claim new source protocols and delayed downloads reuse a waiting runner',async()=>{
+    await db.prepare("UPDATE jobs SET status='paused'").run();
+    const hq=(await expect(await call('/jobs',{sourceUrl:'https://hqporner.com/hdporn/123-source_4K_fixture.html',panelId:'panel',metadataMappingId,title:'Source fixture',quality:'1440'}),201)).job;
+    const joy=(await expect(await call('/jobs',{sourceUrl:'https://joysporn.com/view/123',panelId:'panel',metadataMappingId,title:'Source fixture',quality:'720'}),201)).job;
+    const legacy=await expect(await call('/worker/claim',{workerId:'old-worker'},true),200);
+    assert.equal(legacy.job,null);assert.equal(legacy.hasAuxiliary,false);
+    assert.equal((await read(hq.id)).attempts,0);assert.equal((await read(joy.id)).attempts,0);
+    const modern=()=>app.request(env.PUBLIC_ORIGIN+'/api/worker/claim',{method:'POST',headers:{authorization:'Bearer '+token,'Content-Type':'application/json','X-Flow-Source-Protocol':'2'},body:JSON.stringify({workerId:'current-worker'})},env);
+    const first=(await expect(await modern(),200)).job,second=(await expect(await modern(),200)).job;
+    assert.deepEqual(new Set([first.id,second.id]),new Set([hq.id,joy.id]));
+    assert.equal((await read(hq.id)).quality,'1440');assert.equal((await read(joy.id)).quality,'720');
+    await db.prepare("UPDATE jobs SET status='paused'").run();
+    const retry=(await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/delayed-download-fixture/',panelId:'panel',metadataMappingId,title:'Delayed retry fixture'}),201)).job;
+    const wake=now()+120;
+    await db.prepare("UPDATE jobs SET stage='downloading',available_at=?,attempts=1,error='source_timeout' WHERE id=?").bind(wake,retry.id).run();
+    const waiting=await expect(await call('/worker/claim',{workerId:'waiting-worker'},true),200);
+    assert.equal(waiting.job,null);assert.equal(waiting.nextWakeAt,wake);assert.equal((await read(retry.id)).attempts,1);
+  });
+
 });
