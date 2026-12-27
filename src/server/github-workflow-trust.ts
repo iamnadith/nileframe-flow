@@ -13,7 +13,7 @@ export async function authorizeWorkflow(env:Env,account:Account,payload:JWTPaylo
     String(payload.repository_owner_id)!==account.github_id||String(payload.repository_id)!==account.repository_id||
     payload.repository!==account.repository||payload.ref!=='refs/heads/'+account.branch||
     payload.workflow_ref!==expected||(payload.job_workflow_ref!==undefined&&payload.job_workflow_ref!==expected)||
-    !['schedule','workflow_dispatch'].includes(String(payload.event_name))||
+    payload.event_name!=='workflow_dispatch'||
     typeof payload.sha!=='string'||!/^[0-9a-f]{40}$/.test(payload.sha)||
     payload.workflow_sha!==undefined&&payload.workflow_sha!==payload.sha||
     payload.job_workflow_sha!==undefined&&payload.job_workflow_sha!==payload.sha||

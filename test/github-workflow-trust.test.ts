@@ -79,8 +79,9 @@ test('queued original runners retain bounded verified-commit trust after a sync'
     await reset();await db.prepare('UPDATE accounts SET enabled=0').run();await denied();
     await reset();await db.prepare("UPDATE accounts SET state='removed'").run();await denied();
   });
-  await t.test('schedule history validation only validates identity and creates no credential',async()=>{
-    await reset();claims.event_name='schedule';const account=await db.prepare('SELECT * FROM accounts WHERE id=?').bind(id).first<Account>();await authorizeWorkflow(env,account!,claims);
+  await t.test('scheduled Actions runs cannot exchange an identity or create a credential',async()=>{
+    await reset();claims.event_name='schedule';const account=await db.prepare('SELECT * FROM accounts WHERE id=?').bind(id).first<Account>();
+    await assert.rejects(authorizeWorkflow(env,account!,claims),/not authorized/);
     assert.equal(await db.prepare('SELECT count(*)::int n FROM worker_credentials').first<number>('n'),0);
   });
   await t.test('verified legacy grace cannot issue credentials after slot activation',async()=>{

@@ -36,8 +36,9 @@ function checkGrant(token:string,scope:string|null){
 
 function operation(path:string,method:string){
   if(path==='/user')return 'read the authorized account';
-  if(path==='/user/repos')return 'create the private worker repository';
+  if(path==='/user/repos')return 'create a repository';
   if(path.includes('/forks'))return method==='POST'?'create a worker fork':'list worker forks';
+  if(path.endsWith('/merge-upstream'))return 'sync the worker fork with the Flow source';
   if(path.includes('/actions/permissions'))return method==='PUT'?'enable Actions':'read Actions settings';
   if(path.includes('/dispatches'))return 'dispatch the worker';
   if(path.includes('/runs'))return 'check Actions runs';
@@ -63,6 +64,8 @@ async function api<T>(token:string,path:string,method='GET',body?:unknown,allow4
   if(path==='/user'&&response.ok&&granted===undefined)conflict('GitHub did not confirm the OAuth scopes. Use an OAuth App with repo and workflow access.');
   if(response.ok||response.status===403)checkGrant(token,granted??null);
   if(response.status===404&&allow404)return null;
+  if(response.status===409&&path.endsWith('/merge-upstream'))
+    conflict('GitHub found an upstream sync conflict. Resolve the fork conflict before dispatch; Flow did not overwrite it.');
   if(!response.ok){
     if(response.status===403)conflict('GitHub denied permission to '+step+' (403). Check account access and repository Actions policies.');
     if(response.status===422)conflict('GitHub rejected this operation. Check the fork network and Actions settings, then sync again.');
@@ -93,7 +96,7 @@ export function githubCleanup(env:Env,account:Account,removalKey:string):Cleanup
   const snapshot=account.token,id=account.id,repositoryId=account.repository_id,githubId=account.github_id;
   let verifiedRepository:string|undefined;
   return (async<T>(path:string,method='GET',body?:unknown,allow404=false):Promise<T|null>=>{
-    if(!repositoryId||!/^\d+$/.test(repositoryId)||repositoryId===sourceId||body!==undefined)
+    if(!repositoryId||!/^\d+$/.test(repositoryId)||body!==undefined)
       throw new GitHubAuthenticationError('GitHub cleanup operation is not authorized.');
     const repositoryLookup=method==='GET'&&path==='/repositories/'+repositoryId;
     const base=verifiedRepository&&'/repos/'+verifiedRepository;
@@ -115,7 +118,8 @@ export function githubCleanup(env:Env,account:Account,removalKey:string):Cleanup
     const result=await api<T>(access,path,method,undefined,allow404);
     if(repositoryLookup){
       const repo=result as GitHubRepository|null;
-      if(!repo||String(repo.id)!==repositoryId||String(repo.owner?.id)!==githubId||!repo.full_name||!/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo.full_name))
+      if(!repo||String(repo.id)!==repositoryId||String(repo.owner?.id)!==githubId||!repo.full_name||!/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo.full_name)||
+        repositoryId===sourceId&&(repo.full_name.toLowerCase()!==source.toLowerCase()||repo.private||repo.fork))
         throw new GitHubAuthenticationError('GitHub cleanup repository ownership changed.');
       verifiedRepository=repo.full_name;
     }

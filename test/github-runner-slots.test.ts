@@ -14,7 +14,7 @@ const workflow=generated();
 // happens only after its job condition and workflow concurrency have passed.
 function admission(event:string,slot?:string,purpose='transfer',dispatchId=crypto.randomUUID(),runnerSlots=5){
   const workflow=generated(runnerSlots);
-  const github={event_name:event,run_id:'123'},inputs=event==='schedule'?{}:{slot,purpose,dispatch_id:dispatchId};
+  const github={event_name:event,run_id:'123'},inputs={slot,purpose,dispatch_id:dispatchId};
   const context={github,inputs,fromJSON:JSON.parse,contains:(values:unknown[],value:unknown)=>values.includes(value)};
   const expression=workflow.match(/^    if: \$\{\{ (.+) \}\}$/m)?.[1];
   const group=workflow.match(/^  group: (.+)$/m)?.[1];assert.ok(expression&&group);
@@ -32,32 +32,34 @@ function simulator(runnerSlots=5){
 function owner(extra:Partial<RunnerOwner>):RunnerOwner{
   return {id:crypto.randomUUID(),run_id:null,repository_id:'20',slot:1,capacity_protocol:1,kind:'dispatch',purpose:'transfer',state:'uncertain',admission_sha:'head',runner_slots:5,...extra};
 }
-test('actual generated concurrency groups keep five dispatches plus scheduled probes at five allocated runners',()=>{
+test('only explicit Flow dispatches allocate runner slots',()=>{
   const github=simulator();for(let slot=1;slot<=5;slot++)github.trigger('workflow_dispatch',String(slot));
-  for(let tick=0;tick<10;tick++)github.trigger('schedule');
+  github.trigger('workflow_dispatch','1');
+  for(const event of ['schedule','push','repository_dispatch'])github.trigger(event,'1');
   assert.equal(github.running.size,5);assert.equal(github.pending.size,1);assert.equal(github.peak,5);
   github.finish(1);assert.equal(github.running.size,5);
 });
-test('probe-first admission queues its same-slot worker while browse and transfers share the five slots',()=>{
-  const github=simulator();github.trigger('schedule');
+test('browse and transfer dispatches share the same bounded runner slots',()=>{
+  const github=simulator();
   for(let slot=1;slot<=5;slot++)github.trigger('workflow_dispatch',String(slot),slot===2?'browse':'transfer');
-  assert.equal(github.peak,5);assert.equal(github.running.size,5);assert.equal(github.pending.size,1);
-  github.finish(1);assert.equal(github.running.size,5);
+  assert.equal(github.peak,5);assert.equal(github.running.size,5);assert.equal(github.pending.size,0);
+  github.finish(1);assert.equal(github.running.size,4);
 });
-test('four-slot workflow rejects slot five before allocation and shares its probe with slot one',()=>{
-  const github=simulator(4);github.trigger('schedule');
+test('four-slot workflow rejects slot five before allocation',()=>{
+  const github=simulator(4);
   for(let slot=1;slot<=5;slot++)github.trigger('workflow_dispatch',String(slot));
-  assert.equal(github.running.size,4);assert.equal(github.pending.size,1);assert.equal(github.peak,4);
+  assert.equal(github.running.size,4);assert.equal(github.pending.size,0);assert.equal(github.peak,4);
   assert.equal(admission('workflow_dispatch','5','transfer',crypto.randomUUID(),4),null);
-  assert.equal(admission('schedule',undefined,'transfer',crypto.randomUUID(),4),admission('workflow_dispatch','1','browse',crypto.randomUUID(),4));
+  assert.equal(admission('schedule','1','transfer',crypto.randomUUID(),4),null);
   assert.doesNotMatch(generated(4),/^          - '5'$/m);
 });
 
-test('zero-slot workflow has no schedule and denies all job allocation paths',()=>{
-  const github=simulator(0);github.trigger('schedule');
+test('zero-slot workflow denies all job allocation paths',()=>{
+  const github=simulator(0);github.trigger('schedule','1');
   for(let slot=1;slot<=5;slot++)github.trigger('workflow_dispatch',String(slot));
   assert.equal(github.running.size,0);assert.equal(github.pending.size,0);assert.equal(github.peak,0);
   assert.doesNotMatch(generated(0),/^  schedule:/m);
+  assert.doesNotMatch(generated(0),/github\.event_name == 'schedule'/);
   assert.equal(admission('workflow_dispatch','1','browse',crypto.randomUUID(),0),null);
 });
 
@@ -76,7 +78,7 @@ test('Playwright Chromium installs only after the probe confirms a source task t
 });
 test('dispatch IDs and purpose changes cannot create another group for an occupied slot',()=>{
   assert.equal(admission('workflow_dispatch','2','transfer'),admission('workflow_dispatch','2','browse'));
-  assert.equal(admission('schedule'),admission('workflow_dispatch','1'));
+  assert.equal(admission('schedule','1'),null);
   assert.equal((workflow.match(/runs-on:/g)||[]).length,1);
 });
 test('unknown outcomes reserve their slot without using an execution-age timeout',()=>{

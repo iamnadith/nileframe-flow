@@ -9,10 +9,9 @@ import {provision} from './github-provisioning';
 const jwks=createRemoteJWKSet(new URL('https://token.actions.githubusercontent.com/.well-known/jwks'));
 import {callback,configured,connectGitHub,github,type Account,type GitHubRun} from './github-oauth';
 import {pool} from './github-pool';
-import {maintain} from './maintenance';
 import {authorizeWorkflow,authorizeWorkflowRun} from './github-workflow-trust';
 import {removeAccount,removedRuns} from './github-removal';
-import {capacityProtocol,dispatchIdentity,observeWorkerRun,runnerSlot} from './github-capacity';
+import {capacityProtocol,dispatchIdentity} from './github-capacity';
 type ReservationDiagnostic={id:string;account_id:string;state:string;run_id:string|null;repository_id:string|null;
   slot:number|null;kind:string;purpose:string|null;created_at:number;updated_at:number;absence_count:number;absence_first_at:number|null;
   absence_last_at:number|null;reservation_count:number;position:number};
@@ -101,15 +100,6 @@ export async function exchangeRunner(env:Env,raw:unknown){
   await authorizeWorkflow(env,account,payload);
   const run=await github<GitHubRun>(env,account,'/repos/'+account.repository+'/actions/runs/'+payload.run_id);
   authorizeWorkflowRun(run,payload);
-  if(payload.event_name==='schedule'){
-    const current=await env.DB.prepare("SELECT id FROM accounts WHERE id=? AND enabled=1 AND state='ready' AND capacity_protocol=1 AND runner_slots>0 AND workflow_sha=?").bind(account.id,String(payload.sha)).first();
-    if(!current)throw new HTTPException(409,{message:'Scheduled runner admission changed. Refresh the account.'});
-    if(runnerSlot('schedule',run.display_title)!==1)throw new HTTPException(403,{message:'Only a scheduled worker in runner slot 1 can wake the pool.'});
-    await observeWorkerRun(env,account,account.repository_id,run);
-    await maintain(env);
-    await pool(env,'auto');
-    return {scheduled:true};
-  }
   const match=dispatchIdentity(run.display_title);
   const confirmed=match&&await env.DB.prepare(`UPDATE dispatches SET state='observed',run_id=?,updated_at=? WHERE id=? AND account_id=? AND
     (run_id IS NULL OR run_id=?) AND state IN ('dispatching','dispatched','observed','uncertain')

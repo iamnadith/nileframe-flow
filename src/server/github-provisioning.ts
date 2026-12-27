@@ -1,8 +1,9 @@
 import {HTTPException} from 'hono/http-exception';
 import {createHash} from 'node:crypto';
 import {workerSource} from './worker-source';
-import {github,type Account,type GitHubContent} from './github-oauth';
+import {github,source,type Account,type GitHubContent,type GitHubRepository} from './github-oauth';
 import {synchronize,assertWorkerEnrollment} from './github-repository';
+import {extraWorkflowPaths,listWorkflowFiles,synchronizeForkToUpstream,type ForkComparison} from './github-source-sync';
 import {now} from './security';
 import type {Env} from './types';
 import {capacityProtocol,knownWorkerRepositories} from './github-capacity';
@@ -14,7 +15,6 @@ export function workerWorkflow(env:Env,account:Account){
   // A zero-budget workflow remains valid YAML; its placeholder input cannot
   // pass the job condition, and there is no scheduled trigger.
   const options=(slots.length?slots:['1']).map(slot=>"          - '"+slot+"'").join('\n');
-  const schedule=budget?"  schedule:\n    - cron: '*/15 * * * *'\n":'';
   return `name: Nileframe Flow worker
 run-name: Flow \${{ inputs.dispatch_id || github.run_id }} slot \${{ inputs.slot || '1' }}
 on:
@@ -38,7 +38,7 @@ on:
         type: choice
         options:
 ${options}
-${schedule}permissions:
+permissions:
   contents: read
   id-token: write
 concurrency:
@@ -46,7 +46,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   worker:
-    if: \${{ ${budget>0?'true':'false'} && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && contains(fromJSON('${JSON.stringify(slots)}'), inputs.slot))) }}
+    if: \${{ ${budget>0?'true':'false'} && github.event_name == 'workflow_dispatch' && contains(fromJSON('${JSON.stringify(slots)}'), inputs.slot) }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
@@ -107,6 +107,15 @@ async function publish(env:Env,account:Account,key:string){
     await env.DB.prepare('UPDATE accounts SET capacity_protocol=0 WHERE id=? AND sync_key=?').bind(account.id,key).run();
     account.capacity_protocol=0;
   }
+  const repositoryInfo=await remote<GitHubRepository>('/repositories/'+account.repository_id);
+  if(repositoryInfo.fork){
+    const upstream=await remote<GitHubRepository>('/repos/'+source);
+    if(String(upstream.id)!=='1504166396'||upstream.private||upstream.fork||!upstream.default_branch)
+      throw new HTTPException(409,{message:'The Flow upstream repository could not be verified. Dispatch is paused.'});
+    const comparePath='/repos/'+source+'/compare/'+encodeURIComponent(upstream.default_branch)+'...'+repositoryInfo.owner.login+':'+encodeURIComponent(repositoryInfo.default_branch);
+    const compare=()=>remote<ForkComparison>(comparePath);
+    await synchronizeForkToUpstream(compare,()=>remote('/repos/'+repository+'/merge-upstream','POST',{branch:repositoryInfo.default_branch}));
+  }
   // Never enable unpublished admission rules. Disabling does not release any
   // queued/running owner; those reservations remain the pool's responsibility.
   const initialHead=await remote<{object:{sha:string}}>('/repos/'+repository+'/git/ref/heads/'+account.branch);
@@ -118,7 +127,13 @@ async function publish(env:Env,account:Account,key:string){
     const ref=await remote<{object:{sha:string}}>('/repos/'+repository+'/git/ref/heads/'+account.branch);
     await assertWorkerEnrollment(env,account,ref.object.sha);
     const commit=await remote<{tree:{sha:string}}>('/repos/'+repository+'/git/commits/'+ref.object.sha);
-    const tree=await remote<{sha:string}>('/repos/'+repository+'/git/trees','POST',{base_tree:commit.tree.sha,tree:Object.entries(files).map(([path,content])=>({path,mode:'100644',type:'blob',content}))});
+    const existingWorkflows=await listWorkflowFiles(page=>remote<{path:string;type:string}[]>(
+      '/repos/'+repository+'/contents/.github/workflows?ref='+encodeURIComponent(ref.object.sha)+'&per_page=100&page='+page,'GET',undefined,true));
+    const removals=extraWorkflowPaths(existingWorkflows);
+    const tree=await remote<{sha:string}>('/repos/'+repository+'/git/trees','POST',{base_tree:commit.tree.sha,tree:[
+      ...Object.entries(files).map(([path,content])=>({path,mode:'100644',type:'blob',content})),
+      ...removals.map(entry=>({path:entry.path,mode:'100644',type:'blob',sha:null})),
+    ]});
     if(tree.sha===commit.tree.sha)break;
     const next=await remote<{sha:string}>('/repos/'+repository+'/git/commits','POST',{message:'Sync Nileframe Flow worker',tree:tree.sha,parents:[ref.object.sha]});
     try{await remote('/repos/'+repository+'/git/refs/heads/'+account.branch,'PATCH',{sha:next.sha,force:false});break;}
@@ -140,6 +155,11 @@ async function publish(env:Env,account:Account,key:string){
     const decoded=new TextDecoder().decode(Uint8Array.from(atob(verified.content.replaceAll('\n','')),c=>c.charCodeAt(0)));
     if(decoded!==content)throw new HTTPException(502,{message:'A worker source file did not verify. Dispatch is paused until synchronization succeeds.'});
   }
+  const workflows=await listWorkflowFiles(page=>remote<{path:string;type:string}[]>(
+    '/repos/'+repository+'/contents/.github/workflows?ref='+encodeURIComponent(pinned.object.sha)+'&per_page=100&page='+page,'GET',undefined,true));
+  const active=workflows.filter(entry=>(entry.type==='file'||entry.type==='blob')&&/\.ya?ml$/i.test(entry.path??''));
+  if(active.length!==1||active[0]?.path!==workflowPath)
+    throw new HTTPException(502,{message:'The worker repository has extra Actions workflows. Dispatch is paused until cleanup verifies.'});
   const [saved]=await env.DB.batch([
     env.DB.prepare(`WITH changed AS (
       UPDATE accounts SET workflow_sha=?,worker_version=?,state='ready',

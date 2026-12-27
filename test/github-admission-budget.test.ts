@@ -18,7 +18,7 @@ test('every generated positive admission budget rejects higher slots before allo
     const source=workflow(budget);
     for(let slot=1;slot<=5;slot++)assert.equal(admitted(source,'workflow_dispatch',String(slot)),slot<=budget);
     for(const slot of [undefined,'','0','6','01','arbitrary'])assert.equal(admitted(source,'workflow_dispatch',slot),false);
-    assert.equal(admitted(source,'schedule'),true);
+    assert.equal(admitted(source,'schedule','1'),false);
     assert.equal(admitted(source,'push','1'),false);
     const options=source.slice(source.indexOf('      slot:'),source.indexOf('permissions:'));
     for(let slot=1;slot<=5;slot++)assert.equal(options.includes("          - '"+slot+"'"),slot<=budget);
@@ -27,10 +27,10 @@ test('every generated positive admission budget rejects higher slots before allo
   }
 });
 
-test('zero budget has no schedule and its valid placeholder input cannot allocate a runner',()=>{
+test('zero budget denies every trigger and its valid placeholder input cannot allocate a runner',()=>{
   const source=workflow(0);assert.doesNotMatch(source,/^  schedule:/m);
   assert.match(source,/options:\n          - '1'/);
-  for(const event of ['schedule','workflow_dispatch'])for(const slot of [undefined,'1','5'])assert.equal(admitted(source,event,slot),false);
+  for(const event of ['schedule','push','workflow_dispatch'])for(const slot of [undefined,'1','5'])assert.equal(admitted(source,event,slot),false);
 });
 
 test('invalid budgets fail closed instead of rendering enlarged or malformed admission',()=>{

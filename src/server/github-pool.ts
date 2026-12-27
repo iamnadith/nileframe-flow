@@ -1,9 +1,10 @@
 import {workerTransferDue} from './jobs';
-import { github,conflict,sourceId,type Account,type GitHubRepository,type GitHubContent } from './github-oauth';
+import { github,conflict,source,sourceId,type Account,type GitHubRepository,type GitHubContent } from './github-oauth';
 import { now,random } from './security';
 import type { Env } from './types';
 import { HTTPException } from 'hono/http-exception';
 import {provision,desiredWorkerVersion} from './github-provisioning';
+import {workerRepositoryNeedsSync} from './github-repository';
 import {reconcileRemoved} from './github-removal';
 import {GitHubAuthenticationError} from './github-token';
 import {metadataRetryLimit} from './metadata-policy';
@@ -99,9 +100,10 @@ async function inspect(env:Env,a:Account,key:string){
     await github(env,a,'/repos/'+a.repository+workflow+'/disable','PUT');
   }
   for(const repositoryId of previousRepositories){
-    if(repositoryId===sourceId)conflict('Upstream cannot be a worker repository. Capacity stays paused.');
     const previous=await github<GitHubRepository>(env,a,'/repositories/'+repositoryId);
-    if(String(previous.id)!==repositoryId||String(previous.owner.id)!==a.github_id)conflict('A previous worker repository cannot be verified. Its capacity stays reserved.');
+    if(String(previous.id)!==repositoryId||String(previous.owner.id)!==a.github_id||
+      repositoryId===sourceId&&(previous.full_name.toLowerCase()!==source.toLowerCase()||previous.private||previous.fork))
+      conflict('A previous worker repository cannot be verified. Its capacity stays reserved.');
     const marker=await github<GitHubContent>(env,a,'/repos/'+previous.full_name+'/contents/nileframe-flow-worker.json');
     const enrollment=JSON.parse(atob(marker.content.replaceAll('\n','')));
     if(enrollment?.project!=='nileframe-flow'||enrollment.accountId!==a.id||enrollment.flowOrigin!==env.PUBLIC_ORIGIN)
@@ -210,10 +212,11 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     const members=[];
     for(let account of accounts){
       try{
+        const upstreamSyncDue=account.enabled&&account.state==='ready'&&await workerRepositoryNeedsSync(env,account);
         const upgrading=account.enabled&&account.state==='ready'&&account.worker_version&&account.worker_version!==desiredWorkerVersion(env);
         if(account.enabled&&(account.state==='needs_sync'||account.state==='connected'||
           account.state==='provisioning'&&(account.sync_until===null||account.sync_until<now())||
-          account.state==='ready'&&account.worker_version!==desiredWorkerVersion(env))){
+          account.state==='ready'&&(upstreamSyncDue||account.worker_version!==desiredWorkerVersion(env)))){
           await provision(env,account);
           account=(await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(account.id).first<PoolAccount>())!;
         }

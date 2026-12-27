@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
 import {database,connect} from '../src/server/database';
-import {resolveWorker,assertWorkerEnrollment} from '../src/server/github-repository';
+import {resolveWorker,assertWorkerEnrollment,synchronize,workerRepositoryNeedsSync} from '../src/server/github-repository';
 import {provision,desiredWorkerVersion,workerWorkflow,workerVersion} from '../src/server/github-provisioning';
 import {now,seal} from '../src/server/security';
 import type {Env} from '../src/server/types';
@@ -16,23 +16,26 @@ test('worker origin migration follows immutable enrollment without adopting fore
  for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(n=>n.endsWith('.sql')).sort())await migrate.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
  const env={DB:db,PUBLIC_ORIGIN:'https://new.example.test',ENCRYPTION_KEY:'d'.repeat(64)} as Env,old='https://old.example.test',pin='a'.repeat(40);
  const marker={project:'nileframe-flow',version:1,flowOrigin:old,accountId:'origin'};
- let upstream=false,occupied=false;
- let headMarker:Record<string,unknown>|null={...marker},pinMarker:Record<string,unknown>|null={...marker},repoId=42,repoOwner=7,branch='main',tamper=false,trees=0,patches=0,invalidate:''|'expired'|'removed'='',success=false,head='b'.repeat(40);let files:Record<string,string>={};
+ let upstream=false,occupied=false,forkBehind=false,mergeCalls=0;
+ let headMarker:Record<string,unknown>|null={...marker},pinMarker:Record<string,unknown>|null={...marker},repoId=42,repoOwner=7,branch='main',tamper=false,trees=0,patches=0,invalidate:''|'expired'|'removed'='',success=false,head='b'.repeat(40);let files:Record<string,string>={},workflowFiles=['.github/workflows/ci.yml'];
  await db.prepare("INSERT INTO accounts(id,login,token,repository,repository_id,github_id,visibility,state,max_workers,workflow_sha,worker_version,updated_at,capacity_protocol,runner_slots,branch) VALUES('origin','fixture',?,'fixture/renamed','42','7','public','ready',4,?,?,?,1,4,'main')")
   .bind(await seal(env,'fixture-access','github:origin'),pin,workerVersion,now()).run();
  await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol,runner_slots) VALUES('origin','42','main',?,?,1,4)").bind(pin,now()).run();
  const account=async()=>{const a=await db.prepare("SELECT * FROM accounts WHERE id='origin'").first<Account>();assert.ok(a);return a;};
- const reset=async()=>{headMarker={...marker};pinMarker={...marker};repoId=42;repoOwner=7;branch='main';tamper=false;invalidate='';success=false;head='b'.repeat(40);files={};trees=0;patches=0;await db.prepare("UPDATE accounts SET state='ready',sync_key=NULL,sync_until=NULL,workflow_sha=?,branch='main' WHERE id='origin'").bind(pin).run();await db.prepare("UPDATE worker_workflows SET expires_at=NULL WHERE account_id='origin'").run();};
+ const reset=async()=>{headMarker={...marker};pinMarker={...marker};repoId=42;repoOwner=7;branch='main';tamper=false;invalidate='';success=false;head='b'.repeat(40);files={};workflowFiles=['.github/workflows/ci.yml'];trees=0;patches=0;forkBehind=false;mergeCalls=0;await db.prepare("UPDATE accounts SET state='ready',sync_key=NULL,sync_until=NULL,workflow_sha=?,branch='main' WHERE id='origin'").bind(pin).run();await db.prepare("UPDATE worker_workflows SET expires_at=NULL WHERE account_id='origin'").run();};
  globalThis.fetch=async(input,init)=>{const u=new URL(String(input)),method=init?.method??'GET';assert.equal(u.origin,'https://api.github.com');
-  if(u.pathname==='/repos/iamnadith/nileframe-flow')return Response.json({id:1504166396,owner:{id:999,login:'upstream'},private:false,fork:false});
+  if(u.pathname==='/repos/iamnadith/nileframe-flow')return Response.json({id:1504166396,owner:{id:999,login:'upstream'},default_branch:'main',private:false,fork:false});
+  if(u.pathname==='/repos/iamnadith/nileframe-flow/compare/main...fixture:main')return Response.json({status:forkBehind?'diverged':'ahead',base_commit:{sha:'upstream-head'},merge_base_commit:{sha:forkBehind?'older':'upstream-head'}});
   if(u.pathname==='/repositories/42')return Response.json({id:repoId,owner:{id:repoOwner,login:'fixture'},full_name:'fixture/renamed',default_branch:branch,private:false,fork:true,source:{id:1504166396}});
-  if(success&&u.pathname.startsWith('/repos/fixture/renamed/contents/')&&u.searchParams.get('ref')===head&&head==='c'.repeat(40))return Response.json({content:Buffer.from(files[u.pathname.split('/contents/')[1]]).toString('base64')});
+  if(success&&u.pathname.startsWith('/repos/fixture/renamed/contents/')&&!u.pathname.endsWith('/contents/.github/workflows')&&u.searchParams.get('ref')===head&&head==='c'.repeat(40))return Response.json({content:Buffer.from(files[u.pathname.split('/contents/')[1]]).toString('base64')});
   if(u.pathname==='/repos/fixture/renamed/contents/nileframe-flow-worker.json'){const m=u.searchParams.get('ref')===pin?pinMarker:headMarker;return m?Response.json({content:Buffer.from(JSON.stringify(m)).toString('base64')}):Response.json({},{status:404});}
+  if(u.pathname==='/repos/fixture/renamed/contents/.github/workflows')return Response.json(workflowFiles.map(path=>({path,type:'file'})));
   if(u.pathname==='/repos/fixture/renamed/git/ref/heads/main')return Response.json({object:{sha:head}});
   if(u.pathname==='/repos/iamnadith/nileframe-flow/compare/'+head+'...main')return Response.json({status:upstream?'ahead':'diverged',merge_base_commit:{sha:upstream?head:pin}});
   if(u.pathname.startsWith('/repos/fixture/renamed/contents/')&&u.searchParams.get('ref')===head)return Response.json({},{status:occupied?200:404});
   if(u.pathname.startsWith('/repos/fixture/renamed/git/commits/')&&method==='GET'){if(invalidate==='expired')await db.prepare("UPDATE accounts SET sync_until=0 WHERE id='origin'").run();if(invalidate==='removed')await db.prepare("UPDATE accounts SET state='removed' WHERE id='origin'").run();return Response.json({tree:{sha:'old-tree'}});}
-  if(u.pathname==='/repos/fixture/renamed/git/trees'){trees++;if(success){const body=JSON.parse(String(init?.body));files=Object.fromEntries(body.tree.map((x:{path:string;content:string})=>[x.path,x.content]));}return Response.json({sha:'new-tree'});}
+  if(u.pathname==='/repos/fixture/renamed/merge-upstream'&&method==='POST'){mergeCalls++;forkBehind=false;return Response.json({});}
+  if(u.pathname==='/repos/fixture/renamed/git/trees'){trees++;if(success){const body=JSON.parse(String(init?.body));files=Object.fromEntries(body.tree.map((x:{path:string;content?:string;sha?:string|null})=>[x.path,x.content]));workflowFiles=workflowFiles.filter(path=>!body.tree.some((x:{path:string;sha?:string|null})=>x.path===path&&x.sha===null));if(body.tree.some((x:{path:string})=>x.path==='.github/workflows/flow-worker.yml')&&!workflowFiles.includes('.github/workflows/flow-worker.yml'))workflowFiles.push('.github/workflows/flow-worker.yml');}return Response.json({sha:'new-tree'});}
   if(u.pathname==='/repos/fixture/renamed/git/commits')return Response.json({sha:'c'.repeat(40)});
   if(u.pathname==='/repos/fixture/renamed/git/refs/heads/main'){patches++;if(success){head='c'.repeat(40);headMarker=JSON.parse(files['nileframe-flow-worker.json']);return Response.json({});}if(tamper)headMarker={...marker,accountId:'foreign'};return Response.json({message:'fixture CAS conflict'},{status:409});}
   if(u.pathname==='/repos/fixture/renamed/actions/workflows/flow-worker.yml')return Response.json({state:'disabled_manually'});
@@ -88,11 +91,98 @@ test('worker origin migration follows immutable enrollment without adopting fore
  });
 
  await t.test('successful migration publishes and verifies all files and retains prior admission grace',async()=>{
-  await reset();success=true;await provision(env,await account());
+  await reset();success=true;forkBehind=true;await provision(env,await account());
   const current=await account();assert.equal(current.state,'ready');assert.equal(current.worker_version,desiredWorkerVersion(env));assert.equal(current.workflow_sha,'c'.repeat(40));
   assert.equal(JSON.parse(files['nileframe-flow-worker.json']).flowOrigin,env.PUBLIC_ORIGIN);assert.equal(files['.github/workflows/flow-worker.yml'],workerWorkflow(env,current));
+  assert.equal(mergeCalls,1,'The full upstream fork is synced before worker publication.');assert.deepEqual(workflowFiles,['.github/workflows/flow-worker.yml'],'Extra workflow files are removed from the managed fork.');
   const history=(await db.prepare("SELECT sha,expires_at,runner_slots,capacity_protocol FROM worker_workflows WHERE account_id='origin' ORDER BY sha").all<{sha:string;expires_at:number|null;runner_slots:number;capacity_protocol:number}>()).results;
   assert.equal(history.length,2);assert.ok(Number(history[0].expires_at)>=now()+21590);assert.equal(history[1].expires_at,null);assert.equal(history[1].runner_slots,4);assert.equal(history[1].capacity_protocol,1);
+ });
+
+ await t.test('source owner reuses the canonical Flow repository and clears the old worker pin before publish',async()=>{
+  const token=await seal(env,'owner-access','github:owner');
+  await db.prepare(`INSERT INTO accounts(id,login,token,repository,repository_id,github_id,visibility,state,max_workers,
+    workflow_sha,worker_version,updated_at,capacity_protocol,capacity_checked_at,runner_slots,branch)
+    VALUES('owner','iamnadith',?,'iamnadith/old-worker','43','999','private','ready',4,?,'old-version',?,1,?,4,'main')`)
+    .bind(token,pin,now(),now()).run();
+  await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol,runner_slots) VALUES('owner','43','main',?,?,1,4)")
+    .bind(pin,now()).run();
+  const priorFetch=globalThis.fetch;
+  globalThis.fetch=async input=>{
+   const u=new URL(String(input));assert.equal(u.origin,'https://api.github.com');
+   if(u.pathname==='/repos/iamnadith/nileframe-flow')return Response.json({id:1504166396,owner:{id:999,login:'iamnadith'},full_name:'iamnadith/nileframe-flow',default_branch:'main',private:false,fork:false});
+   if(u.pathname==='/repositories/43')return Response.json({id:43,owner:{id:999,login:'iamnadith'},full_name:'iamnadith/old-worker',default_branch:'main',private:true,fork:false});
+   if(u.pathname==='/repos/iamnadith/old-worker/contents/nileframe-flow-worker.json')return Response.json({content:Buffer.from(JSON.stringify({project:'nileframe-flow',version:1,flowOrigin:env.PUBLIC_ORIGIN,accountId:'owner'})).toString('base64')});
+   if(u.pathname==='/repos/iamnadith/nileframe-flow/contents/nileframe-flow-worker.json')return Response.json({},{status:404});
+   if(u.pathname==='/repos/iamnadith/nileframe-flow/contents/flow-worker.py'||u.pathname==='/repos/iamnadith/nileframe-flow/contents/.github/workflows/flow-worker.yml')return Response.json({},{status:404});
+   throw Error('Unexpected source-owner migration request '+u.pathname);
+  };
+  try{
+   const old=await db.prepare("SELECT * FROM accounts WHERE id='owner'").first<Account>();assert.ok(old);
+   let published:Account|undefined;
+   const result=await synchronize(env,old,async(_env,account)=>{published=account;return 'published-after-verified-sync';});
+   assert.equal(result,'published-after-verified-sync');assert.ok(published);
+   assert.equal(published.repository,'iamnadith/nileframe-flow');assert.equal(published.repository_id,'1504166396');
+   assert.equal(published.workflow_sha,'');assert.equal(published.worker_version,'');assert.equal(published.capacity_protocol,0);
+   assert.equal(published.capacity_checked_at,null);
+   assert.equal(await db.prepare("SELECT count(*)::int n FROM worker_workflows WHERE account_id='owner' AND repository_id='43'").first('n'),1,
+    'Prior repository provenance remains available to the pool drain gate.');
+  }finally{globalThis.fetch=priorFetch;}
+ });
+
+ await t.test('legacy private non-owner repositories migrate to the existing fork by repository identity',async()=>{
+  const token=await seal(env,'legacy-access','github:legacy');
+  await db.prepare(`INSERT INTO accounts(id,login,token,repository,repository_id,github_id,visibility,state,max_workers,
+    workflow_sha,worker_version,updated_at,capacity_protocol,capacity_checked_at,runner_slots,branch)
+    VALUES('legacy','legacy-user',?,'legacy-user/old-worker','43','8','private','ready',4,?,'old-version',?,1,?,4,'main')`)
+    .bind(token,pin,now(),now()).run();
+  await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol,runner_slots) VALUES('legacy','43','main',?,?,1,4)")
+    .bind(pin,now()).run();
+  const priorFetch=globalThis.fetch;
+  globalThis.fetch=async input=>{
+   const u=new URL(String(input));assert.equal(u.origin,'https://api.github.com');
+   if(u.pathname==='/repos/iamnadith/nileframe-flow')return Response.json({id:1504166396,owner:{id:999,login:'upstream'},default_branch:'main',private:false,fork:false});
+   if(u.pathname==='/repositories/43')return Response.json({id:43,owner:{id:8,login:'legacy-user'},full_name:'legacy-user/old-worker',default_branch:'main',private:true,fork:false});
+   if(u.pathname==='/repos/legacy-user/old-worker/contents/nileframe-flow-worker.json')return Response.json({content:Buffer.from(JSON.stringify({project:'nileframe-flow',version:1,flowOrigin:env.PUBLIC_ORIGIN,accountId:'legacy'})).toString('base64')});
+   if(u.pathname==='/repos/iamnadith/nileframe-flow/forks')return Response.json([{id:44,owner:{id:8,login:'legacy-user'},full_name:'legacy-user/renamed-fork',default_branch:'main',private:false,fork:true,source:{id:1504166396}}]);
+   if(u.pathname==='/repositories/44')return Response.json({id:44,owner:{id:8,login:'legacy-user'},full_name:'legacy-user/renamed-fork',default_branch:'main',private:false,fork:true,source:{id:1504166396}});
+   if(u.pathname.startsWith('/repos/legacy-user/renamed-fork/contents/'))return Response.json({},{status:404});
+   throw Error('Unexpected legacy repository migration request '+u.pathname);
+  };
+  try{
+   const old=await db.prepare("SELECT * FROM accounts WHERE id='legacy'").first<Account>();assert.ok(old);
+   assert.equal(await workerRepositoryNeedsSync(env,old),true,'The pool detects legacy private repositories and migrates them before dispatch.');
+   let published:Account|undefined;
+   await synchronize(env,old,async(_env,account)=>{published=account;return true;});
+   assert.ok(published);assert.equal(published.repository,'legacy-user/renamed-fork');assert.equal(published.repository_id,'44');
+   assert.equal(published.workflow_sha,'');assert.equal(published.worker_version,'');assert.equal(published.capacity_protocol,0);
+   assert.equal(await db.prepare("SELECT count(*)::int n FROM worker_workflows WHERE account_id='legacy' AND repository_id='43'").first('n'),1,
+    'The old private repository remains tracked until the pool reconciles its runs.');
+  }finally{globalThis.fetch=priorFetch;}
+ });
+
+ await t.test('a new account creates a full Flow fork with the canonical repository name',async()=>{
+  const token=await seal(env,'new-access','github:new');
+  await db.prepare("INSERT INTO accounts(id,login,token,github_id,state,visibility,max_workers,workflow_sha,worker_version,updated_at) VALUES('new','fresh-user',?,'9','connected','public',3,'','',?)")
+   .bind(token,now()).run();
+  const priorFetch=globalThis.fetch;let createdName='';
+  globalThis.fetch=async(input,init)=>{
+   const u=new URL(String(input)),method=init?.method??'GET';assert.equal(u.origin,'https://api.github.com');
+   if(u.pathname==='/repos/iamnadith/nileframe-flow')return Response.json({id:1504166396,owner:{id:999,login:'upstream'},default_branch:'main',private:false,fork:false});
+   if(u.pathname==='/repos/iamnadith/nileframe-flow/forks'&&method==='GET')return Response.json([]);
+   if(u.pathname==='/repos/fresh-user/nileframe-flow'&&method==='GET')return Response.json({},{status:404});
+   if(u.pathname==='/repos/iamnadith/nileframe-flow/forks'&&method==='POST'){
+    createdName=String(JSON.parse(String(init?.body)).name);return Response.json({id:45,owner:{id:9,login:'fresh-user'},full_name:'fresh-user/nileframe-flow',default_branch:'main',private:false,fork:true,source:{id:1504166396}});
+   }
+   if(u.pathname==='/repositories/45')return Response.json({id:45,owner:{id:9,login:'fresh-user'},full_name:'fresh-user/nileframe-flow',default_branch:'main',private:false,fork:true,source:{id:1504166396}});
+   if(u.pathname.startsWith('/repos/fresh-user/nileframe-flow/contents/'))return Response.json({},{status:404});
+   throw Error('Unexpected new fork request '+method+' '+u.pathname);
+  };
+  try{
+   const fresh=await db.prepare("SELECT * FROM accounts WHERE id='new'").first<Account>();assert.ok(fresh);
+   const repo=await resolveWorker(env,fresh);assert.equal(repo.id,45);assert.equal(repo.full_name,'fresh-user/nileframe-flow');
+   assert.equal(createdName,'nileframe-flow');
+  }finally{globalThis.fetch=priorFetch;}
  });
 
 });

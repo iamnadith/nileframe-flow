@@ -33,9 +33,9 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   const env={DB:db,ENCRYPTION_KEY:'c'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test'} as Env;
   type FixtureRun={id:number;account:number;display_title:string;status:string;html_url:string;hidden:boolean;purpose:string;
     slot:number;event:string;path:string;head_sha:string;run_attempt:number;repository_id?:number};
-  const runs:FixtureRun[]=[],workflowEvents:string[]=[];
+  const runs:FixtureRun[]=[],workflowEvents:string[]=[],repositoryLifecycle:string[]=[];
   const repositoryNames:Record<number,string>={1:'worker',2:'worker'},disabled=new Set<number>();
-  let cancellations=0,delayedCancellation=false,previousMarkerMismatch=false;
+  let cancellations=0,delayedCancellation=false,previousMarkerMismatch=false,extraWorkflows:string[]=[],forkNeedsSync=false;
   let posts=0,rejectDispatch=false,rejectAccountDispatch=0,uncertainDispatch=false,mismatchedLookup=false,failedLookup=false,runLookups=0,failedAccount=0,failedStatus=401,provisions=0;
   let beforeSource:(()=>Promise<void>)|undefined;
   globalThis.fetch=async(input,options)=>{
@@ -43,8 +43,10 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.equal(url.origin,'https://api.github.com','The test must never reach a live service.');
     if(url.pathname==='/repos/iamnadith/nileframe-flow'){
       if(beforeSource)await beforeSource();
-      return Response.json({id:1504166396,owner:{id:999,login:'upstream'},private:false,fork:false});
+      return Response.json({id:1504166396,owner:{id:999,login:'upstream'},default_branch:'main',private:false,fork:false});
     }
+    if(url.pathname==='/repos/iamnadith/nileframe-flow/compare/main...sample-1:main'||url.pathname==='/repos/iamnadith/nileframe-flow/compare/main...sample-2:main')
+      return Response.json({status:forkNeedsSync?'behind':'ahead',base_commit:{sha:'upstream-head'},merge_base_commit:{sha:forkNeedsSync?'old-upstream':'upstream-head'}});
     const repo=/^\/repositories\/([123])$/.exec(url.pathname);
     if(repo){const id=Number(repo[1]),owner=id===3?1:id;if(id===failedAccount)return Response.json({},{status:failedStatus});
       return Response.json({id,owner:{id:owner,login:'sample-'+owner},full_name:'sample-'+owner+'/'+(id===3?'previous':repositoryNames[id]),default_branch:'main',private:false,fork:true,source:{id:1504166396}});}
@@ -56,11 +58,18 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       const file=path[2].slice('/contents/'.length),content=file==='nileframe-flow-worker.json'
         ?JSON.stringify({project:'nileframe-flow',version:1,flowOrigin:env.PUBLIC_ORIGIN,accountId:repositoryId===3&&previousMarkerMismatch?'unrelated':String(account)},null,2)
         :file==='flow-worker.py'?workerSource:workerWorkflow(env,(await db.prepare('SELECT * FROM accounts WHERE id=?').bind(String(account)).first<Account>())!);
+      if(file==='.github/workflows')return Response.json([{path:'.github/workflows/flow-worker.yml',type:'file'},...extraWorkflows.map(path=>({path,type:'file'}))]);
       return Response.json({content:Buffer.from(content).toString('base64')});
     }
     if(path[2]==='/git/ref/heads/main')return Response.json({object:{sha:'head'}});
     if(path[2]==='/git/commits/head')return Response.json({tree:{sha:'tree'}});
-    if(path[2]==='/git/trees'){provisions++;workflowEvents.push('publish:'+account);return Response.json({sha:'tree'});}
+    if(path[2]==='/git/trees'){
+      provisions++;workflowEvents.push('publish:'+account);repositoryLifecycle.push('publish:'+account);
+      const body=options?.body?JSON.parse(String(options.body)) as {tree?:{path:string;sha:string|null}[]}:null;
+      if(body?.tree)extraWorkflows=extraWorkflows.filter(path=>!body.tree?.some(entry=>entry.path===path&&entry.sha===null));
+      return Response.json({sha:'tree'});
+    }
+    if(path[2]==='/merge-upstream'){repositoryLifecycle.push('full-repository-sync:'+repositoryId);forkNeedsSync=false;return Response.json({});}
     if(path[2]==='/actions/permissions')return Response.json({enabled:true});
     if(path[2]==='/actions/workflows/flow-worker.yml')return Response.json({state:disabled.has(repositoryId)?'disabled_manually':'active'});
     if(path[2]==='/actions/workflows/flow-worker.yml/enable'){workflowEvents.push('enable:'+repositoryId);disabled.delete(repositoryId);return new Response(null,{status:204});}
@@ -80,7 +89,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       const run=runs.find(run=>run.id===Number(path[2].split('/').at(-1)));
       return Response.json(mismatchedLookup&&run?{...run,id:run.id+10000}:run);
     }
-    assert.equal(path[2],'/actions/workflows/flow-worker.yml/dispatches');
+    assert.equal(path[2],'/actions/workflows/flow-worker.yml/dispatches');repositoryLifecycle.push('dispatch:'+account);
     if(account===rejectAccountDispatch)return new Response('{}',{status:401});
     if(rejectDispatch)return new Response('{}',{status:403});
     if(uncertainDispatch)throw new TypeError('Fixture connection lost after dispatch');
@@ -97,8 +106,8 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.example.test','subject','Sample','unused',?)").bind(now()+3600).run();
   await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Sample','https://panel.example.test','installation','admin')").run();
   async function reset(){
-    disabled.clear();repositoryNames[1]='worker';repositoryNames[2]='worker';cancellations=0;delayedCancellation=false;previousMarkerMismatch=false;
-    runs.splice(0);workflowEvents.splice(0);posts=0;rejectDispatch=false;rejectAccountDispatch=0;uncertainDispatch=false;mismatchedLookup=false;failedLookup=false;runLookups=0;failedAccount=0;failedStatus=401;provisions=0;beforeSource=undefined;
+    disabled.clear();repositoryNames[1]='worker';repositoryNames[2]='worker';cancellations=0;delayedCancellation=false;previousMarkerMismatch=false;extraWorkflows=[];forkNeedsSync=false;
+    runs.splice(0);workflowEvents.splice(0);repositoryLifecycle.splice(0);posts=0;rejectDispatch=false;rejectAccountDispatch=0;uncertainDispatch=false;mismatchedLookup=false;failedLookup=false;runLookups=0;failedAccount=0;failedStatus=401;provisions=0;beforeSource=undefined;
     await db.prepare('DELETE FROM source_pages').run();await db.prepare('DELETE FROM metadata_tasks').run();
     await db.prepare('DELETE FROM dispatches').run();await db.prepare('DELETE FROM jobs').run();await db.prepare('DELETE FROM worker_workflows').run();
     await db.prepare('UPDATE browse_runtime SET last_activity=0,active_until=0 WHERE id=1').run();
@@ -827,6 +836,14 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.ok(disabled.has(3));assert.ok(!disabled.has(1));
     await provision(env,(await db.prepare("SELECT * FROM accounts WHERE id='1'").first<Account>())!);
     assert.equal(await db.prepare("SELECT count(*)::int n FROM worker_workflows WHERE repository_id='3'").first('n'),1,'Expired authorization must not erase previous-repository capacity provenance');
+  });
+  await t.test('a stale fork receives a full upstream sync before worker files publish or any run dispatches',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();await transfer(1);forkNeedsSync=true;
+    await pool(env,'auto');
+    assert.equal(posts,1);
+    assert.deepEqual(repositoryLifecycle,['full-repository-sync:1','publish:1','dispatch:1']);
+    assert.equal(forkNeedsSync,false,'The fixture merge-upstream operation represents a complete repository sync.');
+    assert.equal(await db.prepare("SELECT state FROM accounts WHERE id='1'").first('state'),'ready');
   });
   await t.test('an unrelated previous repository enrollment is never disabled and current activation fails closed',async()=>{
     await reset();previousMarkerMismatch=true;await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
