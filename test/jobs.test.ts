@@ -307,6 +307,20 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       await expect(await call(a+'/dispatch',{}),200);
       await expect(await call(a+'/dispatch',{}),200);
       assert.equal(posts,2);
+      await t.test('worker account diagnostics expose exact unresolved reservation evidence',async()=>{
+        const accountId=a.split('/').at(-1)!;
+        const reservationId=crypto.randomUUID();
+        await db.prepare("INSERT INTO dispatches(id,account_id,state,created_at,updated_at,repository_id,slot,capacity_protocol,kind,purpose) VALUES(?,?,'uncertain',?,?,?,5,0,'dispatch','transfer')")
+          .bind(reservationId,accountId,now()-3600,now()-120,'42').run();
+        const list=await expect(await call('/github/accounts'),200);
+        const account=(list.accounts as {id:string;reservationCount:number;reservations:{id:string;state:string;repository_id:string|null;slot:number|null;purpose:string|null;run_id:string|null}[]}[])
+          .find(entry=>entry.id===accountId);
+        assert.ok(account);
+        assert.ok(account.reservationCount>=1);
+        assert.ok(account.reservations.some(row=>row.id===reservationId&&row.state==='uncertain'&&row.repository_id==='42'&&row.slot===5&&row.purpose==='transfer'&&row.run_id===null));
+        assert.equal(JSON.stringify(account.reservations).includes('fixture-token'),false);
+        await db.prepare('DELETE FROM dispatches WHERE id=?').bind(reservationId).run();
+      });
       for(let i=0;i<5;i++)await expect(await call('/jobs',{sourceUrl:'https://jable.tv/videos/test-'+i+'/',panelId:'panel',title:'Fixture '+i}),201);
       await expect(await call('/github/auto',{}),200);
       assert.equal(posts,5);

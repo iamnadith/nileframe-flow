@@ -13,6 +13,8 @@ import {maintain} from './maintenance';
 import {authorizeWorkflow,authorizeWorkflowRun} from './github-workflow-trust';
 import {removeAccount,removedRuns} from './github-removal';
 import {capacityProtocol,dispatchIdentity,observeWorkerRun,runnerSlot} from './github-capacity';
+type ReservationDiagnostic={id:string;account_id:string;state:string;run_id:string|null;repository_id:string|null;
+  slot:number|null;kind:string;purpose:string|null;created_at:number;updated_at:number;reservation_count:number;position:number};
 async function accountFor(env:Env,id:string){const row=await env.DB.prepare("SELECT * FROM accounts WHERE id=? AND state<>'removed'").bind(id).first<Account>();if(!row)throw new HTTPException(404,{message:'GitHub account not found.'});return row;}
 export const githubRoutes=new Hono<ContextEnv>();
 githubRoutes.get('/connect',connectGitHub);
@@ -24,17 +26,31 @@ githubRoutes.get('/callback',async c=>{
   }
 });
 githubRoutes.get('/accounts',async c=>{
-  const accounts=await c.env.DB.prepare("SELECT id,login,repository,enabled,max_workers,state,visibility,checked_at,runs,last_error,capacity_protocol,runner_slots,(SELECT count(*) FROM dispatches d WHERE d.account_id=accounts.id AND d.state<>'completed' AND (d.admission_sha IS NULL OR d.capacity_protocol<>1 OR d.repository_id IS DISTINCT FROM accounts.repository_id OR d.runner_slots>accounts.runner_slots)) AS reserved_slots FROM accounts WHERE state<>'removed' ORDER BY login").all<Account>();
-  return c.json({configured:configured(c.env),retiring:(await removedRuns(c.env)).length,accounts:accounts.results.map(a=>{
+  const [accounts,reservationRows,retiring]=await Promise.all([
+    c.env.DB.prepare("SELECT id,login,repository,enabled,max_workers,state,visibility,checked_at,runs,last_error,capacity_protocol,runner_slots,(SELECT count(*) FROM dispatches d WHERE d.account_id=accounts.id AND d.state<>'completed' AND (d.admission_sha IS NULL OR d.capacity_protocol<>1 OR d.repository_id IS DISTINCT FROM accounts.repository_id OR d.runner_slots>accounts.runner_slots)) AS reserved_slots FROM accounts WHERE state<>'removed' ORDER BY login").all<Account>(),
+    c.env.DB.prepare(`SELECT * FROM (
+    SELECT d.id,d.account_id,d.state,d.run_id,d.repository_id,d.slot,d.kind,d.purpose,d.created_at,d.updated_at,
+      count(*) OVER(PARTITION BY d.account_id)::integer AS reservation_count,
+      row_number() OVER(PARTITION BY d.account_id ORDER BY d.created_at,d.id)::integer AS position
+    FROM dispatches d JOIN accounts a ON a.id=d.account_id AND a.state<>'removed' WHERE d.state<>'completed'
+  ) active WHERE position<=20 ORDER BY account_id,position`).all<ReservationDiagnostic>(),
+    removedRuns(c.env),
+  ]);
+  const reservations=new Map<string,ReservationDiagnostic[]>();
+  for(const row of reservationRows.results){const rows=reservations.get(row.account_id)??[];rows.push(row);reservations.set(row.account_id,rows);}
+  return c.json({configured:configured(c.env),retiring:retiring.length,accounts:accounts.results.map(a=>{
     const capacityState=a.capacity_protocol===capacityProtocol?'ready':'draining';
     const canDispatch=!!a.enabled&&a.state==='ready'&&capacityState==='ready'&&Number(a.runner_slots)>0;
     const reserved=Number((a as Account&{reserved_slots?:number}).reserved_slots??0);
     const capacityNote=reserved?`${reserved} older or unresolved run${reserved===1?'':'s'} reserved; ${a.runner_slots} managed runner slots admitted.`:undefined;
+    const rows=reservations.get(a.id)??[];
+    const reservationCount=rows[0]?.reservation_count??0;
+    const reservationDetails=rows.map(({position:_,reservation_count:__,account_id:___,...row})=>row);
     try{
       const runs=JSON.parse(a.runs);
-      if(Array.isArray(runs))return {...a,capacityState,canDispatch,capacityNote,runs:runs.filter(r=>r&&typeof r.status==='string'&&typeof r.url==='string'&&r.url.startsWith('https://github.com/'))};
+      if(Array.isArray(runs))return {...a,capacityState,canDispatch,capacityNote,reservationCount,reservations:reservationDetails,runs:runs.filter(r=>r&&typeof r.status==='string'&&typeof r.url==='string'&&r.url.startsWith('https://github.com/'))};
     }catch{}
-    return {...a,capacityState,canDispatch,capacityNote,runs:[],last_error:a.last_error||'Run history unavailable. Refresh this account.'};
+    return {...a,capacityState,canDispatch,capacityNote,reservationCount,reservations:reservationDetails,runs:[],last_error:a.last_error||'Run history unavailable. Refresh this account.'};
   })});
 });
 githubRoutes.post('/refresh',async c=>c.json(await pool(c.env,'inspect')));

@@ -6,6 +6,7 @@ import {createServer as httpServer} from 'node:http';
 import {createServer as tcpServer} from 'node:net';
 import {once} from 'node:events';
 import {mkdir,readdir,readFile,writeFile,copyFile,cp,access,unlink,realpath,symlink,rm} from 'node:fs/promises';
+import {existsSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 
@@ -61,6 +62,10 @@ function processRun(name,entry,args,options={}){
   const capture=chunk=>{child.auditLog=(child.auditLog+chunk).slice(-24000);if(process.env.FLOW_AUDIT_VERBOSE==='1')process.stdout.write('['+name+'] '+chunk);};child.stdout.on('data',capture);child.stderr.on('data',capture);
   child.done=once(child,'close').then(([code])=>code);return child;
 }
+function stopAuditTree(pid){
+  const script=join(root,'tools/stop_audit_tree.py'),venvPython=resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe');
+  return spawn(existsSync(venvPython)?venvPython:'py',existsSync(venvPython)?[script,String(pid)]:['-3.12',script,String(pid)],{stdio:'ignore',windowsHide:true});
+}
 async function waitHttp(url,child){const end=Date.now()+300000;while(Date.now()<end){if(child?.exitCode!==null&&child?.exitCode!==undefined)throw Error(child.auditLog);try{const response=await fetch(url,{redirect:'manual',signal:AbortSignal.timeout(20000)});if(response.status<500)return response;}catch{}await new Promise(resolve=>setTimeout(resolve,500));}throw Error('Server did not become ready: '+url+'\n'+(child?.auditLog??''));}
 async function expect(response,status){const text=await response.text();assert.equal(response.status,status,'Expected HTTP '+status+'; received '+response.status+' from '+new URL(response.url).pathname+'. '+text.slice(0,1000));return text?JSON.parse(text):null;}
 async function scenario(name,run){const start=Date.now();await run();results.push({name,status:'passed',milliseconds:Date.now()-start});console.log('PASS '+name);}
@@ -69,7 +74,7 @@ async function cleanup(){
     // Only terminate descendants of a process launched by this audit. On
     // Windows, killing the shell alone leaves Next and its stdout open.
     if(process.platform==='win32'){
-      const stop=spawn(resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe'),[join(root,'tools/stop_audit_tree.py'),String(child.pid)],{stdio:'ignore',windowsHide:true});
+      const stop=stopAuditTree(child.pid);
       await once(stop,'exit');
     }else child.kill();
   }
@@ -90,7 +95,7 @@ async function cleanup(){
       assert.equal(live,false,'An active database must never be removed.');
       const logs=join(folder,'retired-test-clusters');await mkdir(logs,{recursive:true});
       await copyFile(join(target,'audit.log'),join(logs,clusterOwner+'.log'));
-      await rm(target,{recursive:true});
+      await rm(target,{recursive:true,maxRetries:10,retryDelay:250});
     }
   }
 }
@@ -396,7 +401,7 @@ if(process.argv.includes('--test-build')){
   // Keep the database, session, origin and storage unchanged.
   console.log('Restarting isolated Media Panel after schema preparation');
   if(process.platform==='win32'){
-    const stop=spawn(resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe'),[join(root,'tools/stop_audit_tree.py'),String(panelProcess.pid)],{stdio:'ignore',windowsHide:true});await once(stop,'exit');
+    const stop=stopAuditTree(panelProcess.pid);await once(stop,'exit');
   }else panelProcess.kill();
   await panelProcess.done;
   panelProcess=startSamplePanel();
@@ -567,7 +572,7 @@ if(process.argv.includes('--test-build')){
   // Preserve the same database, storage, identities and HTTP origin.
   console.log('Restarting isolated Media Panel to release compiler memory');
   if(process.platform==='win32'){
-    const stop=spawn(resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe'),[join(root,'tools/stop_audit_tree.py'),String(panelProcess.pid)],{stdio:'ignore',windowsHide:true});await once(stop,'exit');
+    const stop=stopAuditTree(panelProcess.pid);await once(stop,'exit');
   }else panelProcess.kill();
   await panelProcess.done;
   panelProcess=startSamplePanel();
