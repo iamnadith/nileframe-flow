@@ -2509,7 +2509,7 @@ def custom_source_url(provider, value, *, kind='detail'):
         elif provider == 'RexPorn':
             valid = bool(re.fullmatch(r'/(?:|(?:most-popular|top-rated)(?:/page-[0-9]+\.html)?|page-[0-9]+\.html|videos/search(?:/page-[0-9]+\.html)?|[a-z0-9-]+(?:/page-[0-9]+\.html)?)/?', path))
         elif provider == 'FullPorn':
-            valid = bool(re.fullmatch(r'/(?:|latest-updates(?:/[0-9]+)?|most-popular(?:/[0-9]+)?|top-rated(?:/[0-9]+)?|categories/[a-z0-9-]+(?:/[0-9]+)?|search(?:/[0-9]+|/page/[0-9]+)?)/?', path))
+            valid = bool(re.fullmatch(r'/(?:|latest-updates(?:/[0-9]+)?|most-popular(?:/[0-9]+)?|top-rated(?:/[0-9]+)?|categories(?:/[a-z0-9-]+(?:/[0-9]+)?)?|search(?:/[0-9]+|/page/[0-9]+)?)/?', path))
         if not valid:
             raise ValueError('Invalid provider listing URL')
     elif kind == 'media':
@@ -2540,6 +2540,13 @@ def custom_provider_for_url(value):
 
 def _custom_cancelled(cancel_check, deadline):
     return bool(cancel_check and cancel_check()) or deadline is not None and time.monotonic() >= deadline
+
+
+def _custom_is_challenge(title, html, has_content=False):
+    title = str(title or '').casefold()
+    if 'just a moment' in title or 'attention required' in title:
+        return True
+    return not has_content and bool(re.search(r'cf-chl-|challenge-platform|checking your browser', str(html), re.I))
 
 
 def _custom_fetch_html(provider, url, *, kind='listing', form=None, cancel_check=None, deadline=None):
@@ -2582,8 +2589,8 @@ def _custom_fetch_html(provider, url, *, kind='listing', form=None, cancel_check
     title = soup.select_one('title')
     title_text = title.get_text(' ', strip=True).casefold() if title else ''
     page_text = soup.get_text(' ', strip=True)[:20000].casefold()
-    if ('just a moment' in title_text or 'cf-chl-' in str(soup)[:100000].casefold()
-            or ('cloudflare' in page_text and ('challenge' in page_text or 'checking your browser' in page_text))):
+    has_content = bool(soup.select_one('.video_c, .leftsidec, video source, #leftcategories a, h1, .categories-list'))
+    if _custom_is_challenge(title_text, str(soup)[:100000], has_content):
         raise ValueError('Provider access challenge; automatic browsing is disabled')
     if '\ufffd' in (title.get_text(' ', strip=True) if title else ''):
         raise ValueError('Provider page text could not be decoded safely')
@@ -2712,6 +2719,8 @@ def _custom_video_rows(provider, soup, base_url):
                 card = parent
                 if parent.get('class'):
                     break
+        if provider == 'JoysPorn':
+            card = anchor.find_parent('div', class_='video_c') or card
         title = (anchor.get('title') or image.get('alt') or '')
         if not title:
             title_node = card.select_one('.ftitle, h2, h3')
@@ -2865,8 +2874,8 @@ def _playwright_provider_default(provider, page_url, *, cancel_check=None, deadl
                 page_text = page.locator('body').inner_text(timeout=min(1000, timeout)).casefold()[:20000]
             except Exception:
                 page_text = ''
-            if ('just a moment' in title_text or 'cf-chl-' in page.content()[:100000].casefold()
-                    or ('cloudflare' in page_text and ('challenge' in page_text or 'checking your browser' in page_text))):
+            control_present = page.locator(config['button']).count() > 0
+            if _custom_is_challenge(title_text, page.content()[:100000], control_present):
                 raise ValueError('Provider access challenge; automatic download is disabled')
             if _custom_cancelled(cancel_check, deadline):
                 raise StopWork()
@@ -2874,6 +2883,24 @@ def _playwright_provider_default(provider, page_url, *, cancel_check=None, deadl
             if not button.count() or not button.is_visible():
                 raise ValueError('Provider default download control is unavailable')
             button.click(timeout=min(5000, timeout))
+            # Some sites expose a visible quality chooser before requesting a
+            # file. Use its normal click handler; do not inspect hidden tokens.
+            if not direct:
+                choices = page.locator('[data-c]')
+                try:
+                    choices.first.wait_for(state='visible', timeout=min(3000, timeout))
+                except Exception:
+                    pass
+                visible = []
+                for index in range(min(choices.count(), 32)):
+                    choice = choices.nth(index)
+                    if not choice.is_visible():
+                        continue
+                    match = re.search(r'(\d{3,4})\s*p?', choice.inner_text(timeout=min(1000, timeout)), re.I)
+                    if match:
+                        visible.append((int(match.group(1)), index))
+                if visible and not direct:
+                    choices.nth(max(visible)[1]).click(timeout=min(5000, timeout))
             wait_until = time.monotonic() + min(8, max(.1, timeout / 1000))
             if deadline is not None:
                 wait_until = min(wait_until, deadline)
@@ -3528,7 +3555,7 @@ class Worker:
             outcome='blocked' if blocked else 'retry' if error.status>=500 or error.status==429 else 'failed'
             code='dashboard_authorization_required' if dashboard_blocked else 'panel_approval_required' if blocked else error.code
             self.release(job,outcome,code)
-            safe_code=code if code in {'dashboard_authorization_required','panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete','source_settings_invalid','source_resolution_failed','unsafe_download_destination'} else 'request_failed'
+            safe_code=code if code in {'dashboard_authorization_required','panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete','source_settings_invalid','source_resolution_failed','source_download_failed','unsafe_download_destination'} else 'request_failed'
             asset=job['asset_id'] if re.fullmatch(r'[0-9a-fA-F-]{36}',str(job.get('asset_id') or '')) else 'unknown'
             stage=job.get('stage') if job.get('stage') in STAGES else 'unknown'
             operation=error.operation if error.operation in {'claim_transfer','sync_metadata','checkpoint','destination','heartbeat','release','panel_upload_status','panel_create_upload','panel_upload_part_grant','panel_complete_upload','panel_registration','validate_source','resolve_source'} else 'transfer'

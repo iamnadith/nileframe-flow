@@ -1887,6 +1887,22 @@ class CustomSourceAdapterContract(unittest.TestCase):
                 self.assertEqual(pages[1], expected_second)
                 self.assertEqual(len(result['items']), 1)
 
+    def test_normal_source_controls_with_cloudflare_scripts_are_not_a_challenge(self):
+        self.assertFalse(runner._custom_is_challenge('Normal video title', '<script src="/cdn-cgi/challenge-platform/test"></script><button id="dlink">Download</button>', True))
+        self.assertTrue(runner._custom_is_challenge('Just a moment...', '<div>Checking your browser</div>', False))
+        self.assertTrue(runner._custom_is_challenge('Loading', '<script>cf-chl-token</script>', False))
+
+    def test_category_index_passes_actual_url_validation(self):
+        self.assertEqual(runner.custom_source_url('FullPorn', 'https://www.fullporn.to/categories/', kind='listing'), 'https://www.fullporn.to/categories/')
+        with self.assertRaises(ValueError):
+            runner.custom_source_url('FullPorn', 'https://www.fullporn.to/categories/../../private/', kind='listing')
+
+    def test_joysporn_title_in_outer_card_is_not_discarded(self):
+        html = self.soup('<div class="video_c"><div class="vidimage"><a href="/view/123"><img src="/image.jpg"></a></div><h2 class="vidtitle">Verified card title</h2></div>')
+        rows = runner._custom_video_rows('JoysPorn', html, 'https://joysporn.com/')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['title'], 'Verified card title')
+
     def test_dynamic_categories_and_listing_rows_are_fixture_driven(self):
         fixtures = {
             'JoysPorn': self.soup('<a href="/cat/17">Solo</a>'),
