@@ -99,6 +99,7 @@ function PanelMetadataGroupsDialog({ panelId }: { panelId: string }) {
             <SelectTrigger id={'metadata-group-' + source.id} className="w-full"><SelectValue /></SelectTrigger>
             <SelectContent><SelectGroup><SelectItem value={NONE}>None</SelectItem>{groups.map(group => <SelectItem key={group.id} value={group.id}>{group.label}</SelectItem>)}</SelectGroup></SelectContent>
           </Select>
+          {source.id === 'referenceCode' && <p className="text-xs text-muted-foreground">Off by default. Select a Media Panel group to add the Release there.</p>}
         </Field>)}
       </FieldGroup>}
       {data?.supported && groups.length === 0 && <p className="text-sm text-muted-foreground">No available custom groups. Create groups in Media Panel, then reopen this dialog.</p>}

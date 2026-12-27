@@ -18,7 +18,7 @@ export function metadataState(job:Status){
 }
 
 export const metadataLabels:Record<string,string>={
-  code_conflict:'Check release code',
+  code_conflict:'Check Release',
   queued:'Fetch queued',running:'Fetching sources',review:'Needs review',pending:'Not fetched',
   approved:'Sync queued',synced:'Synced',partial:'Synced with gaps',conflict:'Panel edits preserved',
   lookup_failed:'Fetch failed',no_match:'No match',

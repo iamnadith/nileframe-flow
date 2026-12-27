@@ -48,12 +48,12 @@ metadataRoutes.post('/jobs/:id/metadata/approve',async c=>{
   const job=await c.env.DB.prepare('SELECT id,reference_code,metadata_version FROM jobs WHERE id=?').bind(c.req.param('id')).first<{id:string;reference_code:string;metadata_version:number}>();
   if(!job)throw new HTTPException(404,{message:'Job not found.'});
   if(cohortIdentityConflict(input))throw new HTTPException(409,{message:'Resolve the conflicting release identities before applying this metadata.'});
-  if(input.patch.referenceCode&&normalized(input.patch.referenceCode)!==normalized(job.reference_code))throw new HTTPException(409,{message:'The metadata reference code does not match this asset.'});
+  if(input.patch.referenceCode&&normalized(input.patch.referenceCode)!==normalized(job.reference_code))throw new HTTPException(409,{message:'The metadata Release does not match this asset.'});
   if(input.candidateId){
     const selected=await c.env.DB.prepare('SELECT reference_code,status,data FROM metadata_candidates WHERE id=? AND job_id=?')
       .bind(input.candidateId,job.id).first<{reference_code:string;status:string;data:string}>();
     if(!selected)throw new HTTPException(404,{message:'This candidate belongs to another asset.'});
-    if(selected.status==='rejected'||normalized(selected.reference_code)!==normalized(job.reference_code))throw new HTTPException(409,{message:'This metadata candidate is no longer valid for this asset and reference code.'});
+    if(selected.status==='rejected'||normalized(selected.reference_code)!==normalized(job.reference_code))throw new HTTPException(409,{message:'This metadata candidate is no longer valid for this asset and Release.'});
     try{if(cohortIdentityConflict(JSON.parse(selected.data)))throw new HTTPException(409,{message:'Resolve the conflicting release identities before applying this candidate.'});}
     catch(error){if(error instanceof HTTPException)throw error;throw new HTTPException(409,{message:'This candidate no longer contains usable metadata.'});}
   }
@@ -101,7 +101,7 @@ workerTasks.post('/metadata/claim',async c=>{
 workerTasks.post('/metadata/:id/reference',async c=>{
   const input=z.object({claimToken:z.string().length(43),sourceUrl:z.string().url().max(2048),referenceCode:z.string().regex(catalogCode),expectedReferenceCode:z.string().max(255),expectedVersion:z.number().int().nonnegative(),evidence:z.array(z.string().min(1).max(120)).min(1).max(20)}).strict().parse(await boundedJson(c.req.raw));
   const route=sourceReferenceCode(input.sourceUrl);
-  if((route||input.evidence.includes('source-route.missav'))&&route!==input.referenceCode)throw new HTTPException(409,{message:'Release code conflicts with the source address.'});
+  if((route||input.evidence.includes('source-route.missav'))&&route!==input.referenceCode)throw new HTTPException(409,{message:'Release conflicts with the source address.'});
   const task=await c.env.DB.prepare("SELECT j.id,j.reference_code,j.metadata_version,j.source_url FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND t.provider_scope IS NULL AND t.status='running' AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?").bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{id:string;reference_code:string;metadata_version:number;source_url:string}>();
   if(!task||task.source_url!==input.sourceUrl||task.reference_code!==input.expectedReferenceCode||task.metadata_version!==input.expectedVersion)throw new HTTPException(409,{message:'The source identifier claim changed.'});
   if(normalized(task.reference_code)===input.referenceCode)return c.json({referenceCode:task.reference_code,changed:false});

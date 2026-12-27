@@ -9,7 +9,7 @@ export function MetadataReleaseIdentity({projectData}:{projectData:Record<string
   const cohort=projectData?.releaseCohort;
   if(!cohort||typeof cohort!=='object'||Array.isArray(cohort))return null;
   if(ambiguousRelease(projectData))return <Alert variant="destructive">
-    <AlertTitle>Different releases use this reference code</AlertTitle>
+    <AlertTitle>Different videos use this Release</AlertTitle>
     <AlertDescription>These sources do not identify one release. Flow has held their metadata for review and preserved the saved record. Confirm the product identity before applying fields or cast.</AlertDescription>
   </Alert>;
   const conflicts='conflicts' in cohort&&Array.isArray(cohort.conflicts)?cohort.conflicts:[];

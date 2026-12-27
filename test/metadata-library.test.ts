@@ -29,6 +29,11 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     assert.equal(response.status,200,await response.clone().text());
     return response.json();
   };
+  const put=async(path:string,data:unknown)=>{
+    const response=await app.request('http://fixture/api'+path,{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(data)},env);
+    assert.equal(response.status,200,await response.clone().text());
+    return response.json();
+  };
   await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.example.test','subject','Fixture','{}',0)").run();
   await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Fixture panel','https://panel.example.test',?,'admin')").bind(crypto.randomUUID()).run();
   async function job(code:string,metadata:Record<string,unknown>,status='approved'){
@@ -294,6 +299,7 @@ test('metadata library preserves provider identity and exact media tracing',asyn
   await t.test('full cast, individual language gaps and safe name evidence survive the library projection',async()=>{
     const source={provider:'javdb',referenceCode:'CAST-001',sourceUrl:'https://javdb.com/v/cast-fixture',fetchedAt:'2026-12-21T00:00:00Z'};
     const cast=Array.from({length:128},(_,index)=>({name:index===127?'\u4f50\u85e4\u592a\u90ce':'Actor Number '+index,originalNames:['Original '+index],aliases:['Alias '+index],englishAvailable:true,
+      ...(index===127?{nameVariants:[{value:'\u4f50\u85e4\u592a\u90ce',language:'ja',script:'Jpan',preferred:true,source:{...source,sourceId:'cast-127'}},{value:'Taro Sato',language:'en',script:'Latn',preferred:false,source:{provider:'releaseindex',sourceId:'/performer/taro-sato',sourceUrl:'https://releaseindex.app/performer/taro-sato',referenceCode:'CAST-001',fetchedAt:source.fetchedAt}}]}:{}),
       sources:[{...source,sourceId:'cast-'+index}],...(index===0?{nameProvenance:{provider:'javtrailers',sourceId:'profile-zero',sourceUrl:'https://javtrailers.com/casts/profile-zero',fetchedAt:source.fetchedAt}}:{})}));
     const entry=await job('CAST-001',{automatic:true,patch:{title:'A sample film',referenceCode:'CAST-001',performers:cast.map(person=>person.name),tags:['Documentary'],caption:'Source caption.',semanticDescription:'Source description.'},projectData:{
       cast,castSummary:{count:1,englishNames:128,needsIdentityReview:false},titleCleanup:{originalTitle:'A sample film - Actor Number 0',removedNames:['Actor Number 0'],method:'verified-cast-names'},
@@ -304,11 +310,31 @@ test('metadata library preserves provider identity and exact media tracing',asyn
     const detail=await get('/library/movies/CAST-001'),project=detail.movie.projectData;
     assert.equal(project.cast.length,128);assert.equal(project.castSummary.count,128);assert.equal(project.castSummary.englishNames,127);
     assert.equal(project.cast[127].englishAvailable,false);assert.equal(project.cast[127].sources[0].sourceId,'cast-127');
+    assert.deepEqual(project.cast[127].nameVariants.map((variant:{value:string;language:string})=>[variant.value,variant.language]),[['\u4f50\u85e4\u592a\u90ce','ja'],['Taro Sato','en']]);
     assert.equal(project.cast[0].nameProvenance.sourceUrl,'https://javtrailers.com/casts/profile-zero');
     assert.equal(project.presentation.original.performers.length,128);
     assert.equal(project.titleCleanup.originalTitle,'A sample film - Actor Number 0');
     assert.equal(detail.entities.filter((entity:Record<string,unknown>)=>entity.kind==='performer').length,128);
     assert.equal(detail.movie.patch.caption,'Source caption.');assert.equal(detail.movie.patch.semanticDescription,'Source description.');
+  });
+  await t.test('a reviewed English name follows one exact source identity and queues synced metadata',async()=>{
+    const proof={provider:'javdatabase',referenceCode:'MANUAL-NAME-001',sourceUrl:'https://www.javdatabase.com/movies/MANUAL-NAME-001/',fetchedAt:new Date().toISOString()};
+    const performer={kind:'performer',provider:'javdatabase',sourceId:'/idols/fixture-person/',name:'\u5c71\u7530\u592a\u90ce',originalName:'\u5c71\u7530\u592a\u90ce',aliases:[],sourceUrl:'https://www.javdatabase.com/idols/fixture-person/'};
+    const person={name:'\u5c71\u7530\u592a\u90ce',originalNames:['\u5c71\u7530\u592a\u90ce'],aliases:[],englishAvailable:false,
+      sources:[{...proof,sourceId:performer.sourceId}],nameVariants:[{value:'\u5c71\u7530\u592a\u90ce',language:'ja',script:'Jpan',preferred:true,source:{...proof,sourceId:performer.sourceId}}]};
+    const entry=await job('MANUAL-NAME-001',{automatic:true,patch:{referenceCode:'MANUAL-NAME-001',title:'Fixture release',performers:[person.name]},provenance:{performers:proof},projectData:{presentation:{language:'en',formatVersion:7},entities:[performer],cast:[person],castSummary:{count:1,englishNames:0,needsIdentityReview:false}}});
+    await indexMetadata(env,entry.id);
+    const before=await get('/library/movies/MANUAL-NAME-001');
+    const entity=before.entities.find((value:Record<string,unknown>)=>value.sourceId===performer.sourceId);
+    assert.ok(entity);
+    const result=await put('/library/entities/'+encodeURIComponent(entity.id as string)+'/english-name',{name:'Taro Yamada',expectedName:person.name});
+    assert.equal(result.saved,true);assert.equal(result.updatedReleases,1);
+    const after=await get('/library/movies/MANUAL-NAME-001');
+    assert.deepEqual(after.movie.patch.performers,['Taro Yamada']);
+    assert.equal(after.movie.projectData.cast[0].name,'Taro Yamada');
+    assert.equal(after.movie.projectData.cast[0].manualNameReview.value,'Taro Yamada');
+    assert.ok(after.movie.projectData.cast[0].originalNames.includes(person.name));
+    assert.equal(after.entities.find((value:Record<string,unknown>)=>value.sourceId===performer.sourceId).name,'Taro Yamada');
   });
   await t.test('legacy code titles repair to factual source data without treating a product bundle as the video title',async()=>{
     const actual='\u539f\u984c\u306e\u6620\u753b';

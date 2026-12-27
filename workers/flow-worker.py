@@ -1278,6 +1278,23 @@ def english_alias(value):
     return ''
 
 
+def english_studio_name(value):
+    """Keep studio names concise and name-like; never publish a translated sentence as a label."""
+    if not isinstance(value,str):return ''
+    text=re.sub(r'\s+',' ',unicodedata.normalize('NFKC',value)).strip()
+    # Verified English catalog name for this exact Japanese studio label.
+    exact_aliases={unicodedata.normalize('NFKC','\u8d64\u9762\u5973\u5b50').casefold():'Red Face Girl'}
+    if text.casefold() in exact_aliases:return exact_aliases[text.casefold()]
+    name=english_alias(text)
+    if not name:return ''
+    name=re.sub(r'\s+',' ',unicodedata.normalize('NFKC',name)).strip(' \t\r\n-\u2013\u2014')
+    if len(name)<2 or not latin_text(name):return ''
+    words=re.findall(r"[^\W_]+(?:['\u2019.-][^\W_]+)*",name,flags=re.UNICODE)
+    if len(name)>80 or len(words)>6:return ''
+    if re.search(r'\b(?:who|which|because|although|whereas|as does|works only|only for|has lost|at the peak)\b',name,re.I):return ''
+    return bounded_text(name,255)
+
+
 def source_text(value, limit=1000):
     if not isinstance(value,str):return ''
     from bs4 import BeautifulSoup
@@ -1588,6 +1605,25 @@ def javtrailers_metadata(code, identity, soup=None, *, fetch_profiles=True):
 def complete_cast(candidates, entities, ambiguous_names):
     """Union verified credits without making English availability membership."""
     def name_key(value):return re.sub(r'\s+','',unicodedata.normalize('NFKC',value)).casefold()
+    def language_script(value):
+        if re.search(r'[\u3040-\u30ff\u31f0-\u31ff]',value):return 'ja','Jpan'
+        if re.search(r'[\uac00-\ud7af\u1100-\u11ff]',value):return 'ko','Kore'
+        if re.search(r'[\u3100-\u312f\u31a0-\u31bf]',value):return 'zh-Hant','Bopo'
+        if re.search(r'[\u3400-\u9fff\uf900-\ufaff]',value):return 'und','Hani'
+        scripts=[('Arab',r'[\u0600-\u06ff\u0750-\u077f]'),('Cyrl',r'[\u0400-\u052f]'),('Grek',r'[\u0370-\u03ff]'),('Hebr',r'[\u0590-\u05ff]'),('Deva',r'[\u0900-\u097f]'),('Thai',r'[\u0e00-\u0e7f]')]
+        for script,pattern in scripts:
+            if re.search(pattern,value):return 'und',script
+        if re.search(r'[A-Za-z\u00c0-\u024f]',value):return 'und','Latn'
+        return 'und','Zyyy'
+    def add_name_variant(person,value,source):
+        if not isinstance(value,str) or not value.strip():return
+        value=bounded_text(unicodedata.normalize('NFKC',value).strip(),80)
+        language,script=language_script(value)
+        variant={'value':value,'language':language,'script':script}
+        if source:variant['source']=source.copy()
+        key=(value,language,script,json.dumps(variant.get('source',{}),sort_keys=True))
+        if not any((item.get('value'),item.get('language'),item.get('script'),json.dumps(item.get('source',{}),sort_keys=True))==key for item in person['nameVariants']):
+            person['nameVariants'].append(variant)
     def dmm_id(entity):
         value=(entity.get('externalIds') or {}).get('dmm')
         if not value and entity.get('provider') in {'r18dev','libredmm'}:value=entity.get('sourceId')
@@ -1621,7 +1657,7 @@ def complete_cast(candidates, entities, ambiguous_names):
     def add(key, name, native, aliases, provider, identity=None, entity=None):
         if not isinstance(name,str) or not name.strip():return
         name=bounded_text(name.strip(),80)
-        person=people.setdefault(key,{'name':name,'originalNames':[],'aliases':[],'sources':[]})
+        person=people.setdefault(key,{'name':name,'originalNames':[],'aliases':[],'sources':[],'nameVariants':[]})
         person['identityVerified']=person.get('identityVerified',False) or provider not in {'javdatabase','javmost','javguru'} or bool(entity and entity.get('identityEvidence')=='profile')
         if latin_text(name) and not latin_text(person['name']):person['name']=name
         for value in [native,*aliases,name]:
@@ -1630,6 +1666,7 @@ def complete_cast(candidates, entities, ambiguous_names):
         proof=proofs.get(provider) or {}
         source={'provider':provider,**({'sourceId':identity} if identity else {}),**{field:proof[field] for field in ['referenceCode','sourceUrl','fetchedAt'] if field in proof}}
         if source not in person['sources']:person['sources'].append(source)
+        for value in [native,*aliases,name]:add_name_variant(person,value,source)
         if entity and name==person['name'] and isinstance(entity.get('nameProvenance'),dict):person['nameProvenance']=entity['nameProvenance']
         for value in [native,*aliases,name]:
             if isinstance(value,str):own_names.setdefault(provider,set()).add(name_key(value))
@@ -1690,6 +1727,7 @@ def complete_cast(candidates, entities, ambiguous_names):
         if len(choices)==1:
             name,proof=min(next(iter(choices.values())),key=lambda value:(value[0],json.dumps(value[1],sort_keys=True)))
             person['name']=name;person['nameProvenance']=proof.copy()
+            add_name_variant(person,name,proof)
         else:
             profile_conflict=profile_conflict or len(choices)>1
             catalog=exact_catalog.get(identity,[])
@@ -1699,7 +1737,9 @@ def complete_cast(candidates, entities, ambiguous_names):
             elif choices:person['name']=min(name for values in choices.values() for name,_ in values)
             person.pop('nameProvenance',None)
     cast=list(people.values())
-    for person in cast:person['englishAvailable']=latin_text(person['name'])
+    for person in cast:
+        person['englishAvailable']=latin_text(person['name'])
+        for variant in person['nameVariants']:variant['preferred']=variant['value']==person['name']
     return cast,bool(ambiguous) or profile_conflict
 
 
@@ -2057,9 +2097,9 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
                 if isinstance(value,str):title_candidates.append((candidate,value))
                 continue
             elif field=='studio':
-                new=bounded_text(english_alias(value) or value,255)
-                complete=latin_text(new)
-                if field in patch and not complete:continue
+                new=english_studio_name(value)
+                complete=bool(new)
+                if not complete:continue
             elif is_list:
                 if not isinstance(value,list):continue
                 if field=='tags':value=[v for v in value if not non_content_tag_reason(v)]
@@ -2104,8 +2144,13 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
     cast,cast_ambiguous=complete_cast(candidates,entities,ambiguous_profiles)
     if any(person.get('identityVerified') for person in cast):
         unmatched=[person for person in cast if not person.get('identityVerified')]
-        cast=[person for person in cast if person.get('identityVerified')]
-        if unmatched:extras['unresolvedCastCredits']=unmatched;notes.append('Some source spellings do not match a verified performer identity; they remain available for review.')
+        if unmatched:
+            # A release page can authoritatively credit a person even when no
+            # cross-site performer profile has been verified. Keep those names
+            # in the exact-release cast and panel patch; identity review must
+            # not erase a credited native-language name.
+            extras['unresolvedCastCredits']=unmatched
+            notes.append('Some exact-release credits have no verified cross-site performer identity; their source-backed names remain included pending identity review.')
     if cast:
         extras['cast']=cast
         extras['castSummary']={'count':len(cast),'englishNames':sum(person['englishAvailable'] for person in cast),'needsIdentityReview':cast_ambiguous or bool(extras.get('unresolvedCastCredits')) or bool(extras.get('unidentifiedCastCredits'))}
@@ -2186,14 +2231,12 @@ def english_metadata(code,candidates,source_title=None,*,translate_missing=False
                 elif isinstance(error,ValueError):reason='TranslationServiceUnavailable' if str(error)=='Translation service unavailable or limited' else 'TranslationValidationFailed'
                 extras.setdefault('translationErrors',[]).append({'field':field,'error':reason})
                 notes.append('English '+field+' is pending; the translation service was unavailable, limited, or could not preserve the source safely.')
-    # Originals remain in the audit graph. Only English source/translated
-    # values enter the panel's display fields under the English-only policy.
+    # Text fields use English output when available. Performer lists retain
+    # every exact-release credit in its source spelling when no verified
+    # English profile exists, so named cast members are never dropped.
     if patch.get('studio') and not latin_text(patch['studio']):patch.pop('studio',None);provenance.pop('studio',None);untranslated.add('studio')
     if patch.get('performers'):
-        english_cast=[name for name in patch['performers'] if latin_text(name)]
-        if len(english_cast)!=len(patch['performers']):untranslated.add('performers')
-        if english_cast:patch['performers']=english_cast
-        else:patch.pop('performers',None);provenance.pop('performers',None)
+        if any(not latin_text(name) for name in patch['performers']):untranslated.add('performers')
     if 'title' not in patch:
         untranslated.add('title');notes.append('English title unavailable')
         notes.append('A verified English provider title is unavailable. Media Panel retains the original source video title.')

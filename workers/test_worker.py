@@ -333,7 +333,7 @@ class JavLibraryContract(unittest.TestCase):
         self.assertEqual(record['patch']['performers'],['Verified Latin Name'])
         html=html.replace('<span class="alias">Verified Latin Name</span>','<span class="section-meta">Movie(s)</span>')
         record=runner.english_metadata('ABC-001',[runner.javlibrary_metadata('ABC-001',html)])
-        self.assertNotIn('performers',record['patch']);self.assertEqual(record['projectData']['cast'][0]['name'],native)
+        self.assertEqual(record['patch']['performers'],[native]);self.assertEqual(record['projectData']['cast'][0]['name'],native)
         self.assertIn('performers',record['projectData']['presentation']['untranslatedFields'])
         self.assertNotIn('Movie(s)',str(record['patch']))
 
@@ -375,8 +375,8 @@ class LibreDMMContract(unittest.TestCase):
         self.assertNotIn('title',result['patch'])
         self.assertEqual(result['projectData']['original']['title'],self.DATA['movie']['title'])
         self.assertEqual(result['patch']['tags'],['Example Genre']);self.assertNotIn('categories',result['patch'])
-        self.assertNotIn('performers',result['patch']);self.assertEqual(result['projectData']['cast'][0]['name'],'\u4f8b\u540d')
-        self.assertEqual(data['durationMinutes'],122);self.assertTrue({'title','performers','studio'}.issubset(data['completeness']['missingFields']))
+        self.assertEqual(result['patch']['performers'],['例名']);self.assertEqual(result['projectData']['cast'][0]['name'],'例名')
+        self.assertEqual(data['durationMinutes'],122);self.assertTrue({'title','studio'}.issubset(data['completeness']['missingFields']))
         self.assertTrue({'title','performers','studio','tags'}.issubset(data['presentation']['untranslatedFields']))
         self.assertEqual(data['fieldProvenance']['label']['provider'],'libredmm')
 
@@ -418,8 +418,8 @@ class LibreDMMContract(unittest.TestCase):
         names=['\u4f8b\u540d','\u5225\u540d']
         second['patch']['performers']=names;second['projectData']['original']['performers']=names
         result=runner.english_metadata('ABC-001',[first,second])
-        self.assertNotIn('performers',result['patch']);self.assertEqual([person['name'] for person in result['projectData']['cast']],names)
-        self.assertNotIn('performers',result['provenance'])
+        self.assertEqual(result['patch']['performers'],names);self.assertEqual([person['name'] for person in result['projectData']['cast']],names)
+        self.assertIn('performers',result['provenance'])
         self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
 
     def test_larger_native_cast_does_not_discard_existing_verified_english_names(self):
@@ -429,7 +429,7 @@ class LibreDMMContract(unittest.TestCase):
         names=['\u4f8b\u540d','\u5225\u540d','\u5225\u4eba']
         second['patch']['performers']=names;second['projectData']['original']['performers']=names
         result=runner.english_metadata('ABC-001',[first,second])
-        self.assertEqual(result['patch']['performers'],['Example Performer']);self.assertEqual(len(result['projectData']['cast']),4)
+        self.assertEqual(result['patch']['performers'],['Example Performer','\u4f8b\u540d','\u5225\u540d','\u5225\u4eba']);self.assertEqual(len(result['projectData']['cast']),4)
         self.assertEqual(result['provenance']['performers']['provider'],'javdb')
 
     def test_fetch_is_single_bounded_trusted_json_request_and_is_paced(self):
@@ -527,7 +527,7 @@ class EnglishMetadataContract(unittest.TestCase):
         result=runner.english_metadata('ABC-001',[raw])
         self.assertEqual(result['patch']['title'],'Example release')
         self.assertEqual(result['projectData']['original']['title'],self.DATA['title_ja'])
-        self.assertNotIn('performers',result['patch'])
+        self.assertEqual(result['patch']['performers'],['例名'])
         self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
         self.assertNotIn('title',result['projectData']['presentation']['untranslatedFields'])
         self.assertEqual(result['projectData']['titleTranslationStatus'],'declared-machine')
@@ -577,7 +577,8 @@ class EnglishMetadataContract(unittest.TestCase):
                         {'kind':'performer','provider':'r18dev','sourceId':str(100+i),'name':name,'originalName':original,'aliases':[]}
                         for i,(name,original) in enumerate(zip(['Example One','Example Two','\u4f8b\u540d'],['Original One','Original Two','\u4f8b\u540d']))]
                 result=runner.english_metadata('ABC-001',[first])
-                self.assertEqual(result['patch'][field],['Example One','Example Two'])
+                expected=['Example One','Example Two','例名'] if field=='performers' else ['Example One','Example Two']
+                self.assertEqual(result['patch'][field],expected)
                 self.assertIn(field,result['projectData']['presentation']['untranslatedFields'])
 
     def test_a_complete_later_provider_list_replaces_a_partial_list_with_its_own_provenance(self):
@@ -797,7 +798,7 @@ class FullCastMetadataContract(unittest.TestCase):
 
     def test_english_lead_does_not_hide_additional_male_cast(self):
         records=self.records();result=runner.english_metadata('ABC-001',list(records))
-        self.assertEqual(result['patch']['performers'],['Sample Performer'])
+        self.assertEqual(result['patch']['performers'],['Sample Performer','佐藤太郎'])
         self.assertEqual(result['projectData']['castSummary']['count'],2)
         self.assertEqual(result['projectData']['castSummary']['englishNames'],1)
         male=result['projectData']['cast'][1]
@@ -811,7 +812,7 @@ class FullCastMetadataContract(unittest.TestCase):
         other['projectData']['entities']=[{'kind':'performer','provider':'javbus','sourceId':'other-1','name':'Another Actor','originalName':'Another Actor','aliases':[]}]
         other['provenance']['performers']={**other['provenance']['performers'],'provider':'javbus','sourceUrl':'https://javbus.com/ABC-001'}
         result=runner.english_metadata('ABC-001',records+[other])
-        self.assertEqual(result['patch']['performers'],['Sample Performer','Another Actor'])
+        self.assertEqual(result['patch']['performers'],['Sample Performer','佐藤太郎','Another Actor'])
         self.assertEqual(result['projectData']['castSummary']['count'],3)
 
     def test_verified_alias_links_to_one_dmm_identity_without_losing_other_credits(self):

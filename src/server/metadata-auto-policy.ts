@@ -2,6 +2,7 @@ import {z} from 'zod';
 import {normalizeReferenceCode} from '../lib/reference-code';
 import {customGroupAssignmentsInput} from './panel-groups';
 import {nonContentTagReason} from '../lib/metadata-tags';
+import {preserveManualPerformerNames} from './metadata-performer-name';
 
 const list=z.array(z.string().trim().min(1).max(80)).max(24);
 const performers=z.array(z.string().trim().min(1).max(80)).max(128);
@@ -10,6 +11,33 @@ export const metadataProvenance=z.record(z.string().max(100),z.object({provider:
 export const metadataCandidate=z.object({provider:z.string().min(1).max(100),referenceCode:z.string().min(1).max(255),patch:editorialPatch,provenance:metadataProvenance,projectData:z.record(z.string().max(100),z.unknown()).default({})});
 export type MetadataCandidate=z.infer<typeof metadataCandidate>;
 const normalized=normalizeReferenceCode;
+function sourceBackedNativeCast(value:MetadataCandidate,referenceCode:string,providers:Record<string,string[]>){
+  const names=value.patch.performers,cast=value.projectData.cast;
+  if(!names?.some(name=>/\p{Letter}/u.test(name)&&!/[\p{Script=Latin}]/u.test(name)))return true;
+  if(!Array.isArray(cast)||cast.length!==names.length||cast.length>1024)return false;
+  const castNames:string[]=[];
+  for(const item of cast){
+    if(!item||typeof item!=='object'||Array.isArray(item))return false;
+    const person=item as Record<string,unknown>;
+    if(typeof person.name!=='string'||!Array.isArray(person.sources)||!person.sources.length)return false;
+    castNames.push(person.name);
+    const variants=Array.isArray(person.nameVariants)?person.nameVariants.filter((row):row is Record<string,unknown>=>!!row&&typeof row==='object'&&!Array.isArray(row)):[];
+    const originals=[...(Array.isArray(person.originalNames)?person.originalNames:[]),...(Array.isArray(person.aliases)?person.aliases:[])];
+    if(!variants.some(row=>row.value===person.name)&&!originals.includes(person.name))return false;
+    const backed=person.sources.some(source=>{
+      if(!source||typeof source!=='object'||Array.isArray(source))return false;
+      const proof=source as Record<string,unknown>,hosts=providers[String(proof.provider)];
+      if(!hosts||normalized(String(proof.referenceCode??''))!==normalized(referenceCode)||typeof proof.sourceUrl!=='string')return false;
+      const fetched=Date.parse(String(proof.fetchedAt??''));
+      if(!Number.isFinite(fetched)||fetched>Date.now())return false;
+      try{const url=new URL(proof.sourceUrl);return url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&hosts.includes(url.hostname);}catch{return false;}
+    });
+    if(!backed)return false;
+  }
+  const key=(name:string)=>name.normalize('NFKC').trim().replace(/\s+/g,' ').toLocaleLowerCase();
+  const expected=names.map(key).sort(),actual=castNames.map(key).sort();
+  return expected.length===actual.length&&expected.every((name,index)=>name===actual[index]);
+}
 function distributorProof(provider:string,code:string,url:URL){
   if(url.search||url.hash)return false;
   if(provider==='fc2'){
@@ -33,7 +61,11 @@ export function verifiedCandidate(value:z.infer<typeof metadataCandidate>,refere
   Object.assign(providers,distributors);
   const presentation=value.projectData.presentation as {language?:string;formatVersion?:number;untranslatedFields?:unknown}|undefined;
   if(presentation?.language!=='en'||![2,3,4,5,6,7].includes(presentation.formatVersion??0))return false;
-  if(Number(presentation.formatVersion)>=6&&[...JSON.stringify(value.patch)].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character)))return false;
+  if(Number(presentation.formatVersion)>=6){
+    const englishPatch={...value.patch};delete englishPatch.performers;
+    if([...JSON.stringify(englishPatch)].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character)))return false;
+    if(!sourceBackedNativeCast(value,referenceCode,providers))return false;
+  }
   // Proper names retain their verified native spelling when no authoritative
   // Romanized alias exists. Narrative and taxonomy fields still use English.
   const english={...value.patch};delete english.performers;delete english.studio;
@@ -60,10 +92,13 @@ export function verifiedCandidate(value:z.infer<typeof metadataCandidate>,refere
 export function englishSupplement(value:MetadataCandidate):MetadataCandidate{
   const patch={...value.patch},provenance={...value.provenance};
   const presentation=value.projectData.presentation as {untranslatedFields?:unknown[]}|undefined;
+  const providers:Record<string,string[]>={avdanyu:['avdanyuwiki.com','www.avdanyuwiki.com'],jav321:['jav321.com','www.jav321.com','jp.jav321.com'],avchecker:['av-checker.com','www.av-checker.com'],javdatabase:['javdatabase.com','www.javdatabase.com'],javmost:['javmost.ws','www.javmost.ws','javmost.com','www.javmost.com'],javguru:['jav.guru','www.jav.guru'],javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
+  const nativeCastSupported=sourceBackedNativeCast(value,value.referenceCode,providers);
   for(const field of Object.keys(patch) as (keyof typeof patch)[]){
     if(field==='referenceCode')continue;
     const englishCast=field==='performers'&&Array.isArray(patch.performers)&&patch.performers.length>0;
-    if((presentation?.untranslatedFields?.includes(field)&&!englishCast)||[...JSON.stringify(patch[field])].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character))){delete patch[field];delete provenance[field];}
+    const nonLatin=field==='performers'&&nativeCastSupported?false:[...JSON.stringify(patch[field])].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character));
+    if((presentation?.untranslatedFields?.includes(field)&&!englishCast)||nonLatin){delete patch[field];delete provenance[field];}
   }
   return {...value,patch,provenance};
 }
@@ -216,7 +251,10 @@ export function mergeAutomaticMetadata(incoming:MetadataCandidate,saved:string,r
     }
     return output;
   };
-  const projectData=mergeProject(project,retained.projectData);
+  const projectData=preserveManualPerformerNames(project,mergeProject(project,retained.projectData));
+  const cast=Array.isArray(projectData.cast)?projectData.cast:[];
+  if(Array.isArray(patch.performers)&&provenance.performers?.provider.trim().toLowerCase()!=='manual'&&cast.length>0&&cast.length<=128&&cast.every(person=>person&&typeof person==='object'&&!Array.isArray(person)&&typeof (person as Record<string,unknown>).name==='string'))
+    patch.performers=cast.map(person=>(person as Record<string,string>).name);
   if(retainTitle){
     delete projectData.titleDisplay;
     for(const key of ['englishTitleSource','titleTranslationStatus','titleCleanup']){

@@ -8,7 +8,7 @@ import type {ContextEnv,Env} from './types';
 export const groupSources=[
   {id:'director',label:'Director'}, {id:'series',label:'Series'}, {id:'label',label:'Label'},
   {id:'releaseYear',label:'Release year'}, {id:'releaseDate',label:'Release date'},
-  {id:'language',label:'Language (verified source)'}, {id:'referenceCode',label:'Reference code'},
+  {id:'language',label:'Language (verified source)'}, {id:'referenceCode',label:'Release'},
   {id:'studio',label:'Studio'}, {id:'performers',label:'Performers'}, {id:'tags',label:'Tags'},
 ] as const;
 type Source=typeof groupSources[number]['id'];

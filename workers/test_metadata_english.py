@@ -155,7 +155,7 @@ class EnglishTranslation(unittest.TestCase):
         otherproof={**proof,'provider':'javmost','sourceUrl':'https://www.javmost.ws/ABC-001/'}
         second={'provider':'javmost','referenceCode':'ABC-001','patch':{'performers':['Unknown Spelling'],'tags':['Additional Genre']},'provenance':{field:otherproof for field in ['performers','tags']},'projectData':{'entities':[{'kind':'performer','provider':'javmost','sourceId':'unknown','name':'Unknown Spelling','identityEvidence':'source-credit','aliases':[]}]}}
         result=runner.english_metadata('ABC-001',[first,second]);data=result['projectData']
-        self.assertEqual(result['patch']['performers'],['Example Name']);self.assertTrue(data['castSummary']['needsIdentityReview'])
+        self.assertCountEqual(result['patch']['performers'],['Example Name','Unknown Spelling']);self.assertTrue(data['castSummary']['needsIdentityReview'])
         self.assertEqual(data['unresolvedCastCredits'][0]['name'],'Unknown Spelling')
         self.assertEqual(len(result['patch']['tags']),24);self.assertEqual(len(data['genres']),25)
         self.assertEqual(data['unsyncedTags'],['Additional Genre'])
@@ -291,3 +291,32 @@ class ContentTagPolicy(unittest.TestCase):
         proof={'provider':'javdb','referenceCode':'ABC-001','sourceUrl':'https://javdb.com/v/fixture','fetchedAt':'2026-12-24T00:00:00Z'}
         c={'provider':'javdb','referenceCode':'ABC-001','patch':{'title':'Actual title','tags':['DOD','4K']},'provenance':{'title':proof,'tags':proof},'projectData':{'original':{'tags':['DOD','4K']}}}
         self.assertEqual(runner.english_metadata('ABC-001',[c])['patch']['tags'],[])
+
+class StudioNameQuality(unittest.TestCase):
+    def test_sentence_translations_and_one_letter_aliases_are_rejected(self):
+        values=[
+            "woman who has lost a man's affection or interest (as does a woman at the peak of her youth)",
+            'amateur who works only for himself',
+            '\u30b7\u30e5\u30ac\u30fc\u30ef\u30fc\u30af\u30b9\uff08T\uff09',
+            '\u5236\u4f5c\u4f1a\u793e',
+            None,
+        ]
+        for value in values:
+            with self.subTest(value=value):self.assertEqual(runner.english_studio_name(value),'')
+
+    def test_known_exact_alias_and_real_provider_names_are_preserved(self):
+        self.assertEqual(runner.english_studio_name('\u8d64\u9762\u5973\u5b50'),'Red Face Girl')
+        self.assertEqual(runner.english_studio_name('Attackers'),'Attackers')
+        self.assertEqual(runner.english_studio_name('\u30de\u30c9\u30f3\u30ca(Madonna)'),'Madonna')
+
+    def test_bad_studio_value_is_not_synced_and_original_is_retained(self):
+        proof={'provider':'javdatabase','referenceCode':'ABC-001','sourceUrl':'https://www.javdatabase.com/movies/ABC-001/','fetchedAt':'2026-12-27T00:00:00Z'}
+        native='\u72ec\u5360\u7d20\u4eba'
+        bad='amateur who works only for himself'
+        candidate={'provider':'javdatabase','referenceCode':'ABC-001','patch':{'title':'Verified Title','studio':bad},
+                   'provenance':{'referenceCode':proof,'title':proof,'studio':proof},
+                   'projectData':{'original':{'title':native,'studio':native}}}
+        result=runner.english_metadata('ABC-001',[candidate])
+        self.assertNotIn('studio',result['patch'])
+        self.assertEqual(result['projectData']['original']['studio'],native)
+        self.assertIn('studio',result['projectData']['presentation']['untranslatedFields'])

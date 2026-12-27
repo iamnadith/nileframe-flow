@@ -7,6 +7,7 @@ import {workerTasks,metadataRoutes} from '../src/server/tasks';
 import {reconcileAutomaticMetadata} from '../src/server/metadata-auto';
 import {resumeInterruptedRefreshes} from '../src/server/metadata-source-recovery';
 import {mergeAutomaticMetadata,metadataCandidate,englishSupplement,verifiedCandidate,deferUnlinkedSupplementalCast} from '../src/server/metadata-auto-policy';
+import {applyManualPerformerName} from '../src/server/metadata-performer-name';
 import {digest,now} from '../src/server/security';
 import type {ContextEnv,Env} from '../src/server/types';
 
@@ -65,6 +66,64 @@ test('automatic merge preserves manual fields repeatedly and retains omitted sou
   assert.deepEqual(first.projectData.textSources,previous.projectData.textSources);
   const second=mergeAutomaticMetadata(candidate('Another source title'),JSON.stringify({...first,automatic:true}),code)!;
   assert.equal(second.patch.title,'My title');assert.equal(second.patch.semanticDescription,'Published JPD description');
+});
+
+test('a manual English performer name stays attached to its exact source identity and survives refresh',()=>{
+  const identity={provider:'avchecker',sourceId:'actor-42'},nameProof={provider:'avchecker',referenceCode:code,sourceUrl:'https://av-checker.com/actor/actor-42/',fetchedAt:'2026-12-27T00:00:00.000Z'};
+  const native='\u4e09\u6d66 \u592a\u90ce';
+  const person={name:native,originalNames:[native],aliases:[],englishAvailable:false,sources:[{...nameProof,sourceId:identity.sourceId}],
+    nameVariants:[{value:native,language:'ja',script:'Jpan',preferred:true,source:{...nameProof,sourceId:identity.sourceId}}]};
+  const original=metadataCandidate.parse({provider:'multi-source',referenceCode:code,patch:{referenceCode:code,title:'A source title',performers:[native]},
+    provenance:{referenceCode:proof,performers:nameProof},projectData:{cast:[person],castSummary:{count:1,englishNames:0,needsIdentityReview:true}}});
+  const reviewed=applyManualPerformerName(original,identity,'Taro Miura','2026-12-27T01:00:00.000Z');
+  assert.ok(reviewed);
+  assert.deepEqual((reviewed.patch as {performers:string[]}).performers,['Taro Miura']);
+  const reviewedPerson=(reviewed.projectData as {cast:{name:string;originalNames:string[];manualNameReview:{value:string};nameVariants:{value:string;preferred:boolean}[]}[]}).cast[0];
+  assert.equal(reviewedPerson.name,'Taro Miura');assert.ok(reviewedPerson.originalNames.includes(native));
+  assert.ok(reviewedPerson.nameVariants.some(variant=>variant.value===native&&!variant.preferred));
+  assert.ok(reviewedPerson.nameVariants.some(variant=>variant.value==='Taro Miura'&&variant.preferred));
+  assert.equal(reviewedPerson.manualNameReview.value,'Taro Miura');
+
+  const refreshed=metadataCandidate.parse({provider:'multi-source',referenceCode:code,patch:{referenceCode:code,title:'A better title',performers:[native]},
+    provenance:{referenceCode:proof,performers:nameProof},projectData:{cast:[person],castSummary:{count:1,englishNames:0,needsIdentityReview:true}}});
+  const merged=mergeAutomaticMetadata(refreshed,JSON.stringify({...reviewed,automatic:true}),code)!;
+  assert.deepEqual(merged.patch.performers,['Taro Miura']);
+  assert.equal((merged.projectData.cast as {name:string;manualNameReview:{value:string};originalNames:string[]}[])[0].name,'Taro Miura');
+  assert.equal(((merged.projectData.cast as {manualNameReview:{value:string}}[])[0].manualNameReview.value),'Taro Miura');
+  assert.ok((merged.projectData.cast as {originalNames:string[]}[])[0].originalNames.includes(native));
+});
+
+test('supplemental cast refresh retains a reviewed English name and source spellings',()=>{
+  const identity={provider:'avchecker',sourceId:'actor-42'},source={provider:'avchecker',sourceId:identity.sourceId,referenceCode:code,
+    sourceUrl:'https://av-checker.com/actor/actor-42/',fetchedAt:'2026-12-27T00:00:00.000Z'};
+  const native='\u4e09\u6d66 \u592a\u90ce';
+  const person={name:native,originalNames:[native],aliases:[],englishAvailable:false,sources:[source],
+    nameVariants:[{value:native,language:'ja',script:'Jpan',preferred:true,source}]};
+  const base=metadataCandidate.parse({provider:'multi-source',referenceCode:code,patch:{referenceCode:code,title:'A source title',performers:[native]},
+    provenance:{referenceCode:proof,performers:source},projectData:{cast:[person],castSummary:{count:1,englishNames:0}}});
+  const reviewed=applyManualPerformerName(base,identity,'Taro Miura','2026-12-27T01:00:00.000Z');
+  assert.ok(reviewed);
+  const supplement=metadataCandidate.parse({provider:'multi-source',referenceCode:code,patch:{referenceCode:code,performers:['Miura Taro']},
+    provenance:{referenceCode:proof,performers:{...source,provider:'javdatabase',sourceUrl:'https://javdatabase.com/movies/AUTO-001/'}},
+    projectData:{cast:[{...person,name:'Miura Taro',englishAvailable:true,aliases:[native],
+      sources:[...person.sources,{provider:'javdatabase',sourceId:'performer-42',referenceCode:code,sourceUrl:'https://javdatabase.com/performer/performer-42/',fetchedAt:source.fetchedAt}],
+      nameVariants:[...person.nameVariants,{value:'Miura Taro',language:'en',script:'Latn',preferred:true}]}],castSummary:{count:1,englishNames:1}}});
+  const merged=mergeAutomaticMetadata(supplement,JSON.stringify({...reviewed,automatic:true}),code,{supplemental:true});
+  assert.deepEqual(merged?.patch.performers,['Taro Miura']);
+  const cast=(merged?.projectData.cast as {name:string;originalNames:string[];manualNameReview:{value:string};sources:unknown[]}[])??[];
+  assert.equal(cast.length,1);assert.equal(cast[0].name,'Taro Miura');
+  assert.equal(cast[0].manualNameReview.value,'Taro Miura');assert.ok(cast[0].originalNames.includes(native));assert.equal(cast[0].sources.length,2);
+});
+
+test('an exact-release native cast fallback passes server verification while wrong source identity fails closed',()=>{
+  const native='\u5c71\u7530\u304b\u306a\u5b50',source={provider:'javdatabase',referenceCode:code,sourceUrl:'https://www.javdatabase.com/movies/AUTO-001/',fetchedAt:'2026-12-27T00:00:00.000Z'};
+  const make=(proof:typeof source)=>metadataCandidate.parse({provider:'multi-source',referenceCode:code,patch:{referenceCode:code,performers:[native]},provenance:{referenceCode:proof,performers:proof},
+    projectData:{presentation:{language:'en',formatVersion:7,untranslatedFields:['performers']},cast:[{name:native,originalNames:[native],aliases:[native],sources:[{...proof,sourceId:'idols/person-1'}],
+      nameVariants:[{value:native,language:'ja',script:'Jpan',preferred:true,source:{...proof,sourceId:'idols/person-1'}}]}]}});
+  const value=make(source);
+  assert.equal(verifiedCandidate(value,code),true);
+  assert.deepEqual(englishSupplement(value).patch.performers,[native]);
+  assert.equal(verifiedCandidate(make({...source,sourceUrl:'https://evil.example/movies/AUTO-001/'}),code),false);
 });
 
 test('automatic tag policy blocks stale technical labels while preserving authored tags',()=>{

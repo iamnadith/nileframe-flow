@@ -2,8 +2,10 @@ import {Hono} from 'hono';
 import {HTTPException} from 'hono/http-exception';
 import {z} from 'zod';
 import {normalizeReferenceCode} from '../lib/reference-code';
-import {digest,now} from './security';
+import {boundedJson,digest,now} from './security';
 import {tagKey,nonContentTagReason} from '../lib/metadata-tags';
+import {applyManualPerformerName} from './metadata-performer-name';
+import {appendEvent} from './jobs';
 import type {ContextEnv,Env} from './types';
 import {metadataVideoRoutes} from './metadata-videos';
 
@@ -135,7 +137,19 @@ function projectRecord(project:Record<string,unknown>){
       const list=(value:unknown)=>Array.isArray(value)?value.filter((item):item is string=>typeof item==='string').slice(0,128).map(item=>text(item,255)):[];
       const sources=Array.isArray(row.sources)?row.sources.slice(0,16).map(castSource).filter(value=>value!==null):[];
       const proof=castSource(row.nameProvenance);
-      return [{name,originalNames:list(row.originalNames),aliases:list(row.aliases),englishAvailable:/\p{Script=Latin}/u.test(name)&&!nonLatin(name),sources,...(proof?{nameProvenance:proof}:{})}];
+      const nameVariants=Array.isArray(row.nameVariants)?row.nameVariants.slice(0,128).flatMap(value=>{
+        if(!value||typeof value!=='object'||Array.isArray(value))return [];
+        const variant=value as Record<string,unknown>,variantName=text(variant.value,80);
+        if(!variantName)return [];
+        const variantSource=castSource(variant.source);
+        return [{value:variantName,...(text(variant.language,35)?{language:text(variant.language,35)}:{}),...(text(variant.script,16)?{script:text(variant.script,16)}:{}),
+          ...(typeof variant.preferred==='boolean'?{preferred:variant.preferred}:{}),...(variantSource?{source:variantSource}:{})}];
+      }):[];
+      const review=row.manualNameReview&&typeof row.manualNameReview==='object'&&!Array.isArray(row.manualNameReview)?row.manualNameReview as Record<string,unknown>:null;
+      const identity=review?.identity&&typeof review.identity==='object'&&!Array.isArray(review.identity)?review.identity as Record<string,unknown>:null;
+      const manualNameReview=review&&identity&&text(review.value,80)&&text(identity.provider,100)&&text(identity.sourceId,255)&&sources.some(source=>source.provider===identity.provider&&source.sourceId===identity.sourceId)?
+        {value:text(review.value,80),identity:{provider:text(identity.provider,100),sourceId:text(identity.sourceId,255)},updatedAt:text(review.updatedAt,64)}:undefined;
+      return [{name,originalNames:list(row.originalNames),aliases:list(row.aliases),nameVariants,englishAvailable:/\p{Script=Latin}/u.test(name)&&!nonLatin(name),sources,...(proof?{nameProvenance:proof}:{}),...(manualNameReview?{manualNameReview}:{})}];
     });
     const summary=project.castSummary&&typeof project.castSummary==='object'?project.castSummary as Record<string,unknown>:{};
     output.castSummary={count:(output.cast as unknown[]).length,needsIdentityReview:summary.needsIdentityReview===true||project.cast.length>1024,englishNames:(output.cast as {englishAvailable:boolean}[]).filter(person=>person.englishAvailable).length};
@@ -359,6 +373,55 @@ metadataLibraryRoutes.get('/library/entities/:id',async c=>{
     c.env.DB.prepare(assetsSQL+' WHERE a.asset_id IN(SELECT asset_id FROM library_asset_entities WHERE entity_id=?) ORDER BY j.created_at DESC LIMIT 200').bind(c.req.param('id')),
   ]);
   return c.json({entity:entityWithNameSource(entity,movies.results.map(movie=>movie.projectData)),movies:movies.results.map(movieResponse),assets:assets.results});
+});
+metadataLibraryRoutes.put('/library/entities/:id/english-name',async c=>{
+  const input=z.object({name:z.string().trim().min(1).max(80).refine(value=>/\p{Script=Latin}/u.test(value)&&!/[^\p{Script=Latin}\p{M}\s.'’-]/u.test(value),'Enter an English name using Latin letters.'),expectedName:z.string().trim().min(1).max(255)}).strict().parse(await boundedJson(c.req.raw,16000));
+  const id=c.req.param('id'),entity=await c.env.DB.prepare('SELECT id,kind,provider,source_id AS "sourceId",name,original_name AS "originalName" FROM library_entities WHERE id=?').bind(id).first<{id:string;kind:string;provider:string;sourceId:string;name:string;originalName:string|null}>();
+  if(!entity)throw new HTTPException(404,{message:'Library performer not found.'});
+  if(entity.kind!=='performer'||entity.provider==='flow')throw new HTTPException(400,{message:'English name review is available for source-backed performers.'});
+  if(entity.name!==input.expectedName&&entity.name!==input.name)throw new HTTPException(409,{message:'This performer changed in another session. Refresh the record before saving.'});
+  const identity={provider:entity.provider,sourceId:entity.sourceId},reviewedAt=new Date().toISOString();
+  const rows=(await c.env.DB.prepare(`WITH source_jobs AS(
+      SELECT j.id,j.reference_code,j.metadata,j.metadata_version,
+        CASE WHEN j.metadata IS JSON OBJECT THEN j.metadata::jsonb ELSE '{}'::jsonb END AS document
+      FROM jobs j WHERE j.panel_deleted_at=0 AND j.metadata_version>0 AND j.status NOT IN ('cancelled','cancel_requested'))
+    SELECT id,reference_code AS "referenceCode",metadata,metadata_version AS "metadataVersion" FROM source_jobs j
+    WHERE EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(j.document#>'{projectData,cast}')='array' THEN j.document#>'{projectData,cast}' ELSE '[]'::jsonb END) AS cast_row(value)
+      CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(cast_row.value->'sources')='array' THEN cast_row.value->'sources' ELSE '[]'::jsonb END) AS source_row(value)
+      WHERE source_row.value->>'provider'=? AND source_row.value->>'sourceId'=?)
+    ORDER BY id LIMIT 5001`).bind(identity.provider,identity.sourceId).all<{id:string;referenceCode:string;metadata:string;metadataVersion:number}>()).results;
+  if(rows.length>5000)throw new HTTPException(409,{message:'This performer is linked to more than 5,000 media records. Review the account scope before applying this name.'});
+  const prepared=rows.map(row=>{
+    let saved:unknown;try{saved=JSON.parse(row.metadata);}catch{throw new HTTPException(409,{message:'A linked media record has invalid metadata and needs repair before this name can sync.'});}
+    const next=applyManualPerformerName(saved,identity,input.name,reviewedAt);
+    if(!next)throw new HTTPException(409,{message:'A linked release has conflicting cast data. No records were changed; review that release first.'});
+    return {row,next:JSON.stringify(next)};
+  });
+  let updated=0;
+  for(const {row,next} of prepared){
+    const result=await c.env.DB.batch([
+      c.env.DB.prepare('SELECT id FROM metadata_tasks WHERE job_id=? FOR UPDATE').bind(row.id),
+      c.env.DB.prepare('SELECT id FROM jobs WHERE id=? FOR UPDATE').bind(row.id),
+      c.env.DB.prepare(`UPDATE jobs SET metadata=?,metadata_version=metadata_version+1,metadata_status='approved',updated_at=?,available_at=?,
+        status=CASE WHEN status='failed' AND error='panel_approval_required' THEN 'blocked' WHEN media_id IS NOT NULL AND status IN ('completed','failed') THEN 'queued' ELSE status END,
+        attempts=CASE WHEN media_id IS NOT NULL AND status IN ('completed','failed') THEN 0 ELSE attempts END
+        WHERE id=? AND metadata=? AND metadata_version=? AND panel_deleted_at=0 RETURNING id,metadata_version`)
+        .bind(next,now(),now(),row.id,row.metadata,row.metadataVersion),
+      c.env.DB.prepare(`UPDATE metadata_tasks SET require_review=0,status=CASE WHEN provider_scope IS NULL THEN 'approved' ELSE 'scoped_approved' END,
+        claim_hash=NULL,lease_until=NULL WHERE job_id=? AND (require_review=1 OR status IN ('review','scoped_review'))
+        AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND metadata=? AND metadata_status='approved')`).bind(row.id,row.id,next),
+    ]);
+    if(!result[2].meta.changes)throw new HTTPException(409,{message:`${updated} release(s) were updated before another edit arrived. Refresh the performer and retry to finish syncing.`});
+    updated++;
+    await appendEvent(c.env,row.id,'metadata_performer_name_reviewed',{provider:identity.provider,sourceId:identity.sourceId,name:input.name},'performer-name:'+row.id+':'+result[2].results[0].metadata_version+':'+identity.provider+':'+identity.sourceId);
+    await indexMetadata(c.env,row.id).catch(()=>console.warn('Metadata library indexing deferred after performer name review'));
+  }
+  const changed=await c.env.DB.prepare('UPDATE library_entities SET name=?,original_name=coalesce(original_name,?),display_priority=3,updated_at=? WHERE id=? AND kind=\'performer\' AND provider=? AND source_id=?')
+    .bind(input.name,entity.name,now(),id,identity.provider,identity.sourceId).run();
+  if(!changed.meta.changes)throw new HTTPException(409,{message:'This performer changed before the reviewed name was saved. Refresh and retry.'});
+  await c.env.DB.prepare('INSERT INTO library_entity_aliases(entity_id,alias) VALUES(?,?) ON CONFLICT DO NOTHING').bind(id,entity.name).run();
+  if(entity.originalName)await c.env.DB.prepare('INSERT INTO library_entity_aliases(entity_id,alias) VALUES(?,?) ON CONFLICT DO NOTHING').bind(id,entity.originalName).run();
+  return c.json({saved:true,name:input.name,updatedReleases:updated});
 });
 metadataLibraryRoutes.get('/library/movies/:code',async c=>{
   const code=normalizeReferenceCode(c.req.param('code'));

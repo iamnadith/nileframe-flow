@@ -96,7 +96,7 @@ class AllCast(unittest.TestCase):
         with patch.object(runner,'releaseindex_performer',side_effect=ValueError('Unavailable')):runner.enrich_cast_profiles([record])
         result=runner.english_metadata('ABC-001',[record])
         self.assertEqual(len(result['projectData']['cast']),2)
-        self.assertNotIn('performers',result['patch'])
+        self.assertCountEqual(result['patch']['performers'],['女優名','男優名'])
         self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
 
     def test_javdb_combines_explicit_female_male_and_generic_rows(self):
@@ -153,7 +153,18 @@ class EnsembleCast(unittest.TestCase):
         self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
         native=next(p for p in result['projectData']['cast'] if '未解決男優' in p['originalNames'])
         self.assertFalse(native['englishAvailable'])
-        self.assertNotIn('未解決男優',result['patch'].get('performers',[]))
+        self.assertIn(native['name'],result['patch'].get('performers',[]))
+
+    def test_native_name_variant_is_traced_and_used_as_panel_fallback(self):
+        proof={'provider':'javdatabase','referenceCode':'ABC-001','sourceUrl':'https://www.javdatabase.com/movies/ABC-001/','fetchedAt':'2026-12-27T00:00:00Z'}
+        name='山田花子'
+        candidate={'provider':'javdatabase','referenceCode':'ABC-001','patch':{'performers':[name]},'provenance':{'performers':proof},
+          'projectData':{'original':{'performers':[name]},'entities':[{'kind':'performer','provider':'javdatabase','sourceId':'performer-1','name':name,'originalName':name,'aliases':[]}]}}
+        result=runner.english_metadata('ABC-001',[candidate]);person=result['projectData']['cast'][0]
+        self.assertEqual(result['patch']['performers'],[name])
+        self.assertFalse(person['englishAvailable'])
+        self.assertIn('performers',result['projectData']['presentation']['untranslatedFields'])
+        self.assertTrue(any(variant['value']==name and variant['language']=='und' and variant['script']=='Hani' for variant in person['nameVariants']))
 
     def test_two_distinct_ids_with_same_name_are_not_merged_in_large_cast(self):
         proof={'provider':'libredmm','referenceCode':'ABC-001','sourceUrl':'https://example.test/work','fetchedAt':'2026-12-24T00:00:00Z'}
