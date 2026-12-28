@@ -39,6 +39,9 @@ function operation(path:string,method:string){
   if(path==='/user/repos')return 'create a repository';
   if(path.includes('/forks'))return method==='POST'?'create a worker fork':'list worker forks';
   if(path.endsWith('/merge-upstream'))return 'sync the worker fork with the Flow source';
+  if(path.endsWith('/flow-worker.yml/enable'))return 'enable the worker workflow';
+  if(path.endsWith('/flow-worker.yml/disable'))return 'disable the worker workflow';
+  if(path.endsWith('/flow-worker.yml'))return 'read the worker workflow';
   if(path.includes('/actions/permissions'))return method==='PUT'?'enable Actions':'read Actions settings';
   if(path.includes('/dispatches'))return 'dispatch the worker';
   if(path.includes('/runs'))return 'check Actions runs';

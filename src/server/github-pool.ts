@@ -7,6 +7,7 @@ import {provision,desiredWorkerVersion} from './github-provisioning';
 import {workerRepositoryNeedsSync} from './github-repository';
 import {reconcileRemoved} from './github-removal';
 import {GitHubAuthenticationError} from './github-token';
+import {setWorkerWorkflowState} from './github-workflow-state';
 import {metadataRetryLimit} from './metadata-policy';
 import {resumeInterruptedRefreshes} from './metadata-source-recovery';
 import {metadataScopes} from './metadata-scope';
@@ -35,7 +36,9 @@ async function recordFailure(env:Env,a:Account,error:unknown){
 async function retireConfirmedAbsent(env:Env,a:Account,key:string,inventories:WorkerInventory[],requiredRepositories:Set<string>){
   if(!a.repository_id||!requiredRepositories.size)return [];
   const complete=[...requiredRepositories].every(repositoryId=>inventories.some(inventory=>inventory.complete&&inventory.repositoryId===repositoryId));
-  if(!complete)conflict('GitHub worker inventory is incomplete. Legacy reservations remain held.');
+  // Incomplete historical visibility forbids retiring reservations, rather
+  // than forbidding bounded use of the slots those reservations leave free.
+  if(!complete)return [];
   const checkedAt=now(),repositoryIds=[...requiredRepositories].sort();
   const candidates=(await env.DB.prepare(`SELECT id,repository_id,created_at,absence_count,absence_last_at FROM dispatches
     WHERE account_id=? AND state<>'completed' AND kind='dispatch' AND run_id IS NULL AND created_at<=?
@@ -92,15 +95,23 @@ async function inspect(env:Env,a:Account,key:string){
   }
   const previousRepositories=new Set((await knownWorkerRepositories(env,a.id)).filter(id=>id!==a.repository_id));
   const inventories:WorkerInventory[]=[];
-  if(previousRepositories.size){
-    // Separate repositories have separate GitHub concurrency namespaces. Fence
-    // the current one before checking any previous enrollment, including errors.
+  let previousFenced=false;
+  async function fencePrevious(){
+    if(previousFenced)return;
     await env.DB.prepare('UPDATE accounts SET capacity_protocol=0 WHERE id=? AND repository_id=?').bind(a.id,a.repository_id!).run();
     a.capacity_protocol=0;
-    await github(env,a,'/repos/'+a.repository+workflow+'/disable','PUT');
+    await setWorkerWorkflowState(env,a,a.repository!,false);
+    previousFenced=true;
   }
   for(const repositoryId of previousRepositories){
-    const previous=await github<GitHubRepository>(env,a,'/repositories/'+repositoryId);
+    let previous:GitHubRepository|null;
+    try{previous=await github<GitHubRepository>(env,a,'/repositories/'+repositoryId,'GET',undefined,true);}
+    catch(error){await fencePrevious();throw error;}
+    // A missing historical repository cannot be controlled. Do not confuse its
+    // retained enrollment with a current target or release unresolved runners.
+    // Their durable owners still reduce the new repository's admission budget.
+    if(!previous)continue;
+    await fencePrevious();
     if(String(previous.id)!==repositoryId||String(previous.owner.id)!==a.github_id||
       repositoryId===sourceId&&(previous.full_name.toLowerCase()!==source.toLowerCase()||previous.private||previous.fork))
       conflict('A previous worker repository cannot be verified. Its capacity stays reserved.');
@@ -108,7 +119,7 @@ async function inspect(env:Env,a:Account,key:string){
     const enrollment=JSON.parse(atob(marker.content.replaceAll('\n','')));
     if(enrollment?.project!=='nileframe-flow'||enrollment.accountId!==a.id||enrollment.flowOrigin!==env.PUBLIC_ORIGIN)
       conflict('A previous worker repository enrollment changed. Capacity stays paused.');
-    await github(env,a,'/repos/'+previous.full_name+workflow+'/disable','PUT');
+    await setWorkerWorkflowState(env,a,previous.full_name,false);
     await reconcileWorkerRuns(env,a,repositoryId!,previous.full_name,path=>github(env,a,path),inventories);
   }
   const observed=await reconcileWorkerRuns(env,a,a.repository_id!,a.repository!,path=>github(env,a,path),inventories);
@@ -124,7 +135,7 @@ async function inspect(env:Env,a:Account,key:string){
       .bind(budget,a.id,a.repository_id!,key,now()+16).first();
     if(!changed)conflict('Worker admission changed. Refresh the account.');
     a.capacity_protocol=0;a.runner_slots=budget;
-    await github(env,a,'/repos/'+a.repository+workflow+'/disable','PUT');
+    await setWorkerWorkflowState(env,a,a.repository!,false);
     await provision(env,a);
     a=(await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(a.id).first<Account>())!;
   }
@@ -143,10 +154,10 @@ async function inspect(env:Env,a:Account,key:string){
           .bind(now(),a.id,budget,a.repository_id!,a.workflow_sha,key,now()+16).first();
         if(activated){
           try{
-            await github(env,a,'/repos/'+a.repository+workflow+'/enable','PUT');
+            await setWorkerWorkflowState(env,a,a.repository!,true);
             const current=await env.DB.prepare(`SELECT id FROM accounts WHERE id=? AND capacity_protocol=1 AND runner_slots=? AND workflow_sha=? AND enabled=1 AND state='ready'
               AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)`).bind(a.id,budget,a.workflow_sha,key,now()).first();
-            if(!current){await github(env,a,'/repos/'+a.repository+workflow+'/disable','PUT');conflict('Worker activation changed. Refresh the account.');}
+            if(!current){await setWorkerWorkflowState(env,a,a.repository!,false);conflict('Worker activation changed. Refresh the account.');}
             a.capacity_protocol=capacityProtocol;
           }catch(error){
             await env.DB.prepare('UPDATE accounts SET capacity_protocol=0 WHERE id=? AND runner_slots=? AND workflow_sha=?').bind(a.id,budget,a.workflow_sha).run();

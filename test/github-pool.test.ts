@@ -13,6 +13,7 @@ import {Hono} from 'hono';
 import {browseWorkerRoutes} from '../src/server/browse';
 import type {ContextEnv,Env} from '../src/server/types';
 import type {Account} from '../src/server/github-oauth';
+import {setWorkerWorkflowState} from '../src/server/github-workflow-state';
 
 test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to an isolated PostgreSQL database.');
@@ -833,6 +834,41 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     repositoryNames[1]='renamed';const reader=(await db.prepare("SELECT * FROM accounts WHERE id='2'").first<Account>())!;
     assert.equal(await reconcileRemoved(env,reader),1,'An old observation or accepted cancellation cannot release a live run');
     run.status='completed';assert.equal(await reconcileRemoved(env,reader),0);
+  });
+  await t.test('workflow state changes skip redundant mutations and verify real transitions',async()=>{
+    await reset();const a=(await db.prepare("SELECT * FROM accounts WHERE id='1'").first<Account>())!;
+    disabled.add(1);
+    await setWorkerWorkflowState(env,a,'sample-1/worker',false);
+    assert.deepEqual(workflowEvents,[]);
+    await setWorkerWorkflowState(env,a,'sample-1/worker',true);
+    await setWorkerWorkflowState(env,a,'sample-1/worker',true);
+    assert.deepEqual(workflowEvents,['enable:1']);
+    await setWorkerWorkflowState(env,a,'sample-1/worker',false);
+    assert.deepEqual(workflowEvents,['enable:1','disable:1']);
+    const priorFetch=globalThis.fetch;
+    globalThis.fetch=async(input,init)=>String(input).endsWith('/flow-worker.yml/enable')
+      ?new Response(null,{status:403}):priorFetch(input,init);
+    try{
+      await assert.rejects(()=>setWorkerWorkflowState(env,a,'sample-1/worker',true),/denied permission to enable the worker workflow \(403\)/);
+      assert.ok(disabled.has(1),'A denied activation is never treated as success');
+    }finally{globalThis.fetch=priorFetch;}
+  });
+  await t.test('missing historical repository does not strand the current fork or erase unresolved owners',async()=>{
+    for(const unresolved of [false,true]){
+      await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+      await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at) VALUES('1','3','main','missing-source',?)").bind(now()).run();
+      const reservation=unresolved?await legacyReservation('1',{repositoryId:'3'}):null;
+      failedAccount=3;failedStatus=404;
+      await transfer(1);await pool(env,'auto');await recoverBudget();
+      assert.equal(posts,1,JSON.stringify({unresolved,account:await db.prepare("SELECT state,last_error,runner_slots,capacity_protocol FROM accounts WHERE id='1'").first(),workflowEvents}));
+      assert.equal(await db.prepare("SELECT last_error FROM accounts WHERE id='1'").first('last_error'),null);
+      assert.equal(await db.prepare("SELECT count(*)::int n FROM worker_workflows WHERE repository_id='3'").first('n'),1);
+      assert.ok(!workflowEvents.includes('disable:3'));
+      if(reservation){
+        assert.equal(await db.prepare('SELECT state FROM dispatches WHERE id=?').bind(reservation).first('state'),'uncertain');
+        assert.equal(await db.prepare("SELECT runner_slots FROM accounts WHERE id='1'").first('runner_slots'),1);
+      }
+    }
   });
   await t.test('a previous enrolled repository has its own runner groups and must drain before current activation',async()=>{
     await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
