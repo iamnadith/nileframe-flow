@@ -35,7 +35,11 @@ with sync_playwright() as playwright:
                 captured = {'phase': 'inactive', 'bootstrap': ['https://d6.vstor.top/preloaded-preview.mp4'], 'selected': []}
 
                 def intercept(route):
-                    if runner._is_vstor_url(route.request.url):
+                    try:
+                        runner.custom_source_url(provider,route.request.url,kind='media')
+                    except ValueError:
+                        pass
+                    else:
                         urls = captured[captured['phase']]
                         if route.request.url not in urls:
                             urls.append(route.request.url)

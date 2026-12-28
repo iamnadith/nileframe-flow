@@ -2089,7 +2089,7 @@ class CustomSourceAdapterContract(unittest.TestCase):
                 runner.custom_source_url('JoysPorn', bad, kind='media')
         self.assertEqual(runner.custom_source_url('FullPorn','https://d305369.fpvcdn.com/source.mp4?signature=fixture',kind='media'),
                          'https://d305369.fpvcdn.com/source.mp4?signature=fixture')
-        for bad in ['https://fpvcdn.com.evil.test/source.mp4','https://evilfpvcdn.com/source.mp4','http://d1.fpvcdn.com/source.mp4','https://user@d1.fpvcdn.com/source.mp4']:
+        for bad in ['https://fpvcdn.com.evil.test/source.mp4','https://edge.invalid/source.mp4','http://d1.fpvcdn.com/source.mp4','https://user@d1.fpvcdn.com/source.mp4']:
             with self.assertRaises(ValueError):runner.custom_source_url('FullPorn',bad,kind='media')
 
     def test_targets_and_pagination_use_exact_provider_routes(self):
@@ -2236,8 +2236,7 @@ class CustomSourceAdapterContract(unittest.TestCase):
                                ('RexPorn', 'https://rexporn.pro/watch/123/')):
             with self.subTest(provider=provider), patch.object(runner, 'custom_playwright_available', return_value=True), \
                     patch.object(runner, '_playwright_provider_source',
-                    return_value={'options':['1080','720'],'quality':'720','url':'https://edge.vstor.top/path/video.mp4?ephemeral=secret'}) as click, \
-                    patch.object(runner, '_probe_custom_media', return_value={'contentType': 'video/mp4'}):
+                    return_value={'options':['1080','720'],'quality':'720','url':'https://edge.vstor.top/path/video.mp4?ephemeral=secret'}) as click:
                 quality = runner.custom_quality(provider, page)
                 self.assertEqual(quality, {'status': 'available', 'options': ['1080','720']})
                 click.assert_called_once()
@@ -2440,13 +2439,13 @@ class CustomNavigationWatcherRegression(unittest.TestCase):
 
 
 class HQSourceAdapterContract(unittest.TestCase):
-    def test_alternate_embed_media_host_is_exact_and_qualities_are_preserved(self):
+    def test_alternate_embed_host_supports_rotating_public_cdns(self):
         page=self.soup('<div id="playerWrapper"><iframe src="//mydaddy.cc/video/fixture/"></iframe></div>')
         embed=self.soup("""<script>const markup='<a href="//tops.mydaddy.cc/source/720.mp4?signature=fixture">720p</a>';</script>""")
         with patch.object(runner,'_hq_html',return_value=embed):
             result=runner.custom_quality('HQPorner','https://hqporner.com/hdporn/1-fixture.html',detail_soup=page)
         self.assertEqual(result,{'status':'available','options':['720']})
-        for host in ['mydaddy.cc','other.mydaddy.cc','tops.mydaddy.cc.evil.test','evil.tops.mydaddy.cc','tops.mydaddy.cc:444']:
+        for host in ['127.0.0.1','localhost','tops.mydaddy.cc.evil.test','cdn.internal','tops.mydaddy.cc:444']:
             with self.assertRaises(ValueError):runner.custom_source_url('HQPorner','https://'+host+'/source/720.mp4',kind='media')
 
     @staticmethod
@@ -2542,6 +2541,28 @@ class HQSourceAdapterContract(unittest.TestCase):
 
 
 class HostedSourceParityRegression(unittest.TestCase):
+    def test_rotating_cdn_pins_public_addresses_and_revalidates_redirects(self):
+        from curl_cffi import CurlOpt
+        url='https://new-edge.media-distribution.com/v/1080.mp4?sig=sample'
+        for provider in runner.CUSTOM_SOURCE_SITES:
+            self.assertEqual(runner.custom_source_url(provider,url,kind='media'),url)
+            with self.assertRaises(ValueError):runner.custom_source_url(provider,url,kind='detail')
+        def dns(*addresses):return [(0,0,0,'',(ip,443)) for ip in addresses]
+        with patch.object(runner.socket,'getaddrinfo',side_effect=[dns('1.1.1.1'),dns('127.0.0.1')]),patch('curl_cffi.requests.Session') as factory:
+            session=factory.return_value
+            response=session.get.return_value
+            response.status_code=302
+            response.headers={'Location':'https://second.media-distribution.com/next.mp4'}
+            with self.assertRaisesRegex(ValueError,'publicly routable'):
+                runner._curl_media_open('JOSPorn',url,referer='',timeout=8)
+            self.assertEqual(factory.call_args.kwargs['curl_options'][CurlOpt.RESOLVE],['new-edge.media-distribution.com:443:1.1.1.1'])
+            session.get.assert_called_once()
+            self.assertFalse(session.get.call_args.kwargs['allow_redirects'])
+            session.close.assert_called_once()
+        for ip in ['169.254.169.254','10.0.0.1','100.64.0.1','::1','::ffff:127.0.0.1','fc00::1','64:ff9b::a00:1','224.1.1.1']:
+            with patch.object(runner.socket,'getaddrinfo',return_value=dns('1.1.1.1',ip)),self.assertRaises(ValueError):
+                runner._public_media_route(url)
+
     def test_hq_only_retries_transient_catalog_failures(self):
         url='https://hqporner.com/'
         for code,attempts in [(403,1),(404,1),(429,1),(503,4)]:

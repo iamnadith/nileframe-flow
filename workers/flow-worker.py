@@ -11,6 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import http.client
+import ipaddress
+import socket
 import json
 import mimetypes
 import os
@@ -2527,10 +2529,12 @@ def custom_source_url(provider, value, *, kind='detail'):
             raise ValueError('Invalid provider listing URL')
     elif kind == 'media':
         host = (parts.hostname or '').lower()
-        allowed_media = ((host == 'vstor.top' or host.endswith('.vstor.top'))
-                         if provider in {'JoysPorn', 'RexPorn'} else host == 'www.fullporn.to' or host.endswith('.fpvcdn.com') if provider == 'FullPorn' else
-                         host in {'josporn.club','josporn.red','servisehost.com'} or host.endswith('.josporn.red') or host.endswith('.servisehost.com') if provider == 'JOSPorn' else
-                         (host.endswith('.bigcdn.cc') or host=='tops.mydaddy.cc') if provider=='HQPorner' else False)
+        # CDN names rotate. Only provider-selected MP4 links reach this branch.
+        # Check the exact authority here and pin public DNS at connection time.
+        allowed_media = (len(host)<=253 and parts.netloc.lower() in {host,host+':443'}
+                         and not any(ord(c)<=32 or ord(c)==127 for c in value)
+                         and re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]{2,63}',host)
+                         and not host.endswith(('.localhost','.internal','.local','.test','.example','.invalid','.onion','.arpa')))
         if (parts.scheme != 'https' or parts.username or parts.password or parts.port not in (None, 443)
                 or parts.fragment or not allowed_media or not path.startswith('/')
                 or not re.search(r'\.mp4(?:/|$)', path, re.I)):
@@ -2667,16 +2671,30 @@ def close_source_http(*,idle_only=False):
 
 def _hq_open(address,*,kind='listing',referer='https://hqporner.com/',timeout=12):
     validate=(lambda value:custom_source_url('HQPorner',value,kind='media')) if kind=='media' else _hq_embed_url if kind=='embed' else lambda value:custom_source_url('HQPorner',value,kind=kind)
-    return _curl_source_open(address,validate=validate,referer=referer,timeout=timeout,reuse_session=kind!='media',headers={'Accept-Language':'en-US,en;q=0.9','User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/93.0.4577.63 Safari/537.36'})
+    return _curl_source_open(address,validate=validate,referer=referer,timeout=timeout,reuse_session=kind!='media',pin_media=kind=='media',headers={'Accept-Language':'en-US,en;q=0.9','User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/93.0.4577.63 Safari/537.36'})
 
 
 def _curl_media_open(provider,address,*,referer,timeout):
     referer=CUSTOM_SOURCE_SITES[provider]['root']
     if provider=='HQPorner':return _hq_open(address,kind='media',referer=referer,timeout=timeout)
-    return _curl_source_open(address,validate=lambda value:custom_source_url(provider,value,kind='media'),referer=referer,timeout=timeout,headers={'User-Agent':'Mozilla/5.0'})
+    return _curl_source_open(address,validate=lambda value:custom_source_url(provider,value,kind='media'),referer=referer,timeout=timeout,pin_media=True,headers={'User-Agent':'Mozilla/5.0'})
 
 
-def _curl_source_open(address,*,validate,referer,timeout,headers=None,reuse_session=False):
+def _public_media_route(address):
+    host=urllib.parse.urlsplit(address).hostname
+    routes=[]
+    for _,_,_,_,endpoint in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM):
+        ip=ipaddress.ip_address(endpoint[0])
+        if (not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local
+                or ip.version==6 and (ip.ipv4_mapped or ip.sixtofour or ip.teredo or ip in ipaddress.ip_network('64:ff9b::/96'))):
+            raise ValueError('Media requires a publicly routable address')
+        route=str(ip) if ip.version==4 else '['+str(ip)+']'
+        if route not in routes:routes.append(route)
+    if not routes:raise ValueError('No public media address')
+    return host+':443:'+','.join(routes)
+
+
+def _curl_source_open(address,*,validate,referer,timeout,headers=None,reuse_session=False,pin_media=False):
     # Independent adapter using the existing MIT curl_cffi dependency and its
     # maintained standard browser transport, with certificate verification on.
     from curl_cffi import requests
@@ -2684,12 +2702,20 @@ def _curl_source_open(address,*,validate,referer,timeout,headers=None,reuse_sess
     state=getattr(_SOURCE_HTTP,'state',None) if reuse_session else None
     key=(urllib.parse.urlsplit(address).hostname,tuple(sorted(options.items())))
     if state and (state['key']!=key or time.monotonic()-state['last_used']>=30):close_source_http();state=None
-    session=state['session'] if state else requests.Session(impersonate='chrome',http_version='v2',trust_env=False,headers=options)
+    def new_session(curl_options=None):
+        return requests.Session(impersonate='chrome',http_version='v2',trust_env=False,headers=options,curl_options=curl_options or {})
+    session=None if pin_media else state['session'] if state else new_session()
     if reuse_session:_SOURCE_HTTP.state={'key':key,'session':session,'last_used':time.monotonic()}
     response=None
     try:
         for _ in range(4):
             address=validate(address)
+            if pin_media:
+                from curl_cffi import CurlOpt
+                if session is not None:
+                    session.close()
+                    session=None
+                session=new_session({CurlOpt.RESOLVE:[_public_media_route(address)],CurlOpt.PROXY:''})
             response=session.get(address,allow_redirects=False,stream=True,timeout=timeout)
             if response.status_code in {301,302,303,307,308}:
                 location=response.headers.get('Location')
@@ -2704,7 +2730,7 @@ def _curl_source_open(address,*,validate,referer,timeout,headers=None,reuse_sess
         raise ValueError('Too many provider redirects')
     except Exception:
         if response is not None:response.close()
-        if not reuse_session:session.close()
+        if not reuse_session and session is not None:session.close()
         raise
 
 
@@ -3202,18 +3228,6 @@ def _hq_quality_sources(soup,page_url,*,cancel_check=None,deadline=None):
     return sources
 
 
-def _is_vstor_url(value):
-    try:
-        parsed, path = _custom_path(value)
-        host = (parsed.hostname or '').lower()
-        return (parsed.scheme == 'https' and not parsed.username and not parsed.password
-                and parsed.port in (None, 443) and not parsed.fragment
-                and (host == 'vstor.top' or host.endswith('.vstor.top'))
-                and bool(re.search(r'\.mp4(?:/|$)', path, re.I)))
-    except (TypeError, ValueError):
-        return False
-
-
 def custom_playwright_available():
     """Opt in only when a runner image has explicitly provisioned Playwright."""
     if os.environ.get('FLOW_CUSTOM_PLAYWRIGHT_ENABLED') != '1':
@@ -3291,7 +3305,7 @@ def _playwright_provider_source(provider,page_url,*,quality=None,inspect_only=Fa
             request=route.request
             try:
                 parsed=urllib.parse.urlsplit(request.url);host=(parsed.hostname or '').lower()
-                if _is_vstor_url(request.url):
+                if re.search(r'\.mp4(?:/|$)',parsed.path,re.I):
                     url=custom_source_url(provider,request.url,kind='media')
                     if captured['phase'] in {'bootstrap','selected'}:
                         targets=captured[captured['phase']]
@@ -3315,40 +3329,6 @@ def _playwright_provider_source(provider,page_url,*,quality=None,inspect_only=Fa
                 raise urllib.error.HTTPError(page_url,response.status,'Provider page request failed',{},None)
             raise ValueError('Provider default download control is unavailable')
         return _source_choice(page,provider,captured,quality=quality,inspect_only=inspect_only,cancel_check=cancel_check,deadline=deadline)
-
-
-def _probe_custom_media(source_url, referer, *, timeout=8, cancel_check=None, deadline=None):
-    source_url = custom_source_url('JoysPorn', source_url, kind='media')
-    if _custom_cancelled(cancel_check, deadline):
-        raise StopWork()
-    if deadline is not None:
-        timeout = min(timeout, deadline - time.monotonic())
-    if timeout <= 0:
-        raise StopWork()
-    request = urllib.request.Request(source_url, method='HEAD', headers={
-        'User-Agent': 'NileframeFlow/0.1 (public video transfer)', 'Referer': referer,
-    })
-
-    class StrictMediaRedirect(urllib.request.HTTPRedirectHandler):
-        max_redirections = 3
-        max_repeats = 3
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            if not _is_vstor_url(newurl):
-                raise ValueError('Provider source redirected outside the media allowlist')
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-    try:
-        response = urllib.request.build_opener(StrictMediaRedirect()).open(request, timeout=timeout)
-        with response:
-            final_url = custom_source_url('JoysPorn', response.geturl(), kind='media')
-            content_type = (response.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
-            if content_type not in {'video/mp4', 'application/octet-stream'}:
-                raise ValueError('Provider response was not a video stream')
-            if _custom_cancelled(cancel_check, deadline):
-                raise StopWork()
-            return {'url': final_url, 'contentType': content_type, 'contentLength': response.headers.get('Content-Length')}
-    except urllib.error.HTTPError as error:
-        raise ValueError('Provider source request failed with HTTP ' + str(error.code)) from None
 
 
 def _custom_detail(provider, page_url, *, cancel_check=None, deadline=None):
