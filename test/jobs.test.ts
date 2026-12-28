@@ -450,7 +450,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
         assert.equal(cancellations,before);
         user={id:2,login:'sample-a'};
         assert.equal(await connect(),a);
-        assert.equal(forks,1);assert.ok(!disabled.has(42));
+        assert.equal(forks,1);await expect(await call('/github/refresh',{}),200);assert.ok(!disabled.has(42));
         assert.equal(await db.prepare('SELECT enabled FROM accounts WHERE id=?').bind(accountId).first('enabled'),1);
       });
       await t.test('a repository ownership mismatch cannot prevent local removal or touch the other repository',async()=>{
@@ -637,7 +637,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/browse/pages',value),409);
     await db.prepare("UPDATE accounts SET enabled=1,state='ready',repository_id='listing-fixture' WHERE id='account'").run();
     const started=await expect(await call('/browse/runner',{}),200);
-    assert.equal(started.state,'starting');assert.equal(started.idleSeconds,3600);assert.equal(started.canStart,false);
+    assert.equal(started.state,'queued');assert.equal(started.idleSeconds,3600);assert.equal(started.canStart,true);
     const runtime=await db.prepare('SELECT * FROM browse_runtime WHERE id=1').first<any>();
     assert.ok(runtime.active_until>=now()+3598);
     const beforePoll=runtime.last_activity;

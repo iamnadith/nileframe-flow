@@ -7,6 +7,8 @@ import {provision,desiredWorkerVersion} from './github-provisioning';
 import {workerRepositoryNeedsSync} from './github-repository';
 import {reconcileRemoved} from './github-removal';
 import {GitHubAuthenticationError} from './github-token';
+import {DatabaseConnectionError,DatabaseTimeoutError} from './database';
+import {currentBrowseDispatchSql} from './browse-admission';
 import {setWorkerWorkflowState} from './github-workflow-state';
 import {metadataRetryLimit} from './metadata-policy';
 import {resumeInterruptedRefreshes} from './metadata-source-recovery';
@@ -29,7 +31,8 @@ const metadataDemand=`j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','can
     AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1))
   AND t.next_retry_at<=? AND (t.status IN ('queued','scoped_queued') OR t.status IN ('running','scoped_running') AND t.lease_until<?)`;
 async function recordFailure(env:Env,a:Account,error:unknown){
-  const message=error instanceof HTTPException?error.message:'Cannot check GitHub Actions.';
+  const message=error instanceof HTTPException?error.message:error instanceof DatabaseConnectionError||error instanceof DatabaseTimeoutError
+    ?error.message:'GitHub runner refresh failed before it could confirm capacity. Retry refresh in Workers.';
   await env.DB.prepare("UPDATE accounts SET last_error=?,state=CASE WHEN ? THEN 'reconnect' ELSE state END WHERE id=? AND token=? AND state<>'removed'")
     .bind(message,error instanceof GitHubAuthenticationError,a.id,a.token).run();
 }
@@ -193,7 +196,7 @@ async function submit(env:Env,a:Account,key:string,purpose:Purpose,slot:number){
       AND d.repository_id=accounts.repository_id AND d.slot=? AND d.kind='dispatch')
     AND workflow_sha=? AND runner_slots=?
     AND (?<>'browse' OR NOT EXISTS(SELECT 1 FROM dispatches d JOIN accounts a ON a.id=d.account_id
-      WHERE d.kind='dispatch' AND d.purpose='browse' AND d.state<>'completed'))`)
+      WHERE ${currentBrowseDispatchSql}))`)
     .bind(id,now(),now(),purpose,slot,a.id,a.max_workers,a.repository_id!,slot,key,now()+16,slot,a.workflow_sha,a.runner_slots??5,purpose).run();
   if(!reservation.meta.changes)conflict('Worker capacity changed. Refresh the pool.');
   try{
@@ -279,7 +282,7 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
       (? OR EXISTS(SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?))
         OR EXISTS(SELECT 1 FROM browse_runtime WHERE id=1 AND active_until>?))
       AND NOT EXISTS(SELECT 1 FROM dispatches d JOIN accounts a ON a.id=d.account_id
-        WHERE d.kind='dispatch' AND d.purpose='browse' AND d.state<>'completed') AS needed`)
+        WHERE ${currentBrowseDispatchSql}) AS needed`)
       .bind(mode==='browse',now(),now()).first<boolean>('needed');
     // With just one configured slot a warm browser must not monopolize every
     // replacement. Its durable activity window remains for after files drain.

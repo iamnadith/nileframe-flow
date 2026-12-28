@@ -53,11 +53,13 @@ function operation(path:string,method:string){
 
 async function api<T>(token:string,path:string,method='GET',body?:unknown,allow404=false,scope?:string):Promise<T|null>{
   checkGrant(token,null);
-  const response=await fetch('https://api.github.com'+path,{method,cache:'no-store',headers:{
+  const step=operation(path,method);
+  let response:Response;
+  try{response=await fetch('https://api.github.com'+path,{method,cache:'no-store',headers:{
     authorization:'Bearer '+token,accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',
     'User-Agent':'Nileframe-Flow','Content-Type':'application/json'
-  },body:body?JSON.stringify(body):undefined,redirect:'manual',signal:AbortSignal.timeout(15000)});
-  const step=operation(path,method);
+  },body:body?JSON.stringify(body):undefined,redirect:'manual',signal:AbortSignal.timeout(15000)});}
+  catch{throw new HTTPException(502,{message:'GitHub connection interrupted while trying to '+step+'. Retry shortly.'});}
   if(response.status===401)throw new GitHubAuthenticationError('GitHub rejected the token while trying to '+step+' (401). Reconnect this account.');
   if(response.status===429||response.status===403&&(response.headers.get('x-ratelimit-remaining')==='0'||response.headers.has('retry-after')))
     conflict('GitHub rate-limited the request to '+step+'. Wait before retrying.');
@@ -72,7 +74,7 @@ async function api<T>(token:string,path:string,method='GET',body?:unknown,allow4
   if(!response.ok){
     if(response.status===403)conflict('GitHub denied permission to '+step+' (403). Check account access and repository Actions policies.');
     if(response.status===422)conflict('GitHub rejected this operation. Check the fork network and Actions settings, then sync again.');
-    throw new HTTPException(502,{message:'GitHub returned '+response.status+'. Retry synchronization.'});
+    throw new HTTPException(502,{message:'GitHub returned '+response.status+' while trying to '+step+'. Retry synchronization.'});
   }
   const text=await response.text();
   return text?JSON.parse(text):null;

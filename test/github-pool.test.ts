@@ -14,6 +14,7 @@ import {browseWorkerRoutes} from '../src/server/browse';
 import type {ContextEnv,Env} from '../src/server/types';
 import type {Account} from '../src/server/github-oauth';
 import {setWorkerWorkflowState} from '../src/server/github-workflow-state';
+import {browseRunnerState} from '../src/server/browse-runtime';
 
 test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to an isolated PostgreSQL database.');
@@ -177,6 +178,43 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.equal((await pool(env,'browse')).submitted.length,0);
     await listing(1);await pool(env,'auto');assert.equal(posts,1);
   });
+  await t.test('a browser reservation on a missing old repository cannot strand browsing or pending transfers',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await db.prepare("UPDATE accounts SET max_workers=5,runner_slots=4 WHERE id='1'").run();
+    await db.prepare("UPDATE worker_workflows SET runner_slots=4 WHERE account_id='1'").run();
+    await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol,runner_slots) VALUES('1','3','main','old-browse-source',?,1,5)").bind(now()).run();
+    const old=await legacyReservation('1',{repositoryId:'3',sha:'old-browse-source',budget:5,slot:1});
+    await db.prepare("UPDATE dispatches SET purpose='browse',state='observed',run_id='old-browse-run' WHERE id=?").bind(old).run();
+    const held=await db.prepare('SELECT state,run_id,repository_id FROM dispatches WHERE id=?').bind(old).first();
+    failedAccount=3;failedStatus=404;
+    const offline=await browseRunnerState(env);assert.equal(offline.state,'offline');assert.equal(offline.canStart,true);assert.equal(offline.runUrl,undefined);
+    await db.prepare('UPDATE browse_runtime SET last_activity=?,active_until=? WHERE id=1').bind(now(),now()+3600).run();
+    assert.equal((await browseRunnerState(env)).state,'queued');
+    await listing(1);await transfer(1);await pool(env,'auto');
+    assert.equal(posts,2);assert.equal(runs.filter(r=>r.purpose==='browse').length,1);assert.equal(runs.filter(r=>r.purpose==='transfer').length,1);
+    assert.deepEqual(await db.prepare('SELECT state,run_id,repository_id FROM dispatches WHERE id=?').bind(old).first(),held);
+    assert.equal((await browseRunnerState(env)).state,'starting');
+    await db.prepare("UPDATE dispatches SET created_at=? WHERE repository_id='1' AND purpose='browse'").bind(now()-7200).run();
+    assert.equal((await browseRunnerState(env)).state,'stalled');
+    const current=runs.find(r=>r.purpose==='browse')!;
+    await db.prepare("UPDATE dispatches SET run_id=? WHERE repository_id='1' AND purpose='browse'").bind(String(current.id)).run();
+    await db.prepare("INSERT INTO worker_credentials(hash,account_id,expires_at,run_id,purpose,last_seen,last_activity) VALUES('browse-live','1',?,?,'browse',?,?)")
+      .bind(now()+600,String(current.id),now(),now()).run();
+    const live=await browseRunnerState(env);assert.equal(live.state,'running');assert.match(live.runUrl!,/sample-1\/worker\/actions\/runs\//);
+    await db.prepare("DELETE FROM worker_credentials WHERE hash='browse-live'").run();
+  });
+  await t.test('GitHub network failures retain capacity and expose a safe operation-specific error',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    const priorFetch=globalThis.fetch;
+    globalThis.fetch=async(input,init)=>String(input).includes('/actions/workflows/flow-worker.yml/runs')
+      ?Promise.reject(new TypeError('private proxy URL must not escape')):priorFetch(input,init);
+    try{
+      await pool(env,'inspect');assert.equal(posts,0);
+      const blocked=await browseRunnerState(env);assert.equal(blocked.state,'blocked');
+      assert.match(blocked.message,/GitHub connection interrupted while trying to check Actions runs/);
+      assert.equal(blocked.message.includes('private proxy'),false);
+    }finally{globalThis.fetch=priorFetch;}
+  });
   await t.test('recent browsing activity hands off a finite runner without requiring a queued page',async()=>{
     await reset();
     await db.prepare('UPDATE browse_runtime SET last_activity=?,active_until=? WHERE id=1').bind(now(),now()+3600).run();
@@ -279,12 +317,17 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await db.prepare("UPDATE accounts SET enabled=0 WHERE id='1'").run();failedAccount=1;
     await pool(env,'auto');assert.equal(posts,1);assert.equal(runs[0].account,2);
   });
-  await t.test('an unavailable known browser remains unique even after six hours without observation',async()=>{
-    await reset();await listing(1);await transfer(1);
-    await db.prepare("INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at,repository_id,slot,capacity_protocol,admission_sha,runner_slots) VALUES(?,'1','observed','101','browse',?,?,'1',1,1,'head',2)")
-      .bind(crypto.randomUUID(),now()-22000,now()-22000).run();
-    failedAccount=1;await pool(env,'auto');assert.equal(posts,1);
-    assert.equal(runs[0].purpose,'transfer');assert.equal(runs[0].account,2);
+  await t.test('transiently unavailable browsers remain reserved while revoked accounts allow a healthy browser replacement',async()=>{
+    for(const status of [503,401]){
+      await reset();await listing(1);await transfer(1);
+      const id=crypto.randomUUID();
+      await db.prepare("INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at,repository_id,slot,capacity_protocol,admission_sha,runner_slots) VALUES(?,'1','observed','101','browse',?,?,'1',1,1,'head',2)")
+        .bind(id,now()-22000,now()-22000).run();
+      failedAccount=1;failedStatus=status;await pool(env,'auto');assert.equal(posts,status===401?2:1);
+      assert.equal(runs.filter(run=>run.purpose==='transfer').length,1);assert.ok(runs.every(run=>run.account===2));
+      assert.equal(runs.filter(run=>run.purpose==='browse').length,status===401?1:0);
+      assert.equal(await db.prepare('SELECT state FROM dispatches WHERE id=?').bind(id).first('state'),'observed');
+    }
   });
   await t.test('stale synchronization failure cannot overwrite a reconnected credential generation',async()=>{
     await reset();
@@ -405,7 +448,8 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       slot:1,event:'workflow_dispatch',path:'.github/workflows/flow-worker.yml',head_sha:'head',run_attempt:1});
     await db.prepare("UPDATE accounts SET state='removed',enabled=0,token='' WHERE id='1'").run();
     await pool(env,'auto');assert.equal(posts,5);
-    assert.equal(runs.filter(run=>run.purpose==='browse').length,1,'A retired account cannot cause a second active browser');
+    assert.equal(runs.filter(run=>run.purpose==='browse').length,2,'The revoked predecessor is retained while one authorized browser replaces it');
+    assert.equal(runs.filter(run=>run.purpose==='browse'&&run.account===2).length,1);
     assert.equal(runs.filter(run=>run.status!=='completed').length,6);
   });
   await t.test('rejected dispatch frees its reservation while an uncertain response fails closed',async()=>{
