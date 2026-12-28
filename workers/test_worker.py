@@ -2106,6 +2106,7 @@ class CustomSourceAdapterContract(unittest.TestCase):
                 with self.subTest(provider=provider, category=category):
                     base, _ = runner._custom_base(provider, category, '')
                     self.assertEqual(base, url)
+                    self.assertEqual(runner.custom_source_url(provider,base,kind='listing'),base)
                     parsed = urllib.parse.urlsplit(runner._custom_page_url(provider, base, 2))
                     if provider == 'JoysPorn':
                         self.assertTrue(parsed.path.endswith('/page/2/'))
@@ -2358,7 +2359,96 @@ class CustomSourceAdapterContract(unittest.TestCase):
             self.assertTrue(sent[-1][1]['complete'])
 
 
+class CustomNavigationWatcherRegression(unittest.TestCase):
+    @staticmethod
+    def soup(value):
+        from bs4 import BeautifulSoup
+        return BeautifulSoup(value,'html.parser')
+
+    def setUp(self):
+        runner._SOURCE_PAGES.links={}
+
+    def test_jos_ignores_other_feed_header_and_accepts_live_thumbnail_host(self):
+        html=self.soup('<header><a href="/latest-updates-video/page/2/">Other feed</a></header>'
+                       '<a href="/search/sample/page-2/">2</a><a href="/videos/99-title"><img src="https://vid.josporn.red/example.jpg" alt="Sample"></a>')
+        base='https://josporn.club/search/?text=sample'
+        self.assertEqual(runner._source_page_link('JOSPorn',html,base,2),'https://josporn.club/search/sample/page-2/')
+        self.assertEqual(runner._custom_video_rows('JOSPorn',html,base)[0]['thumbnail'],'https://vid.josporn.red/example.jpg')
+        self.assertIsNone(runner._source_page_link('JOSPorn',self.soup('<a href="https://example.org/search/foo/page-2/">2</a>'),base,2))
+
+    def test_rex_recovery_walks_native_next_and_reuses_verified_continuation(self):
+        base='https://rexporn.pro/videos/search/?query=sample'
+        pages=[self.soup(f'<a href="/videos/search/{n}/?query=sample">Next</a>') for n in [2,3,4,5]]
+        with patch.object(runner,'_custom_fetch_html',side_effect=pages) as fetch:
+            task={'provider':'RexPorn','query':'sample','page':3}
+            self.assertTrue(runner.custom_browse_listing(task)['hasNext'])
+            self.assertTrue(runner.custom_browse_listing({**task,'page':4})['hasNext'])
+        self.assertEqual([call.args[1] for call in fetch.call_args_list],[base]+[
+            f'https://rexporn.pro/videos/search/{n}/?query=sample' for n in [2,3,4]])
+
+    def test_full_repeated_first_page_does_not_masquerade_as_search_page_two(self):
+        page=self.soup('<div class="pagination"><li class="page-current">1</li><a href="/search/2/?q=sample">2</a></div>')
+        with patch.object(runner,'_custom_fetch_html',return_value=page):
+            with self.assertRaisesRegex(ValueError,'different catalog page') as caught:
+                runner.custom_browse_listing({'provider':'FullPorn','query':'sample','page':2})
+        self.assertIn('wrong page',runner.source_browse_failure(caught.exception))
+
+    def test_joy_native_pagination_requires_matching_button(self):
+        page=self.soup('<a href="#" onclick="javascript:list_submit(2); return(false)">2</a>')
+        self.assertTrue(runner._custom_has_next('JoysPorn',page,'https://joysporn.com/',1))
+        self.assertFalse(runner._custom_has_next('JoysPorn',page,'https://joysporn.com/',2))
+        self.assertIsNone(runner._joy_page_number('list_submit(3)','2'))
+        self.assertIsNone(runner._joy_page_number('list_submit(3); other()','3'))
+        with patch.object(runner,'custom_playwright_available',return_value=True),patch.object(runner,'_custom_fetch_html',return_value=page) as fetch:
+            runner.custom_browse_listing({'provider':'JoysPorn','query':'sample','page':2})
+            self.assertEqual(fetch.call_args.kwargs['form']['_flowPage'],2)
+
+    def test_watcher_keeps_undated_unknown_and_first_page_exact(self):
+        for provider in ['RexPorn','FullPorn','JoysPorn','JOSPorn']:
+            with self.subTest(provider=provider),TemporaryDirectory() as root:
+                worker=runner.Worker('https://flow.example.test','fixture',root)
+                worker.deadline=runner.time.monotonic()+500
+                sent=[]
+                worker.api=lambda path,data:sent.append(data)
+                urls=[runner.CUSTOM_SOURCE_SITES[provider]['root']+str(i) for i in range(3)]
+                items=[{'url':url,'title':'Sample ABC-123','publishedAt':None} for url in urls]
+                result={'items':items,'hasNext':True,'nextOffset':None}
+                details=[self.soup('<meta property="video:release_date" content="2024-01-01T00:00:00Z">'),
+                         self.soup('<footer>2024-01-02</footer>')]
+                with patch.object(runner,'custom_browse_listing',return_value=result) as listing,patch.object(runner,'_custom_detail',side_effect=details) as detail:
+                    worker.scan({'id':'scan','provider':provider,'baseline':1800000000,'knownUrls':[urls[1]],'claimToken':'test'})
+                self.assertEqual(sent[-1]['firstPageUrls'],urls)
+                self.assertTrue(sent[-1]['complete'])
+                self.assertEqual(listing.call_count,1)
+                expected=provider in {'RexPorn','FullPorn'}
+                self.assertEqual(detail.call_count,2 if expected else 0)
+                rows=[item for data in sent for item in data['items']]
+                self.assertEqual([it['url'] for it in rows],[urls[0],urls[2]])
+                self.assertEqual([it['referenceCode'] for it in rows],['',''])
+                self.assertEqual([it['publishedAt'] for it in rows],[1704067200 if expected else None,None])
+
+    def test_failed_scan_does_not_commit_anchor_or_expose_url(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            worker.deadline=runner.time.monotonic()+500
+            sent=[]
+            worker.api=lambda path,data:sent.append(data)
+            with patch.object(runner,'custom_browse_listing',side_effect=urllib.error.HTTPError('https://example.org/private',403,'secret',{},None)):
+                worker.scan({'id':'scan','provider':'JoysPorn','baseline':0,'claimToken':'test'})
+            self.assertNotIn('firstPageUrls',sent[-1])
+            self.assertEqual(sent[-1]['error'],'The source website returned HTTP 403.')
+
+
 class HQSourceAdapterContract(unittest.TestCase):
+    def test_alternate_embed_media_host_is_exact_and_qualities_are_preserved(self):
+        page=self.soup('<div id="playerWrapper"><iframe src="//mydaddy.cc/video/fixture/"></iframe></div>')
+        embed=self.soup("""<script>const markup='<a href="//tops.mydaddy.cc/source/720.mp4?signature=fixture">720p</a>';</script>""")
+        with patch.object(runner,'_hq_html',return_value=embed):
+            result=runner.custom_quality('HQPorner','https://hqporner.com/hdporn/1-fixture.html',detail_soup=page)
+        self.assertEqual(result,{'status':'available','options':['720']})
+        for host in ['mydaddy.cc','other.mydaddy.cc','tops.mydaddy.cc.evil.test','evil.tops.mydaddy.cc','tops.mydaddy.cc:444']:
+            with self.assertRaises(ValueError):runner.custom_source_url('HQPorner','https://'+host+'/source/720.mp4',kind='media')
+
     @staticmethod
     def soup(value):
         from bs4 import BeautifulSoup
@@ -2452,6 +2542,79 @@ class HQSourceAdapterContract(unittest.TestCase):
 
 
 class HostedSourceParityRegression(unittest.TestCase):
+    def test_hq_only_retries_transient_catalog_failures(self):
+        url='https://hqporner.com/'
+        for code,attempts in [(403,1),(404,1),(429,1),(503,4)]:
+            error=urllib.error.HTTPError(url,code,'unavailable',{},None)
+            with patch.object(runner,'_hq_read_html',side_effect=error) as read,patch.object(runner.time,'sleep'),self.assertRaises(urllib.error.HTTPError):
+                runner._hq_html(url)
+            self.assertEqual(read.call_count,attempts)
+
+    def test_progress_does_not_hold_download_and_fences_failure(self):
+        for fail in (False,True):
+            with self.subTest(fail=fail),TemporaryDirectory() as root:
+                worker=runner.Worker('https://flow.example.test','fixture',root)
+                cancel=runner.threading.Event()
+                advanced=runner.threading.Event()
+                job={'source_url':'https://rexporn.pro/watch/123','quality':'highest'}
+                seen=[]
+                def checkpoint(*args,**kw):
+                    if 'bytes' not in kw:return
+                    seen.append(kw['bytes'])
+                    self.assertTrue(advanced.wait(2))
+                    if fail:raise runner.RemoteError(409,'claim_lost')
+                def stream(provider,url,quality,folder,cancel,progress,**kwargs):
+                    progress(1,10,0,'bytes')
+                    progress(10,10,0,'bytes')
+                    advanced.set()
+                    return folder/'sample.mp4'
+                worker.checkpoint=checkpoint
+                with patch.object(runner,'download_custom_media_source',side_effect=stream):
+                    if fail:
+                        with self.assertRaises(runner.RemoteError):worker.download(job,Path(root),cancel)
+                        self.assertTrue(cancel.is_set())
+                    else:
+                        worker.download(job,Path(root),cancel)
+                        self.assertEqual(seen,[1,10])
+                    self.assertEqual((Path(root)/'download-complete.json').exists(),not fail)
+
+    def test_hq_catalog_reuses_session_but_releases_responses_and_expires(self):
+        with patch('curl_cffi.requests.Session') as factory:
+            session=factory.return_value
+            response=session.get.return_value
+            response.status_code=200
+            response.url='https://hqporner.com/'
+            for _ in range(2):
+                with runner._hq_open(response.url):pass
+            factory.assert_called_once()
+            self.assertEqual(response.close.call_count,2)
+            session.close.assert_not_called()
+            runner._SOURCE_HTTP.state['last_used']-=31
+            runner.close_source_http(idle_only=True)
+            session.close.assert_called_once()
+
+    def setUp(self):
+        runner.close_source_browser()
+
+    def tearDown(self):
+        runner.close_source_browser()
+
+    def test_browser_session_is_reused_and_resets_on_site_switch_and_idle(self):
+        import types,sys
+        from unittest.mock import MagicMock
+        manager=MagicMock();playwright=manager.__enter__.return_value
+        browser=playwright.chromium.launch.return_value;browser.is_connected.return_value=True
+        module=types.SimpleNamespace(sync_playwright=lambda:manager)
+        with patch.dict(sys.modules,{'playwright.sync_api':module}):
+            with runner._source_browser('JOSPorn',1000) as first:first_page=first['page']
+            with runner._source_browser('JOSPorn',1000) as second:self.assertIs(second['page'],first_page)
+            playwright.chromium.launch.assert_called_once();browser.close.assert_not_called()
+            with runner._source_browser('JoysPorn',1000):pass
+            self.assertEqual(playwright.chromium.launch.call_count,2);self.assertEqual(browser.close.call_count,1)
+            runner._SOURCE_BROWSER.state['last_used']=runner.time.monotonic()-31
+            runner.close_source_browser(idle_only=True)
+            self.assertEqual(browser.close.call_count,2);self.assertIsNone(runner._SOURCE_BROWSER.state)
+
     def test_reference_browser_sites_use_rendered_catalog_when_runtime_is_available(self):
         page=runner.BeautifulSoup('<title>Source catalog</title><h1>Source catalog</h1>','html.parser') if hasattr(runner,'BeautifulSoup') else self._source_soup()
         for provider in ['JoysPorn','RexPorn','FullPorn']:
@@ -2525,7 +2688,8 @@ class HostedSourceParityRegression(unittest.TestCase):
         self.assertEqual(playwright.chromium.launch.call_args.kwargs['channel'],'chrome')
         page.locator.return_value.first.wait_for.assert_called_once()
         self.assertIsNotNone(soup.select_one('#leftcategories a'))
-        browser.close.assert_called_once()
+        browser.close.assert_not_called()
+        runner.close_source_browser();browser.close.assert_called_once()
 
     def test_browse_diagnostics_preserve_status_without_private_error_text(self):
         secret='DO_NOT_PRINT_PRIVATE_URL_OR_TOKEN'
