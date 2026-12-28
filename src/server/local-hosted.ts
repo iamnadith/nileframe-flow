@@ -14,7 +14,7 @@ async function bootstrap(){
   return text.replaceAll('\r\n','\n').replace('__FLOW_WORKER__',Buffer.from(workerSource).toString('base64'));
 }
 // The command is assembled only from the validated HTTPS origin, digest and base64url ticket.
-function windowsLauncher(command:string){
+export function windowsLauncher(command:string){
   return [
     '@echo off','setlocal DisableDelayedExpansion',
     'echo Nileframe Flow - Local hosted',
@@ -44,6 +44,17 @@ function windowsLauncher(command:string){
     'echo If the pairing code expired, download a new launcher from Workers.','pause','exit /b 1',''
   ].join('\r\n');
 }
+export function windowsSetupCommand(launcher:string){
+  // PowerShell passes the batch file through cmd without re-parsing Python's
+  // quoting. Both entry points therefore run the exact same prerequisite setup.
+  const encoded=Buffer.from(launcher,'utf8').toString('base64');
+  return "& { $ErrorActionPreference='Stop'; if (!$env:FLOW_LOCAL_HOME) { $env:FLOW_LOCAL_HOME=Join-Path ([Environment]::GetFolderPath('UserProfile')) '.nileframe-flow' }; "+
+    "$setupDir=Join-Path $env:FLOW_LOCAL_HOME 'launchers'; New-Item -ItemType Directory -Force -Path $setupDir | Out-Null; "+
+    "$setupFile=Join-Path $setupDir (([guid]::NewGuid().ToString())+'.cmd'); "+
+    "[IO.File]::WriteAllBytes($setupFile,[Convert]::FromBase64String('"+encoded+"')); "+
+    "try { & $env:ComSpec /d /c ('\"'+$setupFile+'\"'); if ($LASTEXITCODE -ne 0) { throw 'Flow setup stopped. Check the error above.' } } "+
+    "finally { Remove-Item -LiteralPath $setupFile -Force -ErrorAction SilentlyContinue } }";
+}
 export const localAdmin=new Hono<ContextEnv>();
 export const localConnect=new Hono<ContextEnv>();
 localAdmin.post('/pair',async c=>{
@@ -60,7 +71,8 @@ localAdmin.post('/pair',async c=>{
   const program="import sys,hashlib,urllib.request as u;s=u.urlopen(u.Request('"+origin.origin+"/api/worker/local/bootstrap.py',headers={'User-Agent':'NileframeFlow/0.1'}),timeout=60).read();hashlib.sha256(s).hexdigest()=='"+fingerprint+"' or sys.exit('Flow changed. Generate another command.');exec(s)";
   const command='-I -c "'+program+'" '+origin.origin+' '+key;
   c.header('Cache-Control','no-store');
-  return c.json({expires,id,command,launcher:windowsLauncher(command)});
+  const launcher=windowsLauncher(command);
+  return c.json({expires,id,command,launcher,windowsCommand:windowsSetupCommand(launcher)});
 });
 localAdmin.post('/disconnect',async c=>{
   const {id}=z.object({id:z.string().regex(/^local:[a-f0-9-]{36}$/)}).parse(await boundedJson(c.req.raw));

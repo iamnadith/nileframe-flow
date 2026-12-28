@@ -2254,7 +2254,7 @@ class CustomSourceAdapterContract(unittest.TestCase):
 
     def test_josporn_rendered_categories_slugged_videos_and_quality_sources(self):
         fixture = self.soup('<div id="leftcategories"><a href="/amateur/">Amateur</a></div><div class="preview_screen"><a href="/videos/123-a-valid-title"><img alt="Fixture title" src="/poster.jpg"></a></div>')
-        with patch.object(runner, '_jos_rendered_html', return_value=fixture):
+        with patch.object(runner, 'custom_playwright_available', return_value=True), patch.object(runner, '_jos_rendered_html', return_value=fixture):
             self.assertEqual(runner._custom_categories('JOSPorn')[0]['id'], 'category:amateur')
             listing = runner.custom_browse_listing({'provider':'JOSPorn','category':'feed:latest','page':1,'offset':0})
             self.assertEqual(len(listing['items']),1)
@@ -2267,19 +2267,19 @@ class CustomSourceAdapterContract(unittest.TestCase):
 
     def test_josporn_challenge_fails_closed(self):
         challenge = self.soup('<title>Just a moment...</title><p>Checking your browser</p>')
-        with patch.object(runner, '_jos_rendered_html', return_value=challenge), self.assertRaisesRegex(ValueError, 'challenge'):
+        with patch.object(runner, 'custom_playwright_available', return_value=True), patch.object(runner, '_jos_rendered_html', return_value=challenge), self.assertRaisesRegex(ValueError, 'challenge'):
             runner._custom_categories('JOSPorn')
-        with patch.object(runner, '_jos_rendered_html', return_value=challenge):
+        with patch.object(runner, 'custom_playwright_available', return_value=True), patch.object(runner, '_jos_rendered_html', return_value=challenge):
             with self.assertRaises(ValueError):
                 runner.custom_browse_listing({'provider': 'JOSPorn', 'category': 'feed:latest', 'page': 1, 'offset': 0})
 
     def test_provider_text_decoding_is_limited_to_observed_charsets(self):
         page = self.soup('<title>Fixture</title>')
         page.original_encoding = 'windows-1252'
-        with patch.object(runner, 'public_html', return_value=page), self.assertRaisesRegex(ValueError, 'encoding'):
+        with patch.object(runner, 'custom_playwright_available', return_value=True), patch.object(runner, '_custom_rendered_html', return_value=page), self.assertRaisesRegex(ValueError, 'encoding'):
             runner._custom_fetch_html('FullPorn', 'https://www.fullporn.to/', kind='listing')
         page.original_encoding = 'windows-1251'
-        with patch.object(runner, 'public_html', return_value=page):
+        with patch.object(runner, 'custom_playwright_available', return_value=True), patch.object(runner, '_custom_rendered_html', return_value=page):
             self.assertIs(runner._custom_fetch_html('JoysPorn', 'https://joysporn.com/', kind='listing'), page)
 
     def test_custom_transfer_streams_validated_bytes_and_removes_partial_on_cancel(self):
@@ -2299,7 +2299,7 @@ class CustomSourceAdapterContract(unittest.TestCase):
         page = 'https://www.fullporn.to/videos/123/example-title/'
         resolved = {'url': 'https://www.fullporn.to/media/video.mp4', 'quality': '720', 'referer': page, 'provider': 'FullPorn'}
         with TemporaryDirectory() as root, patch.object(runner, 'resolve_custom_media_source', return_value=resolved), \
-                patch.object(runner, '_curl_media_open', side_effect=lambda *_args,**_kwargs:Response()):
+                patch.object(runner, '_reference_media_open', side_effect=lambda *_args,**_kwargs:Response()):
             progress = []
             path = runner.download_custom_media_source('FullPorn', page, '720', root, threading.Event(),
                                                        lambda done, total, *_: progress.append((done, total)))
@@ -2439,6 +2439,148 @@ class CustomNavigationWatcherRegression(unittest.TestCase):
 
 
 class HQSourceAdapterContract(unittest.TestCase):
+    def setUp(self):
+        runner._HQ_TRANSPORT.routes={}
+
+    def tearDown(self):
+        runner._HQ_TRANSPORT.routes={}
+
+    def test_dual_transport_keeps_fast_http_when_it_works(self):
+        page=self.soup('<h3 class="meta-data-title"><a href="/hdporn/1-test.html">Test</a></h3>')
+        with patch.object(runner,'_hq_http_html',return_value=page) as http,patch.object(runner,'_hq_rendered_html') as browser,patch.object(runner,'custom_playwright_available',return_value=True):
+            self.assertIs(runner._hq_html('https://hqporner.com/'),page)
+            self.assertIs(runner._hq_html('https://hqporner.com/'),page)
+            self.assertEqual(http.call_count,2);browser.assert_not_called()
+
+    def test_dual_transport_uses_browser_after_denial_and_reuses_choice_then_reprobes_http(self):
+        page=self.soup('<h3 class="meta-data-title"><a>Test</a></h3>')
+        denied=urllib.error.HTTPError('https://hqporner.com/',403,'fixture',{},None)
+        with patch.object(runner,'_hq_http_html',side_effect=[denied,page]) as http,patch.object(runner,'_hq_rendered_html',return_value=page) as browser,patch.object(runner,'custom_playwright_available',return_value=True):
+            runner._hq_html('https://hqporner.com/')
+            runner._hq_html('https://hqporner.com/categories')
+            self.assertEqual(http.call_count,1);self.assertEqual(browser.call_count,2)
+            runner._HQ_TRANSPORT.routes['hqporner.com']=0
+            self.assertIs(runner._hq_html('https://hqporner.com/'),page)
+            self.assertEqual(http.call_count,2);self.assertEqual(browser.call_count,2)
+
+    def test_dual_transport_recovers_http_if_preferred_browser_breaks(self):
+        page=self.soup('<h1>Public title</h1>')
+        runner._HQ_TRANSPORT.routes={'hqporner.com':runner.time.monotonic()+300}
+        with patch.object(runner,'_hq_http_html',return_value=page),patch.object(runner,'_hq_rendered_html',side_effect=ConnectionError('fixture')),patch.object(runner,'custom_playwright_available',return_value=True):
+            self.assertIs(runner._hq_html('https://hqporner.com/'),page)
+            self.assertNotIn('hqporner.com',runner._HQ_TRANSPORT.routes)
+
+    def test_dual_transport_detects_http_200_challenge_but_does_not_replay_404_or_429(self):
+        challenge=self.soup('<title>Just a moment...</title>Checking your browser')
+        page=self.soup('<h1>Public title</h1>')
+        with patch.object(runner,'_hq_http_html',return_value=challenge),patch.object(runner,'_hq_rendered_html',return_value=page) as browser,patch.object(runner,'custom_playwright_available',return_value=True):
+            self.assertIs(runner._hq_html('https://hqporner.com/'),page)
+            browser.assert_called_once()
+        for status in [404,410,429]:
+            runner._HQ_TRANSPORT.routes={}
+            with patch.object(runner,'_hq_http_html',side_effect=urllib.error.HTTPError('https://hqporner.com/',status,'fixture',{},None)),patch.object(runner,'_hq_rendered_html') as browser,patch.object(runner,'custom_playwright_available',return_value=True):
+                with self.assertRaises(urllib.error.HTTPError):runner._hq_html('https://hqporner.com/')
+                browser.assert_not_called()
+
+    def test_dual_transport_does_not_hide_denial_when_browser_runtime_is_missing(self):
+        with patch.object(runner,'_hq_http_html',side_effect=urllib.error.HTTPError('https://hqporner.com/',403,'fixture',{},None)),patch.object(runner,'_hq_rendered_html') as browser,patch.object(runner,'custom_playwright_available',return_value=False):
+            with self.assertRaises(urllib.error.HTTPError):runner._hq_html('https://hqporner.com/')
+            browser.assert_not_called()
+
+    def test_dual_transport_validates_before_network_and_respects_cancellation(self):
+        with patch.object(runner,'_hq_http_html') as http,patch.object(runner,'_hq_rendered_html') as browser:
+            with self.assertRaises(ValueError):runner._hq_html('https://evil.test/')
+            with self.assertRaises(runner.StopWork):runner._hq_html('https://hqporner.com/',cancel_check=lambda:True)
+            http.assert_not_called();browser.assert_not_called()
+
+    def test_dual_transport_reserves_time_for_browser_without_hiding_real_cancellation(self):
+        page=self.soup('<h1>Public title</h1>')
+        with patch.object(runner,'_hq_http_html',side_effect=runner.StopWork()) as http,patch.object(runner,'_hq_rendered_html',return_value=page) as browser,patch.object(runner,'custom_playwright_available',return_value=True):
+            deadline=runner.time.monotonic()+60
+            self.assertIs(runner._hq_html('https://hqporner.com/',deadline=deadline),page)
+            self.assertLess(http.call_args.kwargs['deadline'],deadline-40)
+            browser.assert_called_once()
+        runner._HQ_TRANSPORT.routes={}
+        cancelled=[False]
+        def cancel_http(*_args,**_kwargs):
+            cancelled[0]=True
+            raise runner.StopWork()
+        with patch.object(runner,'_hq_http_html',side_effect=cancel_http),patch.object(runner,'_hq_rendered_html') as browser,patch.object(runner,'custom_playwright_available',return_value=True):
+            with self.assertRaises(runner.StopWork):runner._hq_html('https://hqporner.com/',cancel_check=lambda:cancelled[0])
+            browser.assert_not_called()
+
+    def test_hq_chrome_reads_rendered_content_and_validates_final_document(self):
+        from contextlib import nullcontext
+        from unittest.mock import MagicMock
+        page=MagicMock();context=MagicMock()
+        page.goto.return_value.status=403
+        page.url='https://hqporner.com/'
+        page.content.return_value='<h3 class="meta-data-title"><a href="/hdporn/1-test.html">Test</a></h3>'
+        with patch.object(runner,'_source_browser',side_effect=lambda *_:nullcontext({'page':page,'context':context})) as browser:
+            result=runner._hq_rendered_html(page.url)
+            self.assertEqual(result._flow_source_url,page.url)
+            self.assertIsNotNone(result.select_one('h3.meta-data-title a'))
+            browser.assert_called_once()
+            self.assertEqual(browser.call_args.args[0],'HQPorner')
+            page.url='https://evil.test/'
+            with self.assertRaises(ValueError):runner._hq_rendered_html('https://hqporner.com/')
+
+    def test_hq_chrome_reports_a_real_challenge_instead_of_accepting_its_html(self):
+        from contextlib import nullcontext
+        from unittest.mock import MagicMock
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+        page=MagicMock();context=MagicMock()
+        page.goto.return_value.status=403
+        clock=[0]
+        def waiting(**_kwargs):
+            clock[0]+=26
+            raise BrowserTimeout('fixture')
+        page.locator.return_value.first.wait_for.side_effect=waiting
+        page.content.return_value='<title>Just a moment...</title><p>Checking your browser</p>'
+        with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner,'_source_browser',side_effect=lambda *_:nullcontext({'page':page,'context':context})):
+            with self.assertRaisesRegex(ValueError,'access challenge'):runner._hq_rendered_html('https://hqporner.com/')
+
+    def test_hq_waits_for_automatic_verification_without_reload_or_widget_click(self):
+        from unittest.mock import MagicMock
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+        page=MagicMock();attempts=[0]
+        page.title.side_effect=lambda:'Just a moment...' if attempts[0]<2 else 'Public source'
+        page.content.return_value='<title>Just a moment...</title>'
+        def waiting(**_kwargs):
+            attempts[0]+=1
+            if attempts[0]==1:raise BrowserTimeout('fixture')
+        page.locator.return_value.first.wait_for.side_effect=waiting
+        runner._hq_wait_for_document(page,MagicMock(status=403),'https://hqporner.com/','h3 a')
+        self.assertEqual(page.locator.return_value.first.wait_for.call_count,2)
+        page.goto.assert_not_called();page.reload.assert_not_called();page.click.assert_not_called()
+        page.locator.return_value.first.click.assert_not_called()
+
+    def test_hq_verification_wait_cancels_between_short_waits(self):
+        from unittest.mock import MagicMock
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+        page=MagicMock();page.title.return_value='Just a moment...';page.content.return_value='Checking your browser'
+        cancelled=[False]
+        def waiting(**_kwargs):
+            cancelled[0]=True
+            raise BrowserTimeout('fixture')
+        page.locator.return_value.first.wait_for.side_effect=waiting
+        with self.assertRaises(runner.StopWork):
+            runner._hq_wait_for_document(page,MagicMock(status=403),'https://hqporner.com/','h3 a',cancel_check=lambda:cancelled[0])
+
+    def test_hq_allows_verification_resources_but_blocks_movies_and_untrusted_hosts(self):
+        from contextlib import nullcontext
+        from unittest.mock import MagicMock
+        page=MagicMock();context=MagicMock();page.url='https://hqporner.com/'
+        page.content.return_value='<h3 class="meta-data-title"><a>Title</a></h3>'
+        with patch.object(runner,'_source_browser',side_effect=lambda *_:nullcontext({'page':page,'context':context})):
+            runner._hq_rendered_html(page.url)
+        callback=context.route.call_args.args[1]
+        for url,kind,allowed in [('https://challenges.cloudflare.com/image','image',True),('https://hqporner.com/font.woff','font',True),('https://hqporner.com/video.mp4','document',False),('https://untrusted.test/code.js','script',False)]:
+            route=MagicMock();route.request.url=url;route.request.resource_type=kind
+            callback(route)
+            self.assertEqual(route.continue_.called,allowed)
+            self.assertEqual(route.abort.called,not allowed)
+
     def test_alternate_embed_host_supports_rotating_public_cdns(self):
         page=self.soup('<div id="playerWrapper"><iframe src="//mydaddy.cc/video/fixture/"></iframe></div>')
         embed=self.soup("""<script>const markup='<a href="//tops.mydaddy.cc/source/720.mp4?signature=fixture">720p</a>';</script>""")
@@ -2541,6 +2683,165 @@ class HQSourceAdapterContract(unittest.TestCase):
 
 
 class HostedSourceParityRegression(unittest.TestCase):
+    def test_navigation_timeout_retains_only_an_observed_challenge_document(self):
+        from unittest.mock import MagicMock
+        page=MagicMock();response=MagicMock();response.request.resource_type='document';response.frame=page.main_frame
+        listeners={}
+        page.on.side_effect=lambda event,callback:listeners.__setitem__(event,callback)
+        def navigate(*_args,**_kwargs):
+            listeners['response'](response)
+            raise TimeoutError('navigation timed out')
+        page.goto.side_effect=navigate;page.title.return_value='Just a moment...';page.content.return_value='<title>Just a moment...</title>'
+        self.assertIs(runner._source_goto(page,'https://hqporner.com/',timeout=1000),response)
+        page.remove_listener.assert_called_once()
+        page.title.return_value='Normal source';page.content.return_value='<h1>Normal source</h1>'
+        with self.assertRaises(TimeoutError):runner._source_goto(page,'https://hqporner.com/',timeout=1000)
+
+    def test_native_source_keeps_normal_transport_and_only_opens_browser_for_explicit_challenges(self):
+        from unittest.mock import MagicMock
+        browser=MagicMock();browser.fetch_page.return_value=[{'title':'Native result'}]
+        with patch.object(runner,'_native_verified_response') as rendered:
+            self.assertEqual(runner._native_listing('JableTV',browser,'fixture'),[{'title':'Native result'}])
+            browser.fetch_page.assert_called_once_with('fixture');rendered.assert_not_called()
+            browser.fetch_page.side_effect=RuntimeError('Unrecognized source document')
+            with self.assertRaises(RuntimeError):runner._native_listing('JableTV',browser,'fixture')
+            rendered.assert_not_called()
+
+    def test_blocked_jav_listing_reuses_maintained_parser_without_modifying_its_session(self):
+        from unittest.mock import MagicMock
+        import requests
+        # These are HTML/parser tests, not Windows WMI availability tests. Let
+        # Python use its normal fallback when the host WMI provider is stalled.
+        with patch('platform._wmi_query',side_effect=OSError('WMI unavailable'),create=True):
+            from uav_downloader.sites.jabletv import JableTVBrowser
+            from uav_downloader.sites.base import MirrorsBlockedError
+        original=JableTVBrowser.fetch_page.__func__
+        response=requests.Response();response.status_code=200;response.url='https://jable.tv/latest-updates/'
+        response._content=b'<div id="list_videos_fixture"><div class="video-img-box"><img data-src="https://jable.tv/poster.jpg"><div class="detail"><h6><a href="https://jable.tv/videos/abc-123/">Native fixture</a></h6></div><span class="label">12:34</span></div></div>'
+        session=MagicMock();session.headers={'User-Agent':'Original session'}
+        def fetching(cls,url):
+            if cls is JableTVBrowser:raise MirrorsBlockedError(url)
+            return original(cls,url)
+        with patch.object(JableTVBrowser,'fetch_page',classmethod(fetching)),patch.object(JableTVBrowser,'_get_scraper',return_value=session),patch.object(runner,'custom_playwright_available',return_value=True),patch.object(runner._VERIFICATION,'worker',object(),create=True),patch.object(runner,'_native_verified_response',return_value=response) as rendered:
+            rows=runner._native_listing('JableTV',JableTVBrowser,response.url)
+        self.assertEqual(rows[0]['title'],'Native fixture')
+        self.assertEqual(session.headers,{'User-Agent':'Original session'})
+        rendered.assert_called_once()
+
+    def test_blocked_huangguo_listing_keeps_native_series_expansion_in_the_browser_fallback(self):
+        import requests
+        with patch('platform._wmi_query',side_effect=OSError('WMI unavailable'),create=True):
+            from uav_downloader.sites.huangguo import HuangguoBrowser
+            from uav_downloader.sites.base import MirrorsBlockedError
+        original=HuangguoBrowser.fetch_page.__func__
+        listing='<main><div class="hg-list-page"><div class="hg-card-grid"><div class="hg-drama-card"><a class="hg-drama-card__cover-link" href="/video/987654321/"></a><div class="hg-drama-card__title"><a>Fixture series</a></div></div></div></div></main>'
+        detail='<script id="videoInitialData" type="application/json">{"id":"987654321","ep":1,"title":"Fixture series"}</script><div data-web-play><a class="hg-web-play__ep" data-ep-id="1" href="/video/987654321/ep-1/">EP 1</a></div>'
+        def response(_provider,url,**_kwargs):
+            result=requests.Response();result.status_code=200;result.url=url
+            result._content=(detail if '/video/' in url else listing).encode();return result
+        def fetching(cls,url,**kwargs):
+            if cls is HuangguoBrowser:raise MirrorsBlockedError('fixture')
+            return original(cls,url,**kwargs)
+        with patch.object(HuangguoBrowser,'fetch_page',classmethod(fetching)),patch.object(runner,'custom_playwright_available',return_value=True),patch.object(runner._VERIFICATION,'worker',object(),create=True),patch.object(runner,'_native_verified_response',side_effect=response) as rendered:
+            rows=runner._native_listing('Huangguo',HuangguoBrowser,'https://huangguoai.com/ai-duanju/')
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]['title'],'Fixture series - EP 1')
+        self.assertEqual(rendered.call_count,2)
+
+    def test_manual_verification_relays_operator_input_then_resumes_the_same_page(self):
+        from unittest.mock import MagicMock
+        page=MagicMock();worker=MagicMock();worker.stop.is_set.return_value=False
+        worker.deadline=runner.time.monotonic()+600
+        page.viewport_size={'width':1280,'height':720};page.screenshot.return_value=b'\xff\xd8\xfffixture'
+        solved=[False]
+        page.title.side_effect=lambda:'Public source' if solved[0] else 'Just a moment...'
+        page.content.side_effect=lambda:'<h1>Public source</h1>' if solved[0] else '<title>Just a moment...</title>'
+        page.locator.return_value.count.side_effect=lambda:int(solved[0])
+        page.mouse.click.side_effect=lambda *_:solved.__setitem__(0,True)
+        calls=[]
+        def api(path,data):
+            calls.append((path,data))
+            if path.endswith('/open'):return {'id':'fixture'}
+            if path.endswith('/frame'):return {'active':True,'viewedAt':runner.time.time(),'frameVersion':1,'inputs':[{'id':1,'frame_version':1,'kind':'click','x':12,'y':34}]}
+            return {'ok':True}
+        worker.api.side_effect=api
+        with patch.object(runner._VERIFICATION,'worker',worker,create=True):
+            self.assertTrue(runner._manual_source_verification(page,'RexPorn','h1'))
+        page.mouse.click.assert_called_once_with(12,34)
+        page.goto.assert_not_called();page.reload.assert_not_called()
+        self.assertEqual(calls[-1],('/verification/fixture/close',{'completed':True}))
+
+    def test_manual_verification_drops_stale_actions_and_cleans_up_on_operator_cancel(self):
+        from unittest.mock import MagicMock
+        page=MagicMock();worker=MagicMock();worker.stop.is_set.return_value=False
+        worker.deadline=runner.time.monotonic()+600
+        page.viewport_size={'width':1280,'height':720};page.screenshot.return_value=b'\xff\xd8\xfffixture'
+        page.title.return_value='Just a moment...';page.content.return_value='<title>Just a moment...</title>'
+        worker.api.side_effect=[{'id':'fixture'},{'active':True,'viewedAt':runner.time.time(),'frameVersion':10,'inputs':[{'id':1,'frame_version':1,'kind':'click','x':12,'y':34}]},{'active':False},{}]
+        with patch.object(runner._VERIFICATION,'worker',worker,create=True):
+            self.assertFalse(runner._manual_source_verification(page,'JoysPorn','h1'))
+        page.mouse.click.assert_not_called()
+        self.assertEqual(worker.api.call_args.args,('/verification/fixture/close',{'completed':False}))
+
+    def test_hq_browser_state_survives_idle_close_without_being_given_to_other_sites(self):
+        import types,sys
+        from unittest.mock import MagicMock
+        manager=MagicMock();playwright=manager.__enter__.return_value
+        browser=playwright.chromium.launch.return_value;browser.is_connected.return_value=True
+        context=browser.new_context.return_value
+        profile={'cookies':[],'origins':[]};context.storage_state.return_value=profile
+        module=types.SimpleNamespace(sync_playwright=lambda:manager)
+        with patch.dict(sys.modules,{'playwright.sync_api':module}):
+            with runner._source_browser('HQPorner',1000):pass
+            runner.close_source_browser()
+            with runner._source_browser('HQPorner',1000):pass
+            self.assertEqual(browser.new_context.call_args.kwargs['storage_state'],profile)
+            with runner._source_browser('JoysPorn',1000):pass
+            self.assertNotIn('storage_state',browser.new_context.call_args.kwargs)
+
+    def test_rendered_sources_never_fall_back_to_plain_http_when_runtime_is_missing(self):
+        for provider in ['JOSPorn','JoysPorn','RexPorn','FullPorn']:
+            with self.subTest(provider=provider),patch.object(runner,'custom_playwright_available',return_value=False),patch.object(runner,'public_html') as plain:
+                with self.assertRaisesRegex(ValueError,'browser runtime') as error:
+                    runner._custom_fetch_html(provider,runner.CUSTOM_SOURCE_SITES[provider]['root'])
+                self.assertEqual(runner.custom_download_failure(error.exception),'source_browser_missing')
+                plain.assert_not_called()
+
+    def test_reference_curl_stream_validates_each_redirect_and_combines_duplicate_headers(self):
+        from unittest.mock import MagicMock
+        first=MagicMock();first.stdout=io.BytesIO(b'HTTP/1.1 302 Found\r\nLocation: https://edge.vstor.top/video.mp4\r\n\r\n');first.poll.return_value=0
+        second=MagicMock();second.stdout=io.BytesIO(b'HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 6\r\nContent-Length: 6\r\n\r\nabcdef');second.poll.return_value=0;second.wait.return_value=0
+        with patch.object(runner.shutil,'which',return_value='curl'),patch.object(runner,'_public_media_route',return_value='edge.vstor.top:443:1.1.1.1') as pin,patch.object(runner.subprocess,'Popen',side_effect=[first,second]) as launch:
+            with runner._reference_media_open('RexPorn','https://first.vstor.top/video.mp4',timeout=30) as response:
+                self.assertEqual(response.geturl(),'https://edge.vstor.top/video.mp4')
+                self.assertEqual(runner._source_media_length(response.headers),6)
+                self.assertEqual(response.read1(6),b'abcdef')
+                self.assertEqual(response.read1(6),b'')
+            self.assertEqual(pin.call_count,2)
+            command=launch.call_args.args[0]
+            self.assertIn('--resolve',command)
+            self.assertIn('--noproxy',command)
+            self.assertIn('Referer: https://rexporn.pro/',command)
+            self.assertNotIn('--insecure',command)
+            self.assertFalse(launch.call_args.kwargs.get('shell',False))
+            self.assertTrue(first.stdout.closed)
+            self.assertTrue(second.stdout.closed)
+
+    def test_reference_curl_rejects_private_redirect_before_spawning_another_process(self):
+        from unittest.mock import MagicMock
+        process=MagicMock();process.stdout=io.BytesIO(b'HTTP/1.1 302 Found\r\nLocation: https://private.vstor.top/video.mp4\r\n\r\n');process.poll.return_value=0
+        with patch.object(runner.shutil,'which',return_value='curl'),patch.object(runner,'_public_media_route',side_effect=['first.vstor.top:443:1.1.1.1',ValueError('Media requires a publicly routable address')]),patch.object(runner.subprocess,'Popen',return_value=process) as launch:
+            with self.assertRaisesRegex(ValueError,'publicly routable'):
+                runner._reference_media_open('JoysPorn','https://first.vstor.top/video.mp4',timeout=30)
+            launch.assert_called_once()
+            self.assertTrue(process.stdout.closed)
+
+    def test_reference_curl_failure_never_looks_like_successful_eof(self):
+        from unittest.mock import MagicMock
+        for code,error in [(28,TimeoutError),(18,runner.http.client.IncompleteRead)]:
+            process=MagicMock();process.stdout=io.BytesIO(b'');process.wait.return_value=code
+            with self.assertRaises(error):runner._CurlMediaResponse(process,'fixture',{}).read1(100)
+
     def test_rotating_cdn_pins_public_addresses_and_revalidates_redirects(self):
         from curl_cffi import CurlOpt
         url='https://new-edge.media-distribution.com/v/1080.mp4?sig=sample'
@@ -2554,7 +2855,7 @@ class HostedSourceParityRegression(unittest.TestCase):
             response.status_code=302
             response.headers={'Location':'https://second.media-distribution.com/next.mp4'}
             with self.assertRaisesRegex(ValueError,'publicly routable'):
-                runner._curl_media_open('JOSPorn',url,referer='',timeout=8)
+                runner._hq_open(url,kind='media',timeout=8)
             self.assertEqual(factory.call_args.kwargs['curl_options'][CurlOpt.RESOLVE],['new-edge.media-distribution.com:443:1.1.1.1'])
             session.get.assert_called_once()
             self.assertFalse(session.get.call_args.kwargs['allow_redirects'])
@@ -2616,9 +2917,11 @@ class HostedSourceParityRegression(unittest.TestCase):
 
     def setUp(self):
         runner.close_source_browser()
+        runner._SOURCE_BROWSER.profiles={}
 
     def tearDown(self):
         runner.close_source_browser()
+        runner._SOURCE_BROWSER.profiles={}
 
     def test_browser_session_is_reused_and_resets_on_site_switch_and_idle(self):
         import types,sys
@@ -2650,10 +2953,9 @@ class HostedSourceParityRegression(unittest.TestCase):
 
     def test_all_custom_streams_use_source_root_referer_and_public_client_header(self):
         for provider in ['JoysPorn','RexPorn','FullPorn','JOSPorn']:
-            with patch.object(runner,'_curl_source_open') as opened:
+            with patch.object(runner,'_reference_media_open') as opened:
                 runner._curl_media_open(provider,'fixture',referer='detail-page',timeout=9)
-            self.assertEqual(opened.call_args.kwargs['referer'],runner.CUSTOM_SOURCE_SITES[provider]['root'])
-            self.assertEqual(opened.call_args.kwargs['headers']['User-Agent'],'Mozilla/5.0')
+            opened.assert_called_once_with(provider,'fixture',timeout=9,deadline=None,cancel_check=None)
 
     def test_video_headers_accept_equivalent_duplicates_but_reject_html_and_partial_ranges(self):
         self.assertEqual(runner._source_media_type({'Content-Type':'video/mp4, application/octet-stream'}),'video/mp4')

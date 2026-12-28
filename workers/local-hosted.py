@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,11 @@ import venv
 
 payload = base64.b64decode('__FLOW_WORKER__')
 version = hashlib.sha256(payload).hexdigest()
+DEPENDENCIES = (
+    'https://codeload.github.com/Alos21750/UAV-Downloader/zip/8d3fdda8da310d0dc597991a0bb6b93961d2f7c7',
+    'curl-cffi==0.15.0', 'playwright==1.66.1', 'imageio-ffmpeg==0.6.0',
+)
+RUNTIME_VERSION = hashlib.sha256('\n'.join(DEPENDENCIES).encode()).hexdigest()
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -34,6 +40,8 @@ def request(origin, path, data, token=None):
 
 def serve(origin, key):
     import importlib.util
+    if not shutil.which('curl.exe' if os.name == 'nt' else 'curl'):
+        raise SystemExit('curl unavailable. Install curl and generate a fresh command.')
     from uav_downloader.sites.base import locate_ffmpeg
     if not locate_ffmpeg():
         raise SystemExit('FFmpeg unavailable. Check the runtime directory and disk space.')
@@ -110,22 +118,41 @@ def serve(origin, key):
         print('Local hosted disconnected.')
 
 
-def install(origin, key):
-    if sys.version_info[:2] != (3, 12):
-        raise SystemExit('Use Python 3.12 for the Flow worker.')
-    root = Path(os.environ.get('FLOW_LOCAL_HOME') or Path.home() / '.nileframe-flow') / 'runtime-v1'
+def prepare_runtime(home):
+    root = home / 'runtime-v1'
     python = root / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
-    if not (root / 'installed').exists():
+    marker = root / 'installed'
+    probe = [str(python), '-I', '-c', 'import uav_downloader, bs4, curl_cffi, playwright.sync_api, imageio_ffmpeg']
+    try:
+        ready = (python.is_file() and marker.is_file() and marker.read_text() == RUNTIME_VERSION)
+    except (OSError, UnicodeError):
+        ready = False
+    if ready:
+        ready = subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    if not ready:
         print('Preparing isolated Flow dependencies in', root, flush=True)
         venv.create(root, with_pip=True)
         subprocess.run([str(python), '-m', 'pip', 'install', '--disable-pip-version-check',
-                        'https://codeload.github.com/Alos21750/UAV-Downloader/zip/8d3fdda8da310d0dc597991a0bb6b93961d2f7c7',
-                        'curl-cffi==0.15.0', 'playwright==1.66.1', 'imageio-ffmpeg==0.6.0'], check=True)
-        (root / 'installed').touch()
+                        *DEPENDENCIES], check=True)
+        subprocess.run(probe, check=True)
+        marker.write_text(RUNTIME_VERSION)
+    return python
+
+
+def install(origin, key):
+    if sys.version_info[:2] != (3, 12):
+        raise SystemExit('Use Python 3.12 for the Flow worker.')
+    home = Path(os.environ.get('FLOW_LOCAL_HOME') or Path.home() / '.nileframe-flow').resolve()
+    temporary = home / 'temp'
+    temporary.mkdir(parents=True, exist_ok=True)
+    os.environ.update(TEMP=str(temporary), TMP=str(temporary), PIP_CACHE_DIR=str(home / 'pip'))
+    tempfile.tempdir = str(temporary)
+    python = prepare_runtime(home)
     print('Checking FFmpeg, Chrome and Flow access...', flush=True)
     with tempfile.TemporaryDirectory(prefix='flow-session-') as folder:
         path = Path(folder) / 'local-hosted.py'
-        path.write_bytes(s)
+        # The one-line loader supplies s; a downloaded bootstrap file does not.
+        path.write_bytes(s if 's' in globals() else Path(__file__).read_bytes())
         path.with_name('flow-worker.py').write_bytes(payload)
         child = subprocess.Popen([str(python), '-I', str(path), '--serve', origin], stdin=subprocess.PIPE, cwd=folder)
         try:

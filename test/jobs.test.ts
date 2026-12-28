@@ -653,7 +653,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
 
     const categories=(await expect(await call('/browse/categories',{provider:'JoysPorn'}),200)).page;
     assert.equal(categories.category,'__categories__');
-    assert.equal((await expect(await call('/worker/work-state',undefined,browseToken),200)).browserRequired,false);
+    assert.equal((await expect(await call('/worker/work-state',undefined,browseToken),200)).browserRequired,true);
     const categoryTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
     assert.equal(categoryTask.id,categories.id);assert.equal(categoryTask.provider,'JoysPorn');
     await expect(await call('/worker/browse/'+categories.id+'/result',{claimToken:categoryTask.claimToken,items:[],categories:[
@@ -716,6 +716,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
       await db.prepare('DELETE FROM source_pages WHERE id=?').bind(oldTask).run();
     }
     const hqCategories=(await expect(await call('/browse/categories',{provider:'HQPorner'}),200)).page;
+    assert.equal((await expect(await call('/worker/work-state',undefined,browseToken),200)).browserRequired,true,'HQ browsing must provision the Chrome fallback.');
     const hqCategoryTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
     assert.equal(hqCategoryTask.id,hqCategories.id);
     await expect(await call('/worker/browse/'+hqCategories.id+'/result',{claimToken:hqCategoryTask.claimToken,items:[],categories:[

@@ -1,4 +1,5 @@
 import {transferDeletionRoutes} from './transfer-deletions';
+import {verificationRoutes,verificationWorkerRoutes} from './browser-verification';
 import {watcherConfigurationRoutes,watcherMutation} from './watcher-configurations';
 import {metadataMappingRoutes,metadataMappingSnapshot} from './metadata-mappings';
 import {metadataJobMappingRoutes} from './metadata-job-mapping';
@@ -84,6 +85,7 @@ app.route('/api/server-workers',serverWorkerRoutes);
 app.route('/api/server-workers',localAdmin);
 app.route('/api/worker/local',localConnect);
 app.route('/api',browseRoutes);
+app.route('/api',verificationRoutes);
 app.route('/api',transferConfigurationRoutes);
 app.route('/api',browseRuntimeRoutes);
 app.route('/api',panelGroupRoutes);
@@ -245,11 +247,13 @@ app.use('/api/worker/*',async(c,next)=>{
   if(!account) throw new HTTPException(401,{message:'The worker credential expired or was revoked.'});
   c.set('account',account.id);c.set('workerRun',account.run_id);c.set('workerPurpose',account.purpose);c.set('credential',hash);
   const browse=c.req.path.startsWith('/api/worker/browse/');
-  if(browse&&account.purpose!=='browse'||!browse&&account.purpose==='browse'&&!['/api/worker/work-state','/api/worker/retire'].includes(c.req.path))
+  const verification=c.req.path.startsWith('/api/worker/verification/');
+  if(browse&&account.purpose!=='browse'||!browse&&!verification&&account.purpose==='browse'&&!['/api/worker/work-state','/api/worker/retire'].includes(c.req.path))
     throw new HTTPException(403,{message:'This runner is assigned to a different kind of work.'});
   // Drain the old execution backend. Existing checkpoints and results
   // remain valid, while all new claims go to the selected backend.
   if(!account.selected){
+    if(c.req.path==='/api/worker/verification/open')throw new HTTPException(409,{message:'This worker is draining.'});
     switch(c.req.path){
       case '/api/worker/work-state':return c.json({hasWork:false,purpose:account.purpose,idleUntil:now()});
       case '/api/worker/browse/claim':return c.json({task:null,idleUntil:now()});
@@ -262,11 +266,12 @@ app.use('/api/worker/*',async(c,next)=>{
 });
 app.route('/api/worker',workerTasks);
 app.route('/api/worker',browseWorkerRoutes);
+app.route('/api/worker',verificationWorkerRoutes);
 app.get('/api/worker/work-state',async c=>{
   if(c.get('workerPurpose')==='browse'){
     const ready=await c.env.DB.prepare(`SELECT active_until AS "idleUntil",${isHosted(c.get('account'))?admittedServerBrowseSql:admittedBrowseRunSql} AS admitted,active_until>? OR EXISTS(
       SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?)) AS "hasWork",
-      EXISTS(SELECT 1 FROM source_pages WHERE (provider='JOSPorn' OR provider IN ('JoysPorn','RexPorn') AND category='__quality__') AND attempts<3
+      EXISTS(SELECT 1 FROM source_pages WHERE attempts<3
         AND (status='queued' OR status='running' AND lease_until<?)) AS "browserRequired"
       FROM browse_runtime WHERE id=1`)
       .bind(c.get('account'),c.get('workerRun'),isHosted(c.get('account'))?c.get('credential'):desiredWorkerVersion(c.env),now(),now(),now()).first<{admitted:boolean;idleUntil:number;hasWork:boolean;browserRequired:boolean}>();
@@ -287,7 +292,7 @@ app.get('/api/worker/work-state',async c=>{
       WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
       AND t.next_retry_at<=? AND ${sourceMetadataCompatibleSql(c.req.header(sourceProtocolHeader))} AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))}) OR
     EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND ${sourceScanCompatibleSql(c.req.header(sourceProtocolHeader))} AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready,
-    EXISTS(SELECT 1 FROM jobs WHERE ${workerTransferDue} AND ${sourceTransferCompatibleSql(c.req.header(sourceProtocolHeader))} AND source_url ~ '^https://(joysporn\\.com|www\\.joysporn\\.com|rexporn\\.pro|www\\.rexporn\\.pro)/'
+    EXISTS(SELECT 1 FROM jobs WHERE ${workerTransferDue} AND ${sourceTransferCompatibleSql(c.req.header(sourceProtocolHeader))} AND source_url ~ '^https://((www\\.|m\\.){0,1}hqporner\\.com|(www\\.){0,1}josporn\\.club|(www\\.){0,1}joysporn\\.com|(www\\.){0,1}rexporn\\.pro|www\\.fullporn\\.to)/'
       AND ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?))
       AND attempts<max_attempts) AS "browserRequired"`)
     .bind(now(),now()+90,now(),now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now()),now(),now(),now(),now()+90,now()).first<{ready:boolean;browserRequired:boolean}>();

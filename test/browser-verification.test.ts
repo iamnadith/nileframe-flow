@@ -1,0 +1,135 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile,readdir} from 'node:fs/promises';
+import {connect,database} from '../src/server/database';
+import {app} from '../src/server/index';
+import {digest,now} from '../src/server/security';
+import type {Env} from '../src/server/types';
+import {createServer} from 'node:http';
+import {spawn} from 'node:child_process';
+import {setTimeout as delay} from 'node:timers/promises';
+
+test('remote verification is authenticated, isolated, bounded and clears browser images',async t=>{
+  assert.ok(process.env.TEST_DATABASE_URL);
+  const url=new URL(process.env.TEST_DATABASE_URL),admin=connect(url.href),schema='verify_'+crypto.randomUUID().replaceAll('-','');
+  await admin`CREATE SCHEMA ${admin(schema)}`;url.searchParams.set('search_path',schema);
+  const db=database(url.href),migrations=connect(url.href);
+  t.after(async()=>{await db.close();await migrations.end();await admin`DROP SCHEMA ${admin(schema)} CASCADE`;await admin.end();});
+  await migrations`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
+  for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort())await migrations.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
+  const env={DB:db,ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test'} as Env;
+  const session='s'.repeat(43),browser='b'.repeat(43),other='o'.repeat(43),transfer='t'.repeat(43);
+  await db.prepare('INSERT INTO sessions(hash,expires_at) VALUES(?,?)').bind(await digest(session),now()+1000).run();
+  await db.prepare("INSERT INTO accounts(id,login,token,enabled,state,updated_at) VALUES('flow:server','Server','',1,'ready',?)").bind(now()).run();
+  for(const [token,run,purpose] of [[browser,'browser-run','browse'],[other,'other-run','browse'],[transfer,'transfer-run','transfer']])await db.prepare("INSERT INTO worker_credentials(hash,account_id,run_id,purpose,expires_at,last_seen) VALUES(?,'flow:server',?,?,?,?)").bind(await digest(token),run,purpose,now()+1000,now()).run();
+  const call=(path:string,data?:unknown,token?:string,signed=false,origin=env.PUBLIC_ORIGIN)=>app.request('/api'+path,{method:data?'POST':'GET',headers:{...(signed?{cookie:'__Host-nileframe-flow='+session}:{}),...(token?{authorization:'Bearer '+token}:{}),...(data?{'content-type':'application/json',origin}:{})},body:data?JSON.stringify(data):undefined},env);
+  const body=async(response:Response,status=200)=>{const value=await response.json();assert.equal(response.status,status,JSON.stringify(value));return value;};
+  const pageId=crypto.randomUUID(),claim='c'.repeat(43);
+  await db.prepare("INSERT INTO source_pages(id,cache_key,provider,category,page_number,status,account_id,run_id,claim_hash,lease_until,created_at,updated_at) VALUES(?,?,'HQPorner','feed:latest',1,'running','flow:server','browser-run',?,?,?,?)")
+    .bind(pageId,crypto.randomUUID(),await digest(claim),now()+60,now(),now()).run();
+  await t.test('browser heartbeats extend only the exact live claim and verification tables have RLS',async()=>{
+    const secure=await db.prepare("SELECT bool_and(relrowsecurity) AS enabled FROM pg_class WHERE oid IN ('browser_verifications'::regclass,'browser_verification_inputs'::regclass)").first('enabled');assert.equal(secure,true);
+    await body(await call('/worker/browse/'+pageId+'/heartbeat',{claimToken:claim},other),409);
+    await body(await call('/worker/browse/'+pageId+'/heartbeat',{claimToken:'x'.repeat(43)},browser),409);
+    await body(await call('/worker/browse/'+pageId+'/heartbeat',{claimToken:claim},browser));
+    assert.ok(Number(await db.prepare('SELECT lease_until FROM source_pages WHERE id=?').bind(pageId).first('lease_until'))>=now()+175);
+    await db.prepare('UPDATE source_pages SET lease_until=? WHERE id=?').bind(now()-1,pageId).run();
+    await body(await call('/worker/browse/'+pageId+'/heartbeat',{claimToken:claim},browser),409);
+    await db.prepare('UPDATE source_pages SET lease_until=? WHERE id=?').bind(now()+60,pageId).run();
+  });
+  await t.test('operator session and same-origin mutations are required',async()=>{
+    await body(await call('/verification'),401);
+    await body(await call('/verification',undefined,browser),401);
+    await body(await call('/verification/'+crypto.randomUUID()+'/cancel',{},undefined,true,'https://untrusted.example'),403);
+  });
+  const opened=await body(await call('/worker/verification/open',{provider:'JoysPorn'},browser));
+  const frame={image:'/9j/2Q==',width:1280,height:720,ack:0};
+  await t.test('browse and transfer workers can open their own viewer; frames never appear in the list',async()=>{
+    const second=await body(await call('/worker/verification/open',{provider:'RexPorn'},transfer));
+    assert.notEqual(second.id,opened.id);
+    await body(await call('/worker/verification/'+opened.id+'/frame',frame,other)).then(value=>assert.equal(value.active,false));
+    const pushed=await body(await call('/worker/verification/'+opened.id+'/frame',frame,browser));assert.equal(pushed.active,true);
+    const list=await body(await call('/verification',undefined,undefined,true));assert.equal(list.sessions.length,2);assert.equal(list.sessions[0].frame,undefined);
+  });
+  await t.test('only recent viewed frames accept bounded operator input and the owning worker receives it',async()=>{
+    await body(await call('/verification/'+opened.id+'/input',{kind:'click',frameVersion:1,x:10,y:10},undefined,true),409);
+    const view=await body(await call('/verification/'+opened.id,undefined,undefined,true));assert.equal(view.session.frame,frame.image);
+    await body(await call('/verification/'+opened.id+'/input',{kind:'click',frameVersion:1,x:1280,y:10},undefined,true),409);
+    await body(await call('/verification/'+opened.id+'/input',{kind:'key',frameVersion:1,key:'Control+L'},undefined,true),400);
+    await body(await call('/verification/'+opened.id+'/input',{kind:'click',frameVersion:1,x:10,y:10},undefined,true));
+    const pushed=await body(await call('/worker/verification/'+opened.id+'/frame',frame,browser));assert.equal(pushed.inputs.length,1);assert.equal(pushed.inputs[0].x,10);
+    const ack=Number(pushed.inputs[0].id);
+    const drained=await body(await call('/worker/verification/'+opened.id+'/frame',{...frame,ack},browser));assert.equal(drained.inputs.length,0);
+    for(let n=0;n<3;n++)await body(await call('/worker/verification/'+opened.id+'/frame',{...frame,ack},browser));
+    await body(await call('/verification/'+opened.id+'/input',{kind:'click',frameVersion:1,x:10,y:10},undefined,true),409);
+  });
+  await t.test('completion is owner-fenced and deletes the image',async()=>{
+    await body(await call('/worker/verification/'+opened.id+'/close',{completed:true},other));
+    assert.equal(await db.prepare('SELECT state FROM browser_verifications WHERE id=?').bind(opened.id).first('state'),'waiting');
+    await body(await call('/worker/verification/'+opened.id+'/close',{completed:true},browser));
+    const view=await body(await call('/verification/'+opened.id,undefined,undefined,true));assert.equal(view.session,null);assert.equal(view.state,'completed');
+    assert.equal(await db.prepare('SELECT frame FROM browser_verifications WHERE id=?').bind(opened.id).first('frame'),null);
+  });
+  await t.test('cancelled and expired requests clear images and stop accepting frames',async()=>{
+    const pending=await body(await call('/worker/verification/open',{provider:'FullPorn'},browser));
+    await body(await call('/worker/verification/'+pending.id+'/frame',frame,browser));
+    await body(await call('/verification/'+pending.id+'/cancel',{},undefined,true));
+    assert.equal((await body(await call('/worker/verification/'+pending.id+'/frame',frame,browser))).active,false);
+    assert.equal((await body(await call('/verification/'+pending.id,undefined,undefined,true))).state,'cancelled');
+    await db.prepare("UPDATE browser_verifications SET state='waiting',expires_at=?,frame=? WHERE id=?").bind(now()-1,frame.image,pending.id).run();
+    await body(await call('/verification',undefined,undefined,true));
+    assert.equal(await db.prepare('SELECT frame FROM browser_verifications WHERE id=?').bind(pending.id).first('frame'),null);
+    assert.equal((await body(await call('/verification/'+pending.id,undefined,undefined,true))).state,'expired');
+  });
+  await t.test('a real worker browser resumes after operator input through the API', {skip:!process.env.FLOW_VERIFICATION_TEST_PYTHON},async()=>{
+    const server=createServer(async(req,res)=>{
+      if(req.url==='/fixture'){
+        res.setHeader('Content-Type','text/html');
+        res.end(`<title>Just a moment...</title><script>addEventListener('message',e=>{if(e.data==='fixture-ready'){document.title='Fixture ready';document.body.innerHTML='<h1>Fixture ready</h1>';}})</script><iframe sandbox="allow-scripts" src="/fixture/control" style="position:absolute;left:0;top:0;width:640px;height:360px;border:0"></iframe>`);return;
+      }
+      if(req.url==='/fixture/control'){
+        res.setHeader('Content-Type','text/html');
+        res.end(`<button style="position:absolute;left:20px;top:20px;width:160px;height:60px" onclick="parent.postMessage('fixture-ready','*')">Finish local test</button>`);return;
+      }
+      const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(chunk);
+      const response=await app.request(env.PUBLIC_ORIGIN+req.url,{method:req.method,headers:req.headers as Record<string,string>,body:chunks.length?Buffer.concat(chunks):undefined},env);
+      res.writeHead(response.status,Object.fromEntries(response.headers));res.end(await response.text());
+    });
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const port=(server.address() as {port:number}).port;
+    const script=`import sys,json,importlib.util,time
+from playwright.sync_api import sync_playwright
+config=json.load(sys.stdin)
+s=importlib.util.spec_from_file_location('w','workers/flow-worker.py');w=importlib.util.module_from_spec(s);s.loader.exec_module(w)
+with sync_playwright() as p:
+ b=p.chromium.launch(channel='chrome',headless=True)
+ try:
+  page=b.new_page(viewport={'width':640,'height':360})
+  page.goto(config['origin']+'/fixture',wait_until='domcontentloaded',timeout=10000)
+  worker=w.Worker(config['origin'],config['token'],'.runtime',allow_loopback=True,max_seconds=90)
+  w._VERIFICATION.worker=worker
+  result=w._manual_source_verification(page,'LocalFixture','h1',deadline=time.monotonic()+60)
+  print(json.dumps({'completed':result,'title':page.title()}),flush=True)
+ finally:b.close()
+`;
+    const child=spawn(process.env.FLOW_VERIFICATION_TEST_PYTHON!,['-c',script],{cwd:process.cwd(),env:process.env,windowsHide:true,stdio:['pipe','pipe','pipe']});
+    let output='',errors='';child.stdout.on('data',data=>output+=data);child.stderr.on('data',data=>errors+=data);
+    const finished=new Promise<number|null>((resolve,reject)=>{child.once('error',reject);child.once('close',resolve);});
+    child.stdin.end(JSON.stringify({origin:'http://127.0.0.1:'+port,token:browser}));
+    try{
+      let active:ActiveFixture|undefined;
+      for(let attempt=0;attempt<300&&!active;attempt++){
+        const list=await body(await call('/verification',undefined,undefined,true));
+        const pending=list.sessions.find((item:{provider:string})=>item.provider==='LocalFixture');
+        if(pending){const image=await body(await call('/verification/'+pending.id,undefined,undefined,true));if(image.session?.frame)active=image.session;}
+        if(!active)await delay(150);
+      }
+      assert.ok(active,'The actual worker must publish a browser frame. '+errors+output);
+      await body(await call('/verification/'+active.id+'/input',{kind:'click',frameVersion:active.frame_version,x:60,y:45},undefined,true));
+      const code=await Promise.race([finished,delay(15000).then(()=>{throw Error('The worker did not resume.');})]);
+      assert.equal(code,0,errors);assert.match(output,/"completed": true/);assert.match(output,/Fixture ready/);
+      assert.equal(await db.prepare('SELECT frame FROM browser_verifications WHERE id=?').bind(active.id).first('frame'),null);
+    }finally{if(child.exitCode===null)child.kill();await new Promise<void>(resolve=>server.close(()=>resolve()));}
+  });
+});
+type ActiveFixture={id:string;frame_version:number};

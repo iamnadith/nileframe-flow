@@ -17,6 +17,7 @@ import {Skeleton} from './ui/skeleton';
 import {Blank,Status,TransferTable,TraceView,size} from './transfer-table';
 import {ConnectionsView,MetadataView,SettingsView,WorkersView} from './flow-views';
 import {SiteBrowser} from './site-browser';
+import {BrowserVerification} from './browser-verification';
 import {TransfersView} from './transfer-configurations';
 import {WatcherConfigurationsView} from './watcher-configurations';
 import {MetadataLibrary} from './metadata-library';
@@ -112,7 +113,7 @@ function Workspace(){
     <SidebarInset className="min-w-0">
       <header className="flow-topbar sticky top-0 flex h-13 shrink-0 items-center justify-between gap-3 border-b bg-background/95 px-4 backdrop-blur-sm md:px-6">
         <div className="flex min-w-0 items-center gap-2"><SidebarTrigger/><Separator orientation="vertical" className="mx-1 h-4"/><span className="hidden text-xs text-muted-foreground sm:inline">Workspace</span><ChevronRight className="hidden size-3 text-muted-foreground sm:block"/><span className="truncate text-xs font-medium">{current.label}</span></div>
-        <div className="flex shrink-0 items-center gap-1.5"><span className="mr-2 hidden items-center gap-1.5 text-[11px] text-muted-foreground sm:flex"><RefreshCw className="size-3"/>{issues.length?'Updates delayed':'Auto refresh'}</span><Button variant="ghost" size="icon-sm" aria-label="Refresh workspace" onClick={refresh}><RefreshCw/></Button><Button variant="ghost" size="icon-sm" aria-label={dark?'Use light theme':'Use dark theme'} onClick={()=>{try{localStorage.setItem('flow-theme',dark?'light':'dark');window.dispatchEvent(new Event('flow-theme'));}catch{toast.error('Your browser could not save the theme preference.');}}}>{dark?<Sun/>:<Moon/>}</Button></div>
+        <div className="flex shrink-0 items-center gap-1.5"><BrowserVerification/><span className="mr-2 hidden items-center gap-1.5 text-[11px] text-muted-foreground sm:flex"><RefreshCw className="size-3"/>{issues.length?'Updates delayed':'Auto refresh'}</span><Button variant="ghost" size="icon-sm" aria-label="Refresh workspace" onClick={refresh}><RefreshCw/></Button><Button variant="ghost" size="icon-sm" aria-label={dark?'Use light theme':'Use dark theme'} onClick={()=>{try{localStorage.setItem('flow-theme',dark?'light':'dark');window.dispatchEvent(new Event('flow-theme'));}catch{toast.error('Your browser could not save the theme preference.');}}}>{dark?<Sun/>:<Moon/>}</Button></div>
       </header>
       <main id="main-content" className="mx-auto flex w-full max-w-[1700px] flex-1 flex-col gap-5 p-4 md:p-6 lg:p-7">
         <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-col gap-1"><h1 className="text-xl font-semibold tracking-tight">{current.label}</h1><p className="text-xs leading-relaxed text-muted-foreground">{descriptions[view]}</p></div>{view!=='transfers'&&<Button variant="outline" onClick={()=>navigate('transfers')}>Open transfers</Button>}</div>

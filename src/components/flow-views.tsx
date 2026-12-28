@@ -290,13 +290,13 @@ export function WorkersView({onChange}:{onChange:()=>void}){
   const external=settings?.mode==='github'||settings?.mode==='mixed'||settings?.mode==='local-only';
   const gitEnabled=settings?.mode==='github'||settings?.mode==='mixed';
   const localEnabled=settings?.mode==='local-only'||settings?.mode==='mixed';
-  const [pair,setPair]=useState<{command:string;launcher:string;expires:number;id:string}|null>(null);
+  const [pair,setPair]=useState<{command:string;windowsCommand:string;launcher:string;expires:number;id:string}|null>(null);
   const [windows,setWindows]=useState(true);
-  const command=pair?(windows?'py -3.12 ':'python3.12 ')+pair.command:'';
+  const command=pair?(windows?pair.windowsCommand:'python3.12 '+pair.command):'';
   async function configure(path:string,body:unknown){
     setPending('execution');setNotice('');
     try{
-      const result=await api<{command:string;launcher:string;expires:number;id:string}>('/server-workers'+path,body);
+      const result=await api<{command:string;windowsCommand:string;launcher:string;expires:number;id:string}>('/server-workers'+path,body);
       setPair(path==='/pair'?result:null);
       execution.refresh();refresh();onChange();
     }catch(e){setNotice(e instanceof Error?e.message:'Could not update workers.');}
@@ -406,7 +406,7 @@ export function WorkersView({onChange}:{onChange:()=>void}){
                 }}>Download Windows launcher</Button>
                 <p className="text-xs text-muted-foreground">Save in a private folder on a drive with space and double-click. Setup uses Windows Package Manager if needed. Runtime and temporary files stay beside the launcher. Delete the private launcher after pairing.</p>
               </div>}
-              <p className="text-xs font-medium">Manual command for Python 3.12 and Chrome</p>
+              <p className="text-xs font-medium">{windows?'PowerShell setup command':'Manual command for Python 3.12 and Chrome'}</p>
               <textarea readOnly rows={4} aria-label="One-time command" className="w-full resize-y rounded bg-muted p-2 font-mono text-xs" onFocus={e=>e.target.select()} value={command}/>
               <p className="text-xs text-muted-foreground">Private one-time command. Expires at {new Date(pair.expires*1000).toLocaleTimeString()}. Keep the terminal open. Do not share the launcher or command.</p>
               <Button size="sm" variant="ghost" disabled={busy} onClick={()=>configure('/disconnect',{id:pair.id})}>Revoke command</Button>

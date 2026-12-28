@@ -37,12 +37,13 @@ class MetadataCapabilities(unittest.TestCase):
             for path in ['/work-state','/claim','/metadata/claim','/metadata/id/result']:
                 with patch.object(runner,'json_request',return_value={}) as request:
                     worker.api(path)
-                    self.assertEqual(request.call_args.kwargs['headers'],{'X-Flow-Metadata-Scopes':'jav321,saved-text,avdanyu,release-cohort'})
+                    self.assertEqual(request.call_args.kwargs['headers'],{'X-Flow-Metadata-Scopes':'jav321,saved-text,avdanyu,release-cohort,source-page','X-Flow-Source-Protocol':'3'})
                     self.assertEqual(request.call_args.kwargs['expected_origin'],'https://flow.example.test')
             job={'generation':1}
             with patch.object(worker,'destination',return_value={'url':'https://panel.example.test','token':'secret','installationId':'fixture'}),patch.object(runner,'json_request',return_value={}) as request:
                 worker.panel(job,'uploads/test')
                 self.assertNotIn('X-Flow-Metadata-Scopes',request.call_args.args[4])
+                self.assertNotIn('X-Flow-Source-Protocol',request.call_args.args[4])
     def test_strict_translation_rejections_have_safe_exact_reasons(self):
         protected=[{'name':'Verified Name','originalNames':['山田'],'aliases':[],'englishAvailable':True}]
         for text,expected in [('', 'empty'),('日本語','non_English'),('Name changed.','placeholder_mismatch')]:

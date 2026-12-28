@@ -1,0 +1,71 @@
+"""Local setup repairs and direct-file bootstrap, without installing packages."""
+import base64
+from pathlib import Path
+import subprocess
+import tempfile
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+SOURCE = Path(__file__).with_name('local-hosted.py')
+
+
+def bootstrap():
+    module = ModuleType('local_hosted_test')
+    module.__file__ = str(SOURCE)
+    code = SOURCE.read_text().replace('__FLOW_WORKER__', base64.b64encode(b'# worker fixture').decode())
+    exec(compile(code, str(SOURCE), 'exec'), module.__dict__)
+    return module
+
+
+class LocalSetup(unittest.TestCase):
+    def test_repairs_missing_stale_and_damaged_environments_then_reuses_healthy_one(self):
+        module = bootstrap()
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            def create(root, **_):
+                binary = root / ('Scripts/python.exe' if module.os.name == 'nt' else 'bin/python')
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.touch()
+            with patch.object(module.venv, 'create', side_effect=create) as created, patch.object(module.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run:
+                binary = module.prepare_runtime(home)
+                self.assertTrue(binary.is_file())
+                self.assertEqual(created.call_count, 1)
+                module.prepare_runtime(home)
+                self.assertEqual(created.call_count, 1)
+                marker = home / 'runtime-v1/installed'
+                marker.write_text('old dependencies')
+                module.prepare_runtime(home)
+                self.assertEqual(created.call_count, 2)
+                run.side_effect = [SimpleNamespace(returncode=1), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0)]
+                module.prepare_runtime(home)
+                self.assertEqual(created.call_count, 3)
+                self.assertEqual(marker.read_text(), module.RUNTIME_VERSION)
+
+    def test_failed_install_does_not_mark_environment_ready(self):
+        module = bootstrap()
+        with tempfile.TemporaryDirectory() as folder, patch.object(module.venv, 'create'), patch.object(module.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, ['pip'])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                module.prepare_runtime(Path(folder))
+            self.assertFalse((Path(folder) / 'runtime-v1/installed').exists())
+
+    def test_downloaded_file_does_not_depend_on_loader_global_s_and_keeps_key_off_child_arguments(self):
+        module = bootstrap()
+        with tempfile.TemporaryDirectory() as folder, patch.dict(module.os.environ, {'FLOW_LOCAL_HOME': folder}), patch.object(module.tempfile, 'tempdir', None), patch.object(module, 'prepare_runtime', return_value=Path('python')), patch.object(module.subprocess, 'Popen') as launch:
+            child = launch.return_value
+            child.returncode = 0
+            def communicate(key):
+                self.assertEqual(key, b'private-pairing-key')
+                script = Path(launch.call_args.args[0][2])
+                self.assertEqual(script.read_bytes(), SOURCE.read_bytes())
+                self.assertEqual(script.with_name('flow-worker.py').read_bytes(), b'# worker fixture')
+            child.communicate.side_effect = communicate
+            with self.assertRaises(SystemExit) as result:
+                module.install('https://flow.example.test', 'private-pairing-key')
+            self.assertEqual(result.exception.code, 0)
+            self.assertNotIn('private-pairing-key', launch.call_args.args[0])
+
+
+if __name__ == '__main__':
+    unittest.main()

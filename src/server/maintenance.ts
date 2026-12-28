@@ -23,6 +23,8 @@ export async function maintain(env: Env) {
   await recoverMetadataCastCredits(env,5);
   await reconcileTechnicalTags(env,5);
   await env.DB.batch([
+    env.DB.prepare("UPDATE browser_verifications SET state='expired',frame=NULL WHERE state='waiting' AND (expires_at<=? OR updated_at<?)").bind(now(),now()-45),
+    env.DB.prepare('DELETE FROM browser_verifications WHERE expires_at<?').bind(now()-86400),
     env.DB.prepare('DELETE FROM flow_operations WHERE expires_at<?').bind(now()),
     env.DB.prepare("UPDATE jobs SET status='blocked' WHERE status='failed' AND error='panel_approval_required'"),
     env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN provider_scope IS NULL THEN 'lookup_failed' ELSE 'scoped_lookup_failed' END,claim_hash=NULL,account_id=NULL,lease_until=NULL,next_retry_at=0,
