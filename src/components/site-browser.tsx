@@ -1,5 +1,6 @@
 'use client';
 import {MetadataMappingSelect} from './metadata-mappings';
+import {openBrowserVerification} from './browser-verification';
 
 import {useEffect,useRef,useState,type FormEvent} from 'react';
 import {ArrowDownToLine,ArrowLeft,ArrowRight,ArrowUpRight,CheckCheck,ChevronDown,Clock3,Film,Globe2,Layers3,LoaderCircle,Play,RefreshCw,Search,Workflow,X} from 'lucide-react';
@@ -34,7 +35,7 @@ type SourcePage=Criteria&{id:string;status:'queued'|'running'|'ready'|'failed';i
 export type Quality='highest'|'lowest'|'provider-default'|`${number}`;
 type Selection={pageId:string;videoId:string;url:string;title:string;provider:string;quality?:Quality};
 type QualityCheck={taskId?:string;status:'queued'|'running'|'available'|'unavailable'|'failed';options:string[];checkedAt?:number;error?:string};
-type BrowseRunner={state:'offline'|'queued'|'starting'|'running'|'stalled'|'blocked';idleSeconds:number;lastActivityAt?:number|null;lastSeenAt?:number|null;idleUntil?:number|null;runUrl?:string;canStart:boolean;message?:string};
+type BrowseRunner={state:'offline'|'queued'|'starting'|'running'|'verification'|'stalled'|'blocked';verificationId?:string;idleSeconds:number;lastActivityAt?:number|null;lastSeenAt?:number|null;idleUntil?:number|null;runUrl?:string;canStart:boolean;message?:string};
 const qualities:{value:Quality;label:string}[]=[{value:'highest',label:'Best available'},{value:'2160',label:'2160p'},{value:'1080',label:'1080p'},{value:'720',label:'720p'},{value:'480',label:'480p'},{value:'360',label:'360p'},{value:'lowest',label:'Smallest available'}];
 const qualityName=(value:Quality)=>value==='highest'?'Best available':value==='lowest'?'Smallest available':value==='provider-default'?'Site default':value+'p';
 const selectionLimit=50;
@@ -42,7 +43,7 @@ const detailSites=new Set(['HQPorner','JOSPorn','JoysPorn','RexPorn','FullPorn']
 const listingKey=(value:Criteria)=>JSON.stringify([value.provider,value.category,value.page,value.offset,value.query]);
 const qualityKey=(value:Pick<Selection,'provider'|'url'>)=>JSON.stringify([value.provider,value.url]);
 
-function BrowsingWorker(){
+export function BrowsingWorker(){
   const runner=useResource<BrowseRunner>('/browse/runner',true,10000);
   const [busy,setBusy]=useState(false),[failure,setFailure]=useState('');
   const [submitted,setSubmitted]=useState<{before:BrowseRunner|undefined;value:BrowseRunner}|null>(null);
@@ -66,8 +67,8 @@ function BrowsingWorker(){
   }
   return <section aria-label="Browsing worker" className="flex flex-col gap-3 rounded-md border bg-background px-3 py-3">
     <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-      <div className="flex min-w-0 flex-1 flex-col gap-1.5"><div className="flex flex-wrap items-center gap-2"><Workflow className="size-4 text-muted-foreground"/><span className="text-sm font-medium">Browsing worker</span><Badge variant={state==='running'?'secondary':'outline'} aria-live="polite">{state==='starting'&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}{state==='running'?'Running':state==='starting'?'Starting':state==='offline'?'Offline':state==='queued'?'Queued':state==='stalled'?'Stalled':state==='blocked'?'Blocked':'Checking runner'}</Badge>{status&&<span role="status" className="text-xs text-muted-foreground">{message}</span>}</div><p className="text-xs text-muted-foreground">One worker · stops after 1 hour without browsing. New browsing activity extends the session.</p></div>
-      <div className="flex flex-wrap gap-2">{runUrl&&<Button asChild variant="ghost" size="sm"><a href={runUrl} target="_blank" rel="noopener noreferrer">View runner<ArrowUpRight data-icon="inline-end"/></a></Button>}<Button type="button" variant="outline" size="sm" disabled={busy||!!runner.error||!status?.canStart} onClick={()=>void start()}>{state==='starting'?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<Play data-icon="inline-start"/>}{state==='starting'?'Starting browsing worker':state==='running'?'Browsing worker active':'Start browsing worker'}</Button></div>
+      <div className="flex min-w-0 flex-1 flex-col gap-1.5"><div className="flex flex-wrap items-center gap-2"><Workflow className="size-4 text-muted-foreground"/><span className="text-sm font-medium">Browsing worker</span><Badge variant={state==='running'?'secondary':'outline'} aria-live="polite">{state==='starting'&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}{state==='verification'?'Verification required':state==='running'?'Running':state==='starting'?'Starting':state==='offline'?'Offline':state==='queued'?'Queued':state==='stalled'?'Stalled':state==='blocked'?'Blocked':'Checking runner'}</Badge>{status&&<span role="status" className="text-xs text-muted-foreground">{message}</span>}</div><p className="text-xs text-muted-foreground">One worker · stops after 1 hour without browsing. New browsing activity extends the session.</p></div>
+      <div className="flex flex-wrap gap-2">{status?.verificationId&&<Button type="button" size="sm" onClick={()=>openBrowserVerification(status.verificationId!)}>Verify website</Button>}{runUrl&&<Button asChild variant="ghost" size="sm"><a href={runUrl} target="_blank" rel="noopener noreferrer">View runner<ArrowUpRight data-icon="inline-end"/></a></Button>}<Button type="button" variant="outline" size="sm" disabled={busy||!!runner.error||!status?.canStart} onClick={()=>void start()}>{state==='starting'?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<Play data-icon="inline-start"/>}{state==='verification'?'Waiting for verification':state==='starting'?'Starting browsing worker':state==='running'?'Browsing worker active':'Start browsing worker'}</Button></div>
     </div>
     {(runner.error||failure)&&<Alert variant="destructive"><AlertTitle>Browsing worker unavailable</AlertTitle><AlertDescription><p>{failure||runner.error?.message} Cached videos and your current selection are preserved.</p><Button type="button" variant="outline" size="sm" onClick={()=>{setFailure('');runner.refresh();}}><RefreshCw data-icon="inline-start"/>Retry runner status</Button></AlertDescription></Alert>}
   </section>;

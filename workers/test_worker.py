@@ -2148,6 +2148,19 @@ class CustomSourceAdapterContract(unittest.TestCase):
         self.assertTrue(runner._custom_is_challenge('Just a moment...', '<div>Checking your browser</div>', False))
         self.assertTrue(runner._custom_is_challenge('Loading', '<script>cf-chl-token</script>', False))
 
+    def test_terminal_cloudflare_block_is_not_offered_as_manual_verification(self):
+        from unittest.mock import MagicMock
+        markup='<title>Attention Required!</title><div id="cf-error-details"><h1>Sorry, you have been blocked</h1><p>You are unable to access this site</p></div>'
+        page=MagicMock();page.title.return_value='Attention Required!';page.content.return_value=markup
+        worker=MagicMock()
+        with patch.object(runner._VERIFICATION,'worker',worker,create=True):
+            with self.assertRaisesRegex(ValueError,'no interactive verification') as caught:
+                runner._manual_source_verification(page,'HQPorner','h1')
+        worker.api.assert_not_called();page.screenshot.assert_not_called()
+        self.assertEqual(runner.custom_download_failure(caught.exception),'source_access_blocked')
+        self.assertIn('not a checkbox challenge',runner.source_browse_failure(caught.exception))
+        self.assertFalse(runner._custom_is_challenge('Normal page','<h1>Sorry, you have been blocked</h1>',True))
+
     def test_category_index_passes_actual_url_validation(self):
         self.assertEqual(runner.custom_source_url('FullPorn', 'https://www.fullporn.to/categories/', kind='listing'), 'https://www.fullporn.to/categories/')
         with self.assertRaises(ValueError):

@@ -2,13 +2,17 @@ import {Hono,type Context} from 'hono';
 import {HTTPException} from 'hono/http-exception';
 import {z} from 'zod';
 import {boundedJson,now} from './security';
-import type {ContextEnv} from './types';
+import type {ContextEnv,Env} from './types';
 
 export const verificationRoutes=new Hono<ContextEnv>();
 export const verificationWorkerRoutes=new Hono<ContextEnv>();
 const id=z.uuid();
 const frame=z.object({image:z.string().min(4).max(350000).regex(/^[A-Za-z0-9+/]+={0,2}$/),width:z.number().int().min(1).max(1920),height:z.number().int().min(1).max(1080),ack:z.number().int().min(0).default(0)});
 type Active={id:string;provider:string;width:number;height:number;frame_version:number;state:string;frame:string|null;viewed_at:number};
+export async function pendingBrowserVerification(env:Env,account:string,run:string|null){
+  return env.DB.prepare("SELECT id,provider,updated_at FROM browser_verifications WHERE account_id=? AND run_id IS NOT DISTINCT FROM ? AND state='waiting' AND expires_at>? AND updated_at>? ORDER BY created_at DESC LIMIT 1")
+    .bind(account,run,now(),now()-45).first<{id:string;provider:string;updated_at:number}>();
+}
 async function expire(c:Context<ContextEnv>){
   await c.env.DB.prepare("UPDATE browser_verifications SET state='expired',frame=NULL WHERE state='waiting' AND (expires_at<=? OR updated_at<?)").bind(now(),now()-45).run();
   await c.env.DB.prepare('DELETE FROM browser_verifications WHERE expires_at<?').bind(now()-86400).run();

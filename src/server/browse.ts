@@ -273,9 +273,12 @@ export const browseWorkerRoutes=new Hono<ContextEnv>();
 browseWorkerRoutes.post('/browse/:id/heartbeat',async c=>{
   const {claimToken}=z.object({claimToken:z.string().regex(/^[A-Za-z0-9_-]{43}$/)}).parse(await boundedJson(c.req.raw));
   const stamp=now();
-  const page=await c.env.DB.prepare(`UPDATE source_pages SET lease_until=?,updated_at=? WHERE id=? AND status='running'
-    AND account_id=? AND run_id IS NOT DISTINCT FROM ? AND claim_hash=? AND lease_until>? RETURNING id`)
-    .bind(stamp+180,stamp,c.req.param('id'),c.get('account'),c.get('workerRun'),await digest(claimToken),stamp).first();
+  const page=await c.env.DB.prepare(`WITH owned AS (UPDATE source_pages SET lease_until=?,updated_at=? WHERE id=? AND status='running'
+    AND account_id=? AND run_id IS NOT DISTINCT FROM ? AND claim_hash=? AND lease_until>? RETURNING id),
+    presence AS (UPDATE worker_credentials SET last_seen=? WHERE hash=? AND last_seen<? AND EXISTS(SELECT 1 FROM owned))
+    SELECT id FROM owned`)
+    .bind(stamp+180,stamp,c.req.param('id'),c.get('account'),c.get('workerRun'),await digest(claimToken),stamp,
+      stamp,c.get('credential'),stamp-10).first();
   if(!page)throw new HTTPException(409,{message:'This source request is no longer owned by this worker.'});
   return c.json({ok:true});
 });

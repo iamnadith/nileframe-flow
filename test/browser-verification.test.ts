@@ -5,6 +5,7 @@ import {connect,database} from '../src/server/database';
 import {app} from '../src/server/index';
 import {digest,now} from '../src/server/security';
 import type {Env} from '../src/server/types';
+import {browseRunnerState} from '../src/server/browse-runtime';
 import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -28,10 +29,16 @@ test('remote verification is authenticated, isolated, bounded and clears browser
   await db.prepare("INSERT INTO source_pages(id,cache_key,provider,category,page_number,status,account_id,run_id,claim_hash,lease_until,created_at,updated_at) VALUES(?,?,'HQPorner','feed:latest',1,'running','flow:server','browser-run',?,?,?,?)")
     .bind(pageId,crypto.randomUUID(),await digest(claim),now()+60,now(),now()).run();
   await t.test('browser heartbeats extend only the exact live claim and verification tables have RLS',async()=>{
+    const stale=now()-120;
+    await db.prepare('UPDATE worker_credentials SET last_seen=?').bind(stale).run();
     const secure=await db.prepare("SELECT bool_and(relrowsecurity) AS enabled FROM pg_class WHERE oid IN ('browser_verifications'::regclass,'browser_verification_inputs'::regclass)").first('enabled');assert.equal(secure,true);
     await body(await call('/worker/browse/'+pageId+'/heartbeat',{claimToken:claim},other),409);
     await body(await call('/worker/browse/'+pageId+'/heartbeat',{claimToken:'x'.repeat(43)},browser),409);
+    assert.equal(Number(await db.prepare('SELECT last_seen FROM worker_credentials WHERE hash=?').bind(await digest(browser)).first('last_seen')),stale);
     await body(await call('/worker/browse/'+pageId+'/heartbeat',{claimToken:claim},browser));
+    assert.ok(Number(await db.prepare('SELECT last_seen FROM worker_credentials WHERE hash=?').bind(await digest(browser)).first('last_seen'))>=now()-2);
+    assert.equal(Number(await db.prepare('SELECT last_seen FROM worker_credentials WHERE hash=?').bind(await digest(other)).first('last_seen')),stale);
+    assert.equal((await browseRunnerState(env)).state,'running');
     assert.ok(Number(await db.prepare('SELECT lease_until FROM source_pages WHERE id=?').bind(pageId).first('lease_until'))>=now()+175);
     await db.prepare('UPDATE source_pages SET lease_until=? WHERE id=?').bind(now()-1,pageId).run();
     await body(await call('/worker/browse/'+pageId+'/heartbeat',{claimToken:claim},browser),409);
@@ -43,6 +50,11 @@ test('remote verification is authenticated, isolated, bounded and clears browser
     await body(await call('/verification/'+crypto.randomUUID()+'/cancel',{},undefined,true,'https://untrusted.example'),403);
   });
   const opened=await body(await call('/worker/verification/open',{provider:'JoysPorn'},browser));
+  await t.test('a waiting verification is visible in local browser status',async()=>{
+    const status=await browseRunnerState(env);
+    assert.equal(status.state,'verification');assert.equal(status.verificationId,opened.id);
+    assert.match(status.message,/verify JoysPorn/);assert.equal(status.canStart,false);
+  });
   const frame={image:'/9j/2Q==',width:1280,height:720,ack:0};
   await t.test('browse and transfer workers can open their own viewer; frames never appear in the list',async()=>{
     const second=await body(await call('/worker/verification/open',{provider:'RexPorn'},transfer));

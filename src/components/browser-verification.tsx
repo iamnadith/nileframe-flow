@@ -1,14 +1,22 @@
 'use client';
-import {useState} from 'react';
+import {useEffect,useState} from 'react';
 import {toast} from 'sonner';
 import {api,useResource} from '@/lib/api';
 import {Button} from './ui/button';
 import {Dialog,DialogContent,DialogDescription,DialogHeader,DialogTitle} from './ui/dialog';
 
 type Session={id:string;provider:string;frame:string|null;width:number;height:number;frame_version:number;state:string};
+export function openBrowserVerification(id:string){
+  window.dispatchEvent(new CustomEvent('flow-verify-website',{detail:id}));
+}
 export function BrowserVerification(){
   const sessions=useResource<{sessions:{id:string;provider:string}[]}>('/verification',true,3000);
   const [selected,setSelected]=useState<string|null>(null);
+  useEffect(()=>{
+    const open=(event:Event)=>{const id=(event as CustomEvent<unknown>).detail;if(typeof id==='string')setSelected(id);};
+    window.addEventListener('flow-verify-website',open);
+    return()=>window.removeEventListener('flow-verify-website',open);
+  },[]);
   const view=useResource<{session:Session|null;state?:string}>('/verification/'+(selected??'none'),!!selected,1500);
   const session=view.data?.session;
   async function input(value:Record<string,unknown>){

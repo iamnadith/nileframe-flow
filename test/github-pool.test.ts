@@ -211,6 +211,16 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await db.prepare("INSERT INTO worker_credentials(hash,account_id,expires_at,run_id,purpose,last_seen,last_activity) VALUES('browse-live','1',?,?,'browse',?,?)")
       .bind(now()+600,String(current.id),now(),now()).run();
     const live=await browseRunnerState(env);assert.equal(live.state,'running');assert.match(live.runUrl!,/sample-1\/worker\/actions\/runs\//);
+    const verification=crypto.randomUUID();
+    await db.prepare("UPDATE worker_credentials SET last_seen=? WHERE hash='browse-live'").bind(now()-120).run();
+    await db.prepare("INSERT INTO browser_verifications(id,account_id,run_id,provider,created_at,updated_at,expires_at) VALUES(?,'1',?,'HQPorner',?,?,?)")
+      .bind(verification,String(current.id),now(),now(),now()+300).run();
+    const waiting=await browseRunnerState(env);assert.equal(waiting.state,'verification');assert.equal(waiting.verificationId,verification);
+    assert.equal(waiting.canStart,false);assert.match(waiting.message,/verify HQPorner/);
+    await pool(env,'auto');assert.equal(posts,2);
+    await db.prepare('UPDATE browser_verifications SET updated_at=? WHERE id=?').bind(now()-60,verification).run();
+    assert.notEqual((await browseRunnerState(env)).state,'verification');
+    await db.prepare('DELETE FROM browser_verifications WHERE id=?').bind(verification).run();
     await db.prepare("DELETE FROM worker_credentials WHERE hash='browse-live'").run();
   });
   await t.test('GitHub network failures retain capacity and expose a safe operation-specific error',async()=>{
