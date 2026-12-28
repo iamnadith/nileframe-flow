@@ -6,7 +6,11 @@ import {resolveWorker,assertWorkerEnrollment,synchronize,workerRepositoryNeedsSy
 import {provision,desiredWorkerVersion,workerWorkflow,workerVersion} from '../src/server/github-provisioning';
 import {now,seal} from '../src/server/security';
 import type {Env} from '../src/server/types';
-import type {Account} from '../src/server/github-oauth';
+import {callback,type Account} from '../src/server/github-oauth';
+import {Hono} from 'hono';
+import type {ContextEnv} from '../src/server/types';
+import {digest} from '../src/server/security';
+import {workerSource} from '../src/server/worker-source';
 
 test('worker origin migration follows immutable enrollment without adopting foreign repositories',async t=>{
  assert.ok(process.env.TEST_DATABASE_URL);const url=new URL(process.env.TEST_DATABASE_URL),admin=connect(url.href),schema='origin_'+crypto.randomUUID().replaceAll('-','');
@@ -27,7 +31,8 @@ test('worker origin migration follows immutable enrollment without adopting fore
   if(u.pathname==='/repos/iamnadith/nileframe-flow')return Response.json({id:1504166396,owner:{id:999,login:'upstream'},default_branch:'main',private:false,fork:false});
   if(u.pathname==='/repos/iamnadith/nileframe-flow/compare/main...fixture:main')return Response.json({status:forkBehind?'diverged':'ahead',base_commit:{sha:'upstream-head'},merge_base_commit:{sha:forkBehind?'older':'upstream-head'}});
   if(u.pathname==='/repositories/42')return Response.json({id:repoId,owner:{id:repoOwner,login:'fixture'},full_name:'fixture/renamed',default_branch:branch,private:false,fork:true,source:{id:1504166396}});
-  if(success&&u.pathname.startsWith('/repos/fixture/renamed/contents/')&&!u.pathname.endsWith('/contents/.github/workflows')&&u.searchParams.get('ref')===head&&head==='c'.repeat(40))return Response.json({content:Buffer.from(files[u.pathname.split('/contents/')[1]]).toString('base64')});
+  if(u.pathname==='/repos/fixture/renamed/contents/workers/flow-worker.py')return Response.json({content:Buffer.from(workerSource).toString('base64')});
+  if(success&&u.pathname.startsWith('/repos/fixture/renamed/contents/')&&!u.pathname.endsWith('/contents/.github/workflows')&&u.searchParams.get('ref')===head&&head==='c'.repeat(40)){const content=files[u.pathname.split('/contents/')[1]];return content?Response.json({content:Buffer.from(content).toString('base64')}):new Response(null,{status:404});}
   if(u.pathname==='/repos/fixture/renamed/contents/nileframe-flow-worker.json'){const m=u.searchParams.get('ref')===pin?pinMarker:headMarker;return m?Response.json({content:Buffer.from(JSON.stringify(m)).toString('base64')}):Response.json({},{status:404});}
   if(u.pathname==='/repos/fixture/renamed/contents/.github/workflows')return Response.json(workflowFiles.map(path=>({path,type:'file'})));
   if(u.pathname==='/repos/fixture/renamed/git/ref/heads/main')return Response.json({object:{sha:head}});
@@ -158,6 +163,71 @@ test('worker origin migration follows immutable enrollment without adopting fore
    assert.equal(published.workflow_sha,'');assert.equal(published.worker_version,'');assert.equal(published.capacity_protocol,0);
    assert.equal(await db.prepare("SELECT count(*)::int n FROM worker_workflows WHERE account_id='legacy' AND repository_id='43'").first('n'),1,
     'The old private repository remains tracked until the pool reconciles its runs.');
+  }finally{globalThis.fetch=priorFetch;}
+ });
+
+ for(const mode of ['reuse','create','owner','denied','rate-limited','unauthorized'] as const)await t.test('missing repository recovery: '+mode,async()=>{
+  const id='missing-'+mode,owner=mode==='owner',githubId=180+['reuse','create','owner','denied','rate-limited','unauthorized'].indexOf(mode),login=owner?'iamnadith-owner':'recover-'+mode;
+  const missingId='909'+githubId,replacementId=910000+githubId;
+  await db.prepare(`INSERT INTO accounts(id,login,token,github_id,state,repository,repository_id,visibility,workflow_sha,worker_version,updated_at)
+    VALUES(?,?,?,?,'ready',?,?,'public',?,'old-version',?)`)
+    .bind(id,login,await seal(env,'recovery-access','github:'+id),String(githubId),login+'/deleted',missingId,pin,now()).run();
+  await db.prepare('INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at) VALUES(?,?,?,?,?)').bind(id,missingId,'main',pin,now()).run();
+  const a=(await db.prepare('SELECT * FROM accounts WHERE id=?').bind(id).first<Account>())!;
+  const priorFetch=globalThis.fetch;let scans=0,creates=0;
+  const root={id:1504166396,owner:{id:owner?githubId:999,login},full_name:'iamnadith/nileframe-flow',default_branch:'main',private:false,fork:false};
+  const fork={id:replacementId,owner:{id:githubId,login},full_name:login+'/renamed-project',default_branch:'main',private:false,fork:true,source:{id:root.id}};
+  globalThis.fetch=async(input,init)=>{
+   const u=new URL(String(input));assert.equal(u.origin,'https://api.github.com');
+   if(u.pathname==='/repos/iamnadith/nileframe-flow')return Response.json(root);
+   if(u.pathname==='/repositories/'+missingId)return new Response(null,{status:mode==='denied'?403:mode==='unauthorized'?401:mode==='rate-limited'?429:404});
+   if(u.pathname==='/repos/iamnadith/nileframe-flow/forks'){
+    if(init?.method==='POST'){creates++;assert.equal(JSON.parse(String(init.body)).name,'nileframe-flow');return Response.json(fork);}
+    scans++;return Response.json(mode==='create'?[]:[fork]);
+   }
+   if(u.pathname==='/repos/'+login+'/nileframe-flow')return new Response(null,{status:404});
+   if(u.pathname==='/repositories/'+replacementId)return Response.json(fork);
+   if(u.pathname.includes('/contents/'))return new Response(null,{status:404});
+   throw Error('Unexpected recovery request '+u.pathname);
+  };
+  try{
+   if(['denied','rate-limited','unauthorized'].includes(mode)){
+    await assert.rejects(()=>workerRepositoryNeedsSync(env,a));await assert.rejects(()=>resolveWorker(env,a));
+    assert.equal(scans,0);assert.equal(creates,0);
+   }else{
+    assert.equal(await workerRepositoryNeedsSync(env,a),true);
+    if(owner){assert.equal((await resolveWorker(env,a)).id,root.id);assert.equal(scans,0);return;}
+    let published:Account|undefined;
+    await synchronize(env,a,async(_env,account)=>{published=account;});
+    assert.ok(published);assert.equal(published.repository_id,String(replacementId));
+    assert.equal(published.workflow_sha,'');assert.equal(published.worker_version,'');
+    assert.equal(scans,owner?0:1);assert.equal(creates,mode==='create'?1:0);
+   }
+   assert.equal(await db.prepare('SELECT count(*)::int n FROM worker_workflows WHERE account_id=? AND repository_id=?').bind(id,missingId).first('n'),1);
+  }finally{globalThis.fetch=priorFetch;}
+ });
+
+ await t.test('removed account reconnect clears its active repository pin but retains historical provenance',async()=>{
+  const id='reconnect-reset',session='reconnect-session',state='reconnect-state';
+  await db.prepare(`INSERT INTO accounts(id,login,github_id,token,state,repository,repository_id,workflow_sha,worker_version,capacity_protocol,capacity_checked_at,updated_at)
+    VALUES(?,'reconnected-user','88','','removed','reconnected-user/deleted','808',?,'obsolete',1,?,?)`).bind(id,pin,now(),now()).run();
+  await db.prepare('INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at) VALUES(?,?,?,?,?)').bind(id,'808','main',pin,now()).run();
+  await db.prepare('INSERT INTO github_states VALUES(?,?,?,?)').bind(await digest(state),session,'verifier',now()+600).run();
+  const app=new Hono<ContextEnv>();let selected:Account|undefined;
+  app.get('/callback',c=>{c.set('session',session);return callback(c,async(_env,account)=>{selected=account;});});
+  const priorFetch=globalThis.fetch;
+  globalThis.fetch=async input=>{
+   const u=new URL(String(input));
+   if(u.href==='https://github.com/login/oauth/access_token')return Response.json({access_token:'fixture-reset-token',scope:'repo,workflow'});
+   assert.equal(u.href,'https://api.github.com/user');return Response.json({id:88,login:'reconnected-user'},{headers:{'x-oauth-scopes':'repo,workflow'}});
+  };
+  try{
+   const response=await app.request('/callback?code=fixture&state='+state,{}, {...env,GITHUB_CLIENT_ID:'fixture',GITHUB_CLIENT_SECRET:'fixture'});
+   assert.equal(response.status,302);assert.match(response.headers.get('location')!,/github=connected/);
+   assert.ok(selected);assert.equal(selected.repository_id,null);assert.equal(selected.repository,null);
+   assert.equal(selected.workflow_sha,'');assert.equal(selected.worker_version,'');assert.equal(selected.capacity_protocol,0);
+   assert.equal(selected.state,'connected');
+   assert.equal(await db.prepare('SELECT count(*)::int n FROM worker_workflows WHERE account_id=?').bind(id).first('n'),1);
   }finally{globalThis.fetch=priorFetch;}
  });
 

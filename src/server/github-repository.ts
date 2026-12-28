@@ -47,8 +47,13 @@ export async function resolveWorker(env:Env,a:Account){
   let repo:GitHubRepository|null|undefined;
   if(a.repository_id){
     // This route follows the numeric identity even after a rename.
-    repo=await github<GitHubRepository>(env,a,'/repositories/'+a.repository_id);
-    if(owner&&String(repo.id)!==sourceId){
+    repo=await github<GitHubRepository>(env,a,'/repositories/'+a.repository_id,'GET',undefined,true);
+    if(!repo){
+      // A deleted/inaccessible pin is not a provisioning target. Rediscover by
+      // source-network identity; retain historical dispatches and their IDs.
+      repo=owner?root:await findOrCreateFork(env,a);
+      validate({...a,repository_id:null},repo,!owner);
+    }else if(owner&&String(repo.id)!==sourceId){
       // Verify legacy worker ownership before moving to the canonical source.
       validate(a,repo,a.visibility==='public');
       await assertWorkerEnrollment(env,a,undefined,repo);
@@ -99,7 +104,8 @@ async function sourceRepository(env:Env,a:Account){
 
 export async function workerRepositoryNeedsSync(env:Env,a:Account){
   if(!a.repository_id||a.repository_id===sourceId)return false;
-  const repo=await github<GitHubRepository>(env,a,'/repositories/'+a.repository_id);
+  const repo=await github<GitHubRepository>(env,a,'/repositories/'+a.repository_id,'GET',undefined,true);
+  if(!repo)return true;
   const root=await sourceRepository(env,a);
   if(!repo.fork){
     validate(a,repo,false);

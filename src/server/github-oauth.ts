@@ -169,6 +169,13 @@ export async function callback(c:Ctx,provision:(env:Env,account:Account)=>Promis
   const account=await c.env.DB.prepare(`INSERT INTO accounts(id,login,github_id,token,updated_at) VALUES(?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET login=excluded.login,github_id=excluded.github_id,token=excluded.token,
     token_refresh_key=NULL,token_refresh_until=NULL,sync_key=NULL,sync_until=NULL,
+    repository=CASE WHEN accounts.state='removed' THEN NULL ELSE accounts.repository END,
+    repository_id=CASE WHEN accounts.state='removed' THEN NULL ELSE accounts.repository_id END,
+    workflow_sha=CASE WHEN accounts.state='removed' THEN '' ELSE accounts.workflow_sha END,
+    worker_version=CASE WHEN accounts.state='removed' THEN '' ELSE accounts.worker_version END,
+    capacity_protocol=CASE WHEN accounts.state='removed' THEN 0 ELSE accounts.capacity_protocol END,
+    capacity_checked_at=CASE WHEN accounts.state='removed' THEN NULL ELSE accounts.capacity_checked_at END,
+    last_error=CASE WHEN accounts.state='removed' THEN NULL ELSE accounts.last_error END,
     enabled=CASE WHEN accounts.state IN ('reconnect','removed') THEN 1 ELSE accounts.enabled END,
     state=CASE WHEN accounts.state='removed' THEN 'connected' ELSE accounts.state END,updated_at=excluded.updated_at
     WHERE accounts.github_id IS NULL OR accounts.github_id=excluded.github_id RETURNING *`)

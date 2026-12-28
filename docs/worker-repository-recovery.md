@@ -1,0 +1,9 @@
+# Worker repository removal and reconnection
+
+2026-12-28 hotfix, scoped independently of the ongoing source, mapping and watcher work.
+
+Removing an account revokes its Flow credentials and disables its configuration. Historical worker enrollment and dispatch records remain to account for runners whose termination has not been confirmed. Reconnecting that removed account now clears its active repository ID/name, workflow pin, worker version and capacity-verification state before provisioning. It rediscovers a full Flow fork rather than inheriting a deleted worker repository selection.
+
+An already-connected account whose saved numeric repository lookup returns 404 now enters the same source-network discovery path. Existing renamed forks are reused by verified numeric identity and ownership; otherwise Flow creates a full source fork. The source owner uses the source repository. The synchronization precheck also recognizes a missing pin as needing provisioning. A 401, 403 or rate-limit failure does not authorize provisioning or discard historical reservations. GitHub can mask inaccessible repositories as 404, so recovery never treats a 404 as evidence that historical runners have terminated.
+
+Verification used a separate checkout containing only this hotfix and disposable local PostgreSQL. The origin/enrollment/recovery suite passed 20 tests, including removed-account OAuth reconnection, missing-pin reuse/create, source-owner fallback, permission and rate-limit failures, and retained enrollment history. Seventeen source-sync/runner-slot tests passed. Full TypeScript, scoped ESLint and diff whitespace checks passed in that isolated checkout. No production database records or GitHub repositories were deleted by this fix. Live reconnection and hosted transfer verification remain deployment checks.
