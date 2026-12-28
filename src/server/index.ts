@@ -18,6 +18,7 @@ import { appendEvent, checkpoint, checkpointInput, claimJob, controlJob, createJ
 import { githubRoutes, exchangeRunner } from './github';
 import { uploadRoutes } from './uploads';
 import {browseRoutes,browseWorkerRoutes} from './browse';
+import {admittedBrowseRunSql} from './browse-admission';
 import { metadataRoutes, workerTasks } from './tasks';
 import {metadataLibraryRoutes} from './metadata-library';
 import {maintain} from './maintenance';
@@ -241,12 +242,19 @@ app.route('/api/worker',workerTasks);
 app.route('/api/worker',browseWorkerRoutes);
 app.get('/api/worker/work-state',async c=>{
   if(c.get('workerPurpose')==='browse'){
-    const ready=await c.env.DB.prepare(`SELECT active_until AS "idleUntil",active_until>? OR EXISTS(
+    const ready=await c.env.DB.prepare(`SELECT active_until AS "idleUntil",${admittedBrowseRunSql} AS admitted,active_until>? OR EXISTS(
       SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?)) AS "hasWork",
       EXISTS(SELECT 1 FROM source_pages WHERE (provider='JOSPorn' OR provider IN ('JoysPorn','RexPorn') AND category='__quality__') AND attempts<3
         AND (status='queued' OR status='running' AND lease_until<?)) AS "browserRequired"
       FROM browse_runtime WHERE id=1`)
-      .bind(now(),now(),now()).first<{idleUntil:number;hasWork:boolean;browserRequired:boolean}>();
+      .bind(c.get('account'),c.get('workerRun'),desiredWorkerVersion(c.env),now(),now(),now()).first<{admitted:boolean;idleUntil:number;hasWork:boolean;browserRequired:boolean}>();
+    if(!ready?.admitted){
+      // A skipped probe exits before /retire. Reconcile the exact GitHub run
+      // after responding, without closing its reservation prematurely.
+      const run=c.get('workerRun');
+      if(run){c.header('X-Flow-Retired-Account',c.get('account'));c.header('X-Flow-Retired-Run',run);}
+      return c.json({purpose:'browse',hasWork:false,browserRequired:false,idleSeconds:3600,idleUntil:now()});
+    }
     return c.json({...ready,purpose:'browse',idleSeconds:3600});
   }
   // Scheduled transfer probes also wake due metadata retries without a browser.

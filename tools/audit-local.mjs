@@ -164,11 +164,15 @@ if(process.argv.includes('--test-build')){
       await pg.db.query('INSERT INTO settings(id,value,updated_at) VALUES(1,$1,$2)',[await sealFixture({dashboard:'https://hub.example.test',instanceId:randomUUID()},'settings'),time]);
     }
     await pg.db.query("INSERT INTO accounts(id,login,token,repository_id,state,updated_at) VALUES($1,'browse-fixture','fixture-token','fixture-repo','ready',$2)",[accountId,time]);
-    await pg.db.query('INSERT INTO worker_credentials(hash,account_id,expires_at,purpose) VALUES($1,$2,$3,\'browse\')',[hash(token),accountId,time+21600]);
+    await pg.db.query("INSERT INTO worker_credentials(hash,account_id,expires_at,purpose,run_id) VALUES($1,$2,$3,'browse','101')",[hash(token),accountId,time+21600]);
     await pg.db.query("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES($1,'https://hub.example.test','fixture-operator','Fixture connection',$2,$3)",[connectionId,connectionTokens,time+3600]);
     await pg.db.query("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('fixture-panel',$1,'Fixture Media Panel',$2,$3,'admin')",[connectionId,panelOrigin,randomUUID()]);
     const server=processRun('flow',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,NODE_ENV:'production',DATABASE_URL:pg.url,PUBLIC_ORIGIN:flowOrigin,SETUP_KEY:key,ENCRYPTION_KEY:encryptionSecret,ALLOW_LOOPBACK:'true',GITHUB_CLIENT_ID:'',GITHUB_CLIENT_SECRET:'',NILEFRAME_DASHBOARD_URL:''}});
     await waitHttp(flowOrigin+'/api/health',server);
+    const {workerVersion}=await (await fetch(flowOrigin+'/api/health')).json();
+    assert.match(workerVersion,/^[a-f0-9]{64}$/);
+    await pg.db.query("UPDATE accounts SET workflow_sha='head',worker_version=$1,capacity_protocol=1,runner_slots=5 WHERE id=$2",[workerVersion,accountId]);
+    await pg.db.query("INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at,repository_id,slot,capacity_protocol,admission_sha,runner_slots) VALUES($1,$2,'observed','101','browse',$3,$3,'fixture-repo',1,1,'head',5)",[randomUUID(),accountId,time]);
     const metadataUi=process.argv.includes('--test-metadata-ui'),consoleUi=process.argv.includes('--test-console-ui'),groupMappingsUi=process.argv.includes('--test-group-mappings-ui'),panelAccessUi=process.argv.includes('--test-panel-access-ui');
     const script=process.argv.includes('--test-watcher-configurations-ui')?'watcher-configurations-ui':process.argv.includes('--test-source-details-ui')?'source-details-ui':process.argv.includes('--test-transfer-config-ui')?'transfer-config-ui':process.argv.includes('--test-library-videos-ui')?'library-videos-ui':process.argv.includes('--test-reset-ui')?'reset-ui':metadataUi?'metadata-ui':consoleUi?'console-ui':groupMappingsUi?'group-mappings-ui':panelAccessUi?'panel-access-ui':process.argv.includes('--test-browse-runner-ui')?'browse-runner-ui':process.argv.includes('--test-auth-recovery-ui')?'auth-recovery-ui':'site-browser';
     const check=processRun(script,process.execPath,['tools/audit-'+script+'.mjs'],{cwd:root,env:{...process.env,FLOW_TEST_URL:flowOrigin,FLOW_TEST_SETUP_KEY:key,FLOW_TEST_WORKER_TOKEN:token}});

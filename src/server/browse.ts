@@ -9,6 +9,8 @@ import {inferReferenceCode} from '../lib/reference-code';
 import {jobInput,publicJob,qualityInput,sourceUrl} from './jobs';
 import type {ContextEnv,Env,Job} from './types';
 import {browseActivity} from './browse-runtime';
+import {admittedBrowseRunSql} from './browse-admission';
+import {desiredWorkerVersion} from './github-provisioning';
 import {metadataCandidate,metadataProvenance,verifiedCandidate,type MetadataCandidate} from './metadata-auto-policy';
 import {sourcePerformerSlug} from '../lib/source-performer';
 import {currentSourceWorker,sourceProtocolHeader} from './source-protocol';
@@ -273,7 +275,7 @@ browseWorkerRoutes.post('/browse/claim',async c=>{
   const token=random();
   const currentSource=currentSourceWorker(c.req.header(sourceProtocolHeader));
   const incompatible="(s.provider='HQPorner' OR s.category='__details__' OR s.provider IN ('JoysPorn','RexPorn') AND s.category='__quality__')";
-  const result=await c.env.DB.prepare(`WITH priority AS (SELECT
+  const result=await c.env.DB.prepare(`WITH admission AS (SELECT ${admittedBrowseRunSql} AS current_run), priority AS (SELECT
       (SELECT coalesce(sum(max_workers),0) FROM accounts WHERE enabled=1 AND state='ready'
         AND repository_id IS NOT NULL AND github_id IS NOT NULL)=1
       AND EXISTS(SELECT 1 FROM jobs WHERE
@@ -283,16 +285,16 @@ browseWorkerRoutes.post('/browse/claim',async c=>{
       AND (status='queued' OR status='running' AND lease_until<?) AND ${incompatible})
       AND NOT EXISTS(SELECT 1 FROM source_pages WHERE status='running' AND account_id=? AND run_id IS NOT DISTINCT FROM ? AND lease_until>?) AS retire),
     claimed AS (UPDATE source_pages SET status='running',claim_hash=?,account_id=?,lease_until=?,attempts=attempts+1,updated_at=?,run_id=?
-    WHERE NOT (SELECT files FROM priority) AND NOT (SELECT retire FROM compatibility)
+    WHERE (SELECT current_run FROM admission) AND NOT (SELECT files FROM priority) AND NOT (SELECT retire FROM compatibility)
     AND id=(SELECT s.id FROM source_pages s WHERE attempts<3 AND (status='queued' OR (status='running' AND lease_until<?)) AND ${currentSource?'true':`NOT ${incompatible}`}
     ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,provider,category,search_query,page_number,page_offset),
     presence AS (UPDATE worker_credentials SET last_seen=?,last_activity=CASE WHEN EXISTS(SELECT 1 FROM claimed) THEN ? ELSE last_activity END
       WHERE hash=? AND (last_seen<? OR EXISTS(SELECT 1 FROM claimed)) RETURNING hash)
     SELECT (SELECT jsonb_build_object('id',id,'provider',provider,'category',category,'query',search_query,'page',page_number,'offset',page_offset,'claimToken',?::text) FROM claimed) AS task,
-      CASE WHEN (SELECT retire FROM compatibility) THEN ? WHEN (SELECT files FROM priority) AND NOT EXISTS(SELECT 1 FROM source_pages
+      CASE WHEN (SELECT retire FROM compatibility) THEN ? WHEN (NOT (SELECT current_run FROM admission) OR (SELECT files FROM priority)) AND NOT EXISTS(SELECT 1 FROM source_pages
         WHERE status='running' AND account_id=? AND run_id IS NOT DISTINCT FROM ? AND lease_until>?)
         THEN ? ELSE (SELECT active_until FROM browse_runtime WHERE id=1) END AS "idleUntil"`)
-    .bind(now(),now()+90,now(),now(),c.get('account'),c.get('workerRun'),now(),
+    .bind(c.get('account'),c.get('workerRun'),desiredWorkerVersion(c.env),now(),now()+90,now(),now(),c.get('account'),c.get('workerRun'),now(),
       await digest(token),c.get('account'),now()+180,now(),c.get('workerRun'),now(),now(),now(),c.get('credential'),now()-10,token,now(),
       c.get('account'),c.get('workerRun'),now(),now()).first<{task:unknown;idleUntil:number}>();
   return c.json(result);

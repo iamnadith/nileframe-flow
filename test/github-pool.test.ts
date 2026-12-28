@@ -142,6 +142,10 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
     await db.prepare('UPDATE browse_runtime SET last_activity=?,active_until=? WHERE id=1').bind(now(),now()+3600).run();
   }
+  const admitBrowser=async()=>{
+    await db.prepare("INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at,repository_id,slot,capacity_protocol,admission_sha,runner_slots) VALUES(?,'1','observed','101','browse',?,?,'1',1,1,'head',2)")
+      .bind(crypto.randomUUID(),now(),now()).run();
+  };
   const browseApp=new Hono<ContextEnv>();
   browseApp.use('*',async(c,next)=>{
     c.set('account','1');c.set('workerRun','101');c.set('workerPurpose','browse');c.set('credential','pool-browse-fixture');
@@ -356,9 +360,35 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.ok(idleUntil!==null&&idleUntil>now());
     assert.equal(await db.prepare("SELECT status FROM source_pages WHERE id='page-1'").first('status'),'queued');
   });
+  await t.test('old browser hands off after finishing its page without taking new work or duplicating a runner',async()=>{
+    await reset();await oneSlot();await listing(1);await admitBrowser();
+    const first=await browseCall();assert.equal(first.task.id,'page-1');
+    const original=await db.prepare('SELECT * FROM browse_runtime WHERE id=1').first();
+    await listing(2);
+    await db.prepare("UPDATE accounts SET worker_version='previous' WHERE id='1'").run();
+    const active=await browseCall();assert.equal(active.task,null);assert.ok(active.idleUntil>now());
+    await browseCall('/browse/page-1/result',{claimToken:first.task.claimToken,items:[],hasNext:false});
+    const oldVersion=await browseCall();assert.equal(oldVersion.task,null);assert.ok(oldVersion.idleUntil<=now());
+    await db.prepare("UPDATE accounts SET worker_version=? WHERE id='1'").bind(desiredWorkerVersion(env)).run();
+    await db.prepare("UPDATE dispatches SET admission_sha='old' WHERE run_id='101'").run();
+    const oldCommit=await browseCall();assert.equal(oldCommit.task,null);assert.ok(oldCommit.idleUntil<=now());
+    const state=await browseRunnerState(env);
+    assert.equal(state.state,'starting');assert.match(state.message,/previous browser/);
+    assert.deepEqual(await db.prepare('SELECT * FROM browse_runtime WHERE id=1').first(),original);
+    assert.equal(await db.prepare("SELECT attempts FROM source_pages WHERE id='page-2'").first('attempts'),0);
+    const id=await db.prepare("SELECT id FROM dispatches WHERE run_id='101'").first<string>('id');
+    runs.push({id:101,account:1,display_title:'Flow '+id+' slot 1',status:'in_progress',html_url:'https://github.com/fixture',hidden:false,purpose:'browse',
+      slot:1,event:'workflow_dispatch',path:'.github/workflows/flow-worker.yml',head_sha:'old',run_attempt:1});
+    await pool(env,'auto');assert.equal(posts,0,'old browser still owns its one slot');
+    await replaceRetiredRunner(env,'1','101',{waitMs:500,pause:async()=>{runs[0].status='completed';}});
+    assert.equal(posts,1);assert.equal(runs[1].purpose,'browse');
+    await pool(env,'auto');assert.equal(posts,1,'new run remains exclusively reserved');
+    assert.equal((await browseCall()).task,null,'retired run cannot claim the pending listing');
+  });
   await t.test('idle one-slot browser yields without consuming a pending page or clearing activity',async()=>{
     await reset();await oneSlot();await listing(1);await transfer(1);
     const before=await db.prepare('SELECT * FROM browse_runtime WHERE id=1').first();
+    await admitBrowser();
     const start=now(),result=await browseCall();
     assert.equal(result.task,null);assert.ok(result.idleUntil>=start&&result.idleUntil<=now());
     assert.deepEqual(await db.prepare('SELECT * FROM browse_runtime WHERE id=1').first(),before);
@@ -369,6 +399,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   });
   await t.test('one-slot priority lets an active page finish and yields at the next idle claim',async()=>{
     await reset();await oneSlot();await listing(1);
+    await admitBrowser();
     const first=await browseCall();assert.equal(first.task.id,'page-1');
     const active=await db.prepare("SELECT * FROM source_pages WHERE id='page-1'").first();
     await listing(2);await transfer(1);
@@ -384,6 +415,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await reset();await oneSlot();await listing(1);await transfer(1);
     await db.prepare("UPDATE jobs SET available_at=? WHERE id='job-1'").bind(now()+600).run();
     await pool(env,'auto');assert.equal(posts,1);assert.equal(runs[0].purpose,'browse');
+    await db.prepare("UPDATE dispatches SET state='observed',run_id='101' WHERE purpose='browse'").run();
     assert.equal((await browseCall()).task.id,'page-1','Source failure backoff cannot starve browsing');
     await reset();await oneSlot();await listing(1);await transfer(1);
     await pool(env,'manual','1');assert.equal(posts,1);assert.equal(runs[0].purpose,'transfer');

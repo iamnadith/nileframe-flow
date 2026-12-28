@@ -30,7 +30,7 @@ async function handle(request:Request) {
     try{await reconcileProcessing(env);}catch{console.warn('Processing status refresh deferred.');}
     try{await wakeWorkerPool(env);}catch{console.warn('Worker dispatch refresh deferred.');}
   });
-  const workChanged=request.method==='POST'&&/^\/api\/(connections\/[^/]+\/sync|browse\/(pages|transfers|runner)|panels\/[^/]+\/authorize|jobs(?:\/[^/]+\/(?:control|reference-code|metadata(?:\/(?:approve|enrich))?))?|watcher-configurations(?:\/[^/]+\/control)?|watchers\/[^/]+\/control|uploads\/[^/]+\/completion|github\/accounts\/[^/]+\/(control|provision))$/.test(path);
+  const workChanged=request.method==='POST'&&/^\/api\/(connections\/[^/]+\/sync|browse\/(pages|categories|quality|details|transfers|runner)|panels\/[^/]+\/authorize|jobs(?:\/[^/]+\/(?:control|reference-code|metadata(?:\/(?:approve|enrich))?))?|watcher-configurations(?:\/[^/]+\/control)?|watchers\/[^/]+\/control|uploads\/[^/]+\/completion|github\/accounts\/[^/]+\/(control|provision))$/.test(path);
   const watcherEdited=request.method==='PUT'&&/^\/api\/watcher-configurations\/[^/]+$/.test(path);
   const accountRemoved=request.method==='DELETE'&&/^\/api\/github\/accounts\/[^/]+$/.test(path);
   const groupsChanged=request.method==='PUT'&&/^\/api\/panels\/[^/]+\/metadata-groups$/.test(path);
@@ -42,7 +42,7 @@ async function handle(request:Request) {
   }
   if(response.ok&&!workChanged){
     const retiredAccount=response.headers.get('X-Flow-Retired-Account'),retiredRun=response.headers.get('X-Flow-Retired-Run');
-    if(path==='/api/worker/retire'&&retiredAccount&&retiredRun)after(async()=>{
+    if((path==='/api/worker/retire'||path==='/api/worker/work-state')&&retiredAccount&&retiredRun)after(async()=>{
       try{await replaceRetiredRunner(env,retiredAccount,retiredRun);}catch{console.warn('Worker replacement deferred to the scheduled pool check.');}
     });
     const checkpoint=path.match(/^\/api\/worker\/jobs\/([^/]+)\/checkpoint$/);

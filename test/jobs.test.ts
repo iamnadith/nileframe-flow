@@ -642,6 +642,12 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const beforePoll=runtime.last_activity;
     await expect(await call('/browse/runner'),200);
     assert.equal(await db.prepare('SELECT last_activity FROM browse_runtime WHERE id=1').first('last_activity'),beforePoll);
+    await db.prepare("UPDATE accounts SET workflow_sha='head',worker_version=?,capacity_protocol=1,runner_slots=5 WHERE id='account'").bind(desiredWorkerVersion(env)).run();
+    await db.prepare("UPDATE worker_credentials SET run_id='200' WHERE hash=?").bind(await digest(browseToken)).run();
+    const stale=await expect(await call('/worker/work-state',undefined,browseToken),200);
+    assert.equal(stale.hasWork,false);assert.ok(stale.idleUntil<=now());
+    for(let slot=1;slot<=3;slot++)await db.prepare("INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at,repository_id,slot,capacity_protocol,admission_sha,runner_slots) VALUES(?,'account','observed',?,'browse',?,?,'listing-fixture',?,1,'head',5)")
+      .bind(crypto.randomUUID(),String(199+slot),now(),now(),slot).run();
     const warm=await expect(await call('/worker/work-state',undefined,browseToken),200);
     assert.equal(warm.hasWork,true);assert.equal(warm.purpose,'browse');assert.equal(warm.idleSeconds,3600);
 
