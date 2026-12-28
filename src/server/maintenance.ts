@@ -39,5 +39,7 @@ export async function maintain(env: Env) {
     env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now()),env.DB.prepare('DELETE FROM oauth_states WHERE expires_at<?').bind(now()),
     env.DB.prepare('DELETE FROM github_states WHERE expires_at<?').bind(now()),
     env.DB.prepare('DELETE FROM worker_credentials WHERE expires_at<?').bind(now()),
+    env.DB.prepare("UPDATE accounts SET enabled=0,token='',state='offline' WHERE id LIKE 'local:%' AND enabled=1 AND (checked_at<=? OR sync_until<=?)").bind(now()-90,now()),
+    env.DB.prepare("DELETE FROM accounts WHERE id LIKE 'local:%' AND enabled=0 AND state='pairing' AND sync_until<?").bind(now()),
   ]);
 }

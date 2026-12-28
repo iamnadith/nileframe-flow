@@ -51,7 +51,7 @@ function BrowsingWorker(){
   const submittedCurrent=submitted&&runner.data===submitted.before?submitted.value:null;
   const status=submittedCurrent??runner.data;
   const state=busy?'starting':status?.state;
-  const message=status?.message?.trim()||(state==='offline'&&!status?.canStart?'Connect and sync a GitHub account in Workers to start a browsing session.':state==='starting'?'Waiting for GitHub runner capacity and startup.':state==='running'?'Browsing runner ready.':'Start a runner, or browse a page to start one automatically.');
+  const message=status?.message?.trim()||(state==='offline'&&!status?.canStart?'Enable a worker in Workers to start a browsing session.':state==='starting'?'Waiting for GitHub runner capacity and startup.':state==='running'?'Browsing runner ready.':'Start a runner, or browse a page to start one automatically.');
   let runUrl:string|undefined;
   try{const url=new URL(status?.runUrl??'');if(url.origin==='https://github.com'&&!url.username&&!url.password&&/\/actions\/runs\/\d+\/?$/.test(url.pathname))runUrl=url.href;}catch{}
   async function start(){
@@ -422,7 +422,7 @@ export function SiteBrowser({configuration,panels,onQueued,onWorkers}:{configura
     {catalog.error&&<Alert variant="destructive"><AlertTitle>Sources could not be refreshed</AlertTitle><AlertDescription>{catalog.error.message}<Button size="sm" variant="outline" onClick={catalog.refresh}>Retry sources</Button></AlertDescription></Alert>}
     {catalog.data&&!catalog.data.workerReady&&<Alert><Workflow/><AlertTitle>Connect a worker to load new pages</AlertTitle><AlertDescription>Cached pages and your selection stay available.<Button size="sm" variant="outline" onClick={onWorkers}>Open Workers<ArrowUpRight data-icon="inline-end"/></Button></AlertDescription></Alert>}
     {loadError&&<Alert variant="destructive"><AlertTitle>Site refresh interrupted</AlertTitle><AlertDescription>{loadError} Your current selection has been kept.<Button size="sm" variant="outline" disabled={pending} onClick={()=>void load(criteria,true)}>Retry page</Button></AlertDescription></Alert>}
-    {pending&&<Alert aria-live="polite"><LoaderCircle className="animate-spin"/><AlertTitle>{request?.status==='running'?'Loading site videos':'Waiting for a worker'}</AlertTitle><AlertDescription>{current?'Refreshing this page. Your current videos and selection stay available.':'Your GitHub worker is fetching this page. Videos will appear automatically.'}</AlertDescription></Alert>}
+    {pending&&<Alert aria-live="polite"><LoaderCircle className="animate-spin"/><AlertTitle>{request?.status==='running'?'Loading site videos':'Waiting for a worker'}</AlertTitle><AlertDescription>{current?'Refreshing this page. Your current videos and selection stay available.':'Your browsing worker is fetching this page. Videos will appear automatically.'}</AlertDescription></Alert>}
 
     <section aria-label="Source videos" className="min-w-0 overflow-hidden rounded-md border bg-background">
       <header className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2.5"><div className="flex min-w-0 flex-wrap items-center gap-2"><h2 className="text-sm font-medium">{site?.name??criteria.provider}</h2><span className="text-xs text-muted-foreground">/ {queryLabel}</span></div><span className="text-xs tabular-nums text-muted-foreground">{current?current.items.length+(current.items.length===1?' video':' videos'):'No page loaded'} · Page {criteria.page}{criteria.offset>0?' · more videos':''}</span></header>

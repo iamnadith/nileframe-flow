@@ -9,6 +9,9 @@ export const currentBrowseDispatchSql=`d.kind='dispatch' AND d.purpose='browse' 
 // Browser reservations remain exclusive until GitHub confirms completion. Only
 // the runner admitted at the currently verified commit can claim new work.
 export const browseReleaseSql='d.admission_sha=a.workflow_sha AND a.worker_version=?';
+export const isHosted=(account:string)=>account==='flow:server'||account.startsWith('local:');
+export const admittedServerBrowseSql=`EXISTS(SELECT 1 FROM accounts a JOIN worker_credentials w ON a.id=w.account_id
+  WHERE a.id=? AND w.run_id=? AND w.hash=? AND a.enabled=1 AND w.purpose='browse')`;
 export const admittedBrowseRunSql=`EXISTS(SELECT 1 FROM dispatches d JOIN accounts a ON a.id=d.account_id
   WHERE d.account_id=? AND d.run_id=? AND d.state='observed'
     AND ${currentBrowseDispatchSql} AND ${browseReleaseSql})`;

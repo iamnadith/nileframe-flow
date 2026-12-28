@@ -15,10 +15,12 @@ import { boundedJson, digest, externalJson, now, random, seal } from './security
 import { DashboardAuthorizationError,destination, getSettings, getSettingsRecord, saveSettings, settingsInput, syncPanels } from './connections';
 import {resumeConnectionJobs} from './connection-recovery';
 import { appendEvent, checkpoint, checkpointInput, claimJob, controlJob, createJob, jobInput, requireClaim,publicJob } from './jobs';
+import {localAdmin,localConnect} from './local-hosted';
+import {serverWorkerRoutes} from './server-workers';
 import { githubRoutes, exchangeRunner } from './github';
 import { uploadRoutes } from './uploads';
 import {browseRoutes,browseWorkerRoutes} from './browse';
-import {admittedBrowseRunSql} from './browse-admission';
+import {isHosted,admittedBrowseRunSql,admittedServerBrowseSql} from './browse-admission';
 import { metadataRoutes, workerTasks } from './tasks';
 import {metadataLibraryRoutes} from './metadata-library';
 import {maintain} from './maintenance';
@@ -78,6 +80,9 @@ app.get('/api/health',async c=>{
   return c.json({name:'Nileframe Flow',version:1,release:'source-page-metadata-v1',status:'ok',database:'ready',workerVersion:desiredWorkerVersion(c.env)});
 });
 app.route('/api/github',githubRoutes);
+app.route('/api/server-workers',serverWorkerRoutes);
+app.route('/api/server-workers',localAdmin);
+app.route('/api/worker/local',localConnect);
 app.route('/api',browseRoutes);
 app.route('/api',transferConfigurationRoutes);
 app.route('/api',browseRuntimeRoutes);
@@ -154,7 +159,7 @@ app.get('/api/overview',async c=>{
     c.env.DB.prepare(`SELECT CASE WHEN media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' THEN 'transferred' ELSE status END AS status,count(*) AS total,sum(bytes) AS bytes,sum(uploaded_bytes) AS uploaded_bytes FROM jobs WHERE panel_deleted_at=0 GROUP BY 1
       UNION ALL SELECT 'followup_attention',count(*),0,0 FROM jobs WHERE media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' AND panel_deleted_at=0 AND (error IS NOT NULL OR status IN ('failed','blocked'))`),
     c.env.DB.prepare('SELECT id,title,status,stage,bytes,uploaded_bytes,total_bytes,segments_done,segments_total,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id,error,panel_id FROM jobs WHERE panel_deleted_at=0 ORDER BY updated_at DESC LIMIT 12'),
-    c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed'"),
+    c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed' AND (id NOT LIKE 'local:%' OR enabled=1 AND checked_at>?)").bind(now()-90),
     c.env.DB.prepare('SELECT count(*) AS total,sum(enabled) AS enabled FROM watchers')]);
   return c.json({counts:counts.results,recent:recent.results,workers:workers.results,watchers:watchers.results[0]});
 });
@@ -229,25 +234,42 @@ app.use('/api/worker/*',async(c,next)=>{
   if(c.req.path==='/api/worker/exchange') return next();
   const token=c.req.header('authorization')?.match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1];
   const hash=token?await digest(token):'';
-  const account=token?await c.env.DB.prepare(`SELECT a.id,w.run_id,w.purpose FROM worker_credentials w JOIN accounts a ON a.id=w.account_id
-    WHERE w.hash=? AND w.expires_at>? AND a.enabled=1`).bind(hash,now()).first<{id:string;run_id:string|null;purpose:'browse'|'transfer'}>():null;
+  const account=token?await c.env.DB.prepare(`SELECT a.id,w.run_id,w.purpose,
+      CASE WHEN a.id='flow:server' THEN a.enabled=1
+      WHEN a.id LIKE 'local:%' THEN a.enabled=1 AND EXISTS(SELECT 1 FROM accounts WHERE id='flow:server' AND state IN ('mixed','local-only')) AND (w.purpose='transfer' OR a.id=(SELECT id FROM accounts
+        WHERE id LIKE 'local:%' AND enabled=1 AND checked_at>? ORDER BY updated_at,id LIMIT 1))
+      ELSE NOT EXISTS(SELECT 1 FROM accounts WHERE id='flow:server' AND state IN ('paused','local-only','ready'))
+        AND (w.purpose='transfer' OR NOT EXISTS(SELECT 1 FROM accounts WHERE id LIKE 'local:%' AND enabled=1 AND checked_at>?)) END AS selected
+      FROM worker_credentials w JOIN accounts a ON a.id=w.account_id
+    WHERE w.hash=? AND w.expires_at>? AND (a.enabled=1 OR a.id='flow:server')`).bind(now()-90,now()-90,hash,now()).first<{id:string;selected:boolean;run_id:string|null;purpose:'browse'|'transfer'}>():null;
   if(!account) throw new HTTPException(401,{message:'The worker credential expired or was revoked.'});
   c.set('account',account.id);c.set('workerRun',account.run_id);c.set('workerPurpose',account.purpose);c.set('credential',hash);
   const browse=c.req.path.startsWith('/api/worker/browse/');
   if(browse&&account.purpose!=='browse'||!browse&&account.purpose==='browse'&&!['/api/worker/work-state','/api/worker/retire'].includes(c.req.path))
     throw new HTTPException(403,{message:'This runner is assigned to a different kind of work.'});
+  // Drain the old execution backend. Existing checkpoints and results
+  // remain valid, while all new claims go to the selected backend.
+  if(!account.selected){
+    switch(c.req.path){
+      case '/api/worker/work-state':return c.json({hasWork:false,purpose:account.purpose,idleUntil:now()});
+      case '/api/worker/browse/claim':return c.json({task:null,idleUntil:now()});
+      case '/api/worker/metadata/claim':return c.json({task:null});
+      case '/api/worker/scans/claim':return c.json({scan:null});
+      case '/api/worker/claim':return c.json({job:null,hasAuxiliary:false});
+    }
+  }
   await next();
 });
 app.route('/api/worker',workerTasks);
 app.route('/api/worker',browseWorkerRoutes);
 app.get('/api/worker/work-state',async c=>{
   if(c.get('workerPurpose')==='browse'){
-    const ready=await c.env.DB.prepare(`SELECT active_until AS "idleUntil",${admittedBrowseRunSql} AS admitted,active_until>? OR EXISTS(
+    const ready=await c.env.DB.prepare(`SELECT active_until AS "idleUntil",${isHosted(c.get('account'))?admittedServerBrowseSql:admittedBrowseRunSql} AS admitted,active_until>? OR EXISTS(
       SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?)) AS "hasWork",
       EXISTS(SELECT 1 FROM source_pages WHERE (provider='JOSPorn' OR provider IN ('JoysPorn','RexPorn') AND category='__quality__') AND attempts<3
         AND (status='queued' OR status='running' AND lease_until<?)) AS "browserRequired"
       FROM browse_runtime WHERE id=1`)
-      .bind(c.get('account'),c.get('workerRun'),desiredWorkerVersion(c.env),now(),now(),now()).first<{admitted:boolean;idleUntil:number;hasWork:boolean;browserRequired:boolean}>();
+      .bind(c.get('account'),c.get('workerRun'),isHosted(c.get('account'))?c.get('credential'):desiredWorkerVersion(c.env),now(),now(),now()).first<{admitted:boolean;idleUntil:number;hasWork:boolean;browserRequired:boolean}>();
     if(!ready?.admitted){
       // A skipped probe exits before /retire. Reconcile the exact GitHub run
       // after responding, without closing its reservation prematurely.

@@ -19,7 +19,7 @@ type RetiredReservationDiagnostic={id:string;account_id:string;run_id:string|nul
   created_at:number;retired_at:number;retirement_reason:string;absence_count:number;absence_first_at:number|null;absence_last_at:number|null;
   retirement_evidence:{complete:boolean;workflowPath:string;repositories:{repositoryId:string;checkedAt:number;statusCounts:Record<string,number>}[]}|null;
   retired_count:number;position:number};
-async function accountFor(env:Env,id:string){const row=await env.DB.prepare("SELECT * FROM accounts WHERE id=? AND state<>'removed'").bind(id).first<Account>();if(!row)throw new HTTPException(404,{message:'GitHub account not found.'});return row;}
+async function accountFor(env:Env,id:string){const row=await env.DB.prepare("SELECT * FROM accounts WHERE id=? AND id<>'flow:server' AND id NOT LIKE 'local:%' AND state<>'removed'").bind(id).first<Account>();if(!row)throw new HTTPException(404,{message:'GitHub account not found.'});return row;}
 export const githubRoutes=new Hono<ContextEnv>();
 githubRoutes.get('/connect',connectGitHub);
 githubRoutes.get('/callback',async c=>{
@@ -31,7 +31,7 @@ githubRoutes.get('/callback',async c=>{
 });
 githubRoutes.get('/accounts',async c=>{
   const [accounts,reservationRows,retiredRows,retiring]=await Promise.all([
-    c.env.DB.prepare("SELECT id,login,repository,enabled,max_workers,state,visibility,checked_at,runs,last_error,capacity_protocol,runner_slots,(SELECT count(*) FROM dispatches d WHERE d.account_id=accounts.id AND d.state<>'completed' AND (d.admission_sha IS NULL OR d.capacity_protocol<>1 OR d.repository_id IS DISTINCT FROM accounts.repository_id OR d.runner_slots>accounts.runner_slots)) AS reserved_slots FROM accounts WHERE state<>'removed' ORDER BY login").all<Account>(),
+    c.env.DB.prepare("SELECT id,login,repository,enabled,max_workers,state,visibility,checked_at,runs,last_error,capacity_protocol,runner_slots,(SELECT count(*) FROM dispatches d WHERE d.account_id=accounts.id AND d.state<>'completed' AND (d.admission_sha IS NULL OR d.capacity_protocol<>1 OR d.repository_id IS DISTINCT FROM accounts.repository_id OR d.runner_slots>accounts.runner_slots)) AS reserved_slots FROM accounts WHERE state<>'removed' AND id<>'flow:server' AND id NOT LIKE 'local:%' ORDER BY login").all<Account>(),
     c.env.DB.prepare(`SELECT * FROM (
     SELECT d.id,d.account_id,d.state,d.run_id,d.repository_id,d.slot,d.kind,d.purpose,d.created_at,d.updated_at,d.absence_count,d.absence_first_at,d.absence_last_at,
       count(*) OVER(PARTITION BY d.account_id)::integer AS reservation_count,
@@ -78,7 +78,7 @@ githubRoutes.get('/accounts',async c=>{
 });
 githubRoutes.post('/refresh',async c=>c.json(await pool(c.env,'inspect')));
 githubRoutes.post('/auto',async c=>c.json(await pool(c.env,'auto')));
-githubRoutes.delete('/accounts/:id',async c=>c.json(await removeAccount(c.env,c.req.param('id'))));
+githubRoutes.delete('/accounts/:id',async c=>{if(c.req.param('id')==='flow:server'||c.req.param('id').startsWith('local:'))throw new HTTPException(404);return c.json(await removeAccount(c.env,c.req.param('id')));});
 githubRoutes.post('/accounts/:id/provision',async c=>c.json(await provision(c.env,await accountFor(c.env,c.req.param('id')))));
 githubRoutes.post('/accounts/:id/dispatch',async c=>c.json(await pool(c.env,'manual',c.req.param('id'))));
 githubRoutes.post('/accounts/:id/control',async c=>{

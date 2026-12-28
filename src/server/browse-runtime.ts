@@ -9,6 +9,18 @@ export async function browseActivity(env:Env){
   await env.DB.prepare('UPDATE browse_runtime SET last_activity=?,active_until=? WHERE id=1').bind(now(),now()+3600).run();
 }
 export async function browseRunnerState(env:Env){
+  const local=await env.DB.prepare(`SELECT a.id,a.enabled,a.state,a.last_error,b.last_activity,b.active_until,w.last_seen
+    FROM accounts a CROSS JOIN browse_runtime b LEFT JOIN worker_credentials w ON w.account_id=a.id AND w.purpose='browse' AND w.expires_at>?
+    WHERE ((a.id='flow:server' AND (a.enabled=1 OR a.state IN ('paused','local-only'))) OR
+      (a.id LIKE 'local:%' AND a.enabled=1 AND a.checked_at>?)) AND b.id=1 ORDER BY a.enabled DESC,a.updated_at,a.id LIMIT 1`).bind(now(),now()-90)
+    .first<{id:string;enabled:number;state:string;last_error:string|null;last_activity:number;active_until:number;last_seen:number|null}>();
+  if(local){
+    const state=!local.enabled?'blocked':local.last_seen?'running':local.last_seen===0?'starting':local.last_error?'blocked':local.active_until>now()?'queued':'offline';
+    return {state,idleSeconds:3600,lastActivityAt:local.last_activity||null,lastSeenAt:local.last_seen||null,
+      idleUntil:local.active_until||null,runUrl:undefined,canStart:!!local.enabled&&local.last_seen===null,
+      message:local.state==='local-only'?'Waiting for a Local hosted connection.':!local.enabled?'Workers are paused. Enable a worker in Workers.':state==='running'?(local.id==='flow:server'?'Browsing on this server.':'Browsing on a Local hosted worker.'):
+        local.last_error||(state==='offline'?'Browse a page to start a server worker.':'Starting the browser on this server.')};
+  }
   const [runtime,account,dispatch]=await Promise.all([
     env.DB.prepare('SELECT last_activity,active_until FROM browse_runtime WHERE id=1').first<{last_activity:number;active_until:number}>(),
     env.DB.prepare("SELECT id,last_error FROM accounts WHERE enabled=1 AND state='ready' AND repository_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1").first<{id:string;last_error:string|null}>(),
@@ -40,7 +52,7 @@ browseRuntimeRoutes.get('/browse/runner',async c=>{
 browseRuntimeRoutes.post('/browse/runner',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
   const state=await browseRunnerState(c.env);
-  if(state.state==='offline'&&!state.canStart)throw new HTTPException(409,{message:state.message});
+  if(['offline','blocked'].includes(state.state)&&!state.canStart)throw new HTTPException(409,{message:state.message});
   await browseActivity(c.env);
   // The HTTP adapter schedules provisioning/dispatch after this fast response.
   return c.json(await browseRunnerState(c.env));

@@ -1,12 +1,14 @@
 # Active delivery goal
 
-Updated 2026-12-27. This is the authoritative scope for continued Flow implementation. It expands the older built-in goal; it does not declare that goal complete. Read alongside `requirements-and-acceptance.md`, whose historical findings and evidence remain intact.
+Updated 2026-12-28. This is the authoritative scope for continued Flow implementation. It expands the older built-in goal; it does not declare that goal complete. Read alongside `requirements-and-acceptance.md`, whose historical findings and evidence remain intact.
 
 ## Completion rule
 
 Finish every requirement below with recorded implementation, appropriate local verification, scoped publication, deployment verification and actual affected behavior wherever access permits. A catalog entry, fixture test, build or push alone is insufficient. Distinguish local implementation, local verification, publication and live verification. Keep unresolved requirements open. Preserve manual edits, existing asset/upload/media identities, unrelated repositories and concurrent Media Panel work. Never invent missing metadata or cast to meet an arbitrary completeness count.
 
 ## Delivery checklist
+
+- Worker location controls. Support an embedded VPS runtime and an External workers master switch with independent GitHub Actions and temporary Local hosted sessions. Validate registration, single-browser admission, mixed capacity, pause, shutdown and real deployment separately. See [worker locations](worker-locations.md).
 
 - [ ] **Transfers entry page:** show saved transfer configurations as the primary list. New transfer creates a configuration, not a standalone file job. Save configurations in PostgreSQL and preserve them across devices and reloads.
 - [ ] **Configuration setup:** configure one or multiple sites, one or multiple destination panels, quality, mappings and supported transfer options upfront. Sites and quality each offer Always ask. Reopening uses saved options; only Always ask fields require fresh choices.

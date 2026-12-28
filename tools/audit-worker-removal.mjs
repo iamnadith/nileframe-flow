@@ -16,6 +16,39 @@ try{
   await page.getByLabel('Confirm password').fill('fixture-removal-password');
   await page.getByRole('button',{name:'Create administrator',exact:true}).click();
   await page.getByText('Workers',{exact:true}).first().click();
+  const setting=async(name,action)=>{
+    const response=page.waitForResponse(r=>r.url()===origin+'/api/server-workers'&&r.request().method()==='POST');
+    await action();
+    const result=await response;
+    assert.equal(result.status(),200);
+    assert.equal((await result.json()).mode,name);
+  };
+  const button=name=>page.getByRole('button',{name,exact:true});
+  const github=page.getByRole('checkbox',{name:'GitHub Actions'});
+  const local=page.getByRole('checkbox',{name:'Local hosted'});
+  await github.waitFor();
+  assert.ok(await github.isChecked());
+  await setting('mixed',()=>local.click());
+  await button('Add local worker').waitFor();
+  await setting('local-only',()=>github.click());
+  await page.waitForFunction(()=>!document.querySelector('section input[type=checkbox]')?.checked);
+  await page.setViewportSize({width:390,height:844});
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await setting('paused',()=>button('Disable external workers').click());
+  await button('Enable external workers').waitFor();
+  if(process.env.FLOW_SERVER_PYTHON){
+    await setting('server',()=>button('Use this server').click());
+    await page.getByLabel('Transfer limit').waitFor();
+    await setting('server',()=>page.getByLabel('Transfer limit').selectOption('2'));
+    await setting('paused',()=>page.locator('section').getByRole('button',{name:'Disable',exact:true}).first().click());
+  }
+  await setting('local-only',()=>button('Enable external workers').click());
+  await setting('mixed',()=>github.click());
+  await page.waitForFunction(()=>[...document.querySelectorAll('section input[type=checkbox]')].filter(i=>i.checked).length===2);
+  await setting('github',()=>local.click());
+  await button('Add local worker').waitFor({state:'hidden'});
+  await page.setViewportSize({width:1280,height:900});
+  console.log('Worker routing controls passed on desktop and mobile.');
   await page.getByText('removal-fixture',{exact:true}).filter({visible:true}).waitFor();
   await page.getByRole('button',{name:'Remove removal-fixture',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'Remove GitHub account?'});

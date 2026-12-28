@@ -9,7 +9,7 @@ import {inferReferenceCode} from '../lib/reference-code';
 import {jobInput,publicJob,qualityInput,sourceUrl} from './jobs';
 import type {ContextEnv,Env,Job} from './types';
 import {browseActivity} from './browse-runtime';
-import {admittedBrowseRunSql} from './browse-admission';
+import {isHosted,admittedBrowseRunSql,admittedServerBrowseSql} from './browse-admission';
 import {desiredWorkerVersion} from './github-provisioning';
 import {metadataCandidate,metadataProvenance,verifiedCandidate,type MetadataCandidate} from './metadata-auto-policy';
 import {sourcePerformerSlug} from '../lib/source-performer';
@@ -97,7 +97,7 @@ function thumbnail(value:string){
   return '';
 }
 async function workerReady(env:Env){
-  return !!await env.DB.prepare("SELECT id FROM accounts WHERE enabled=1 AND state='ready' AND repository_id IS NOT NULL LIMIT 1").first();
+  return !!await env.DB.prepare("SELECT id FROM accounts WHERE enabled=1 AND state='ready' AND (id='flow:server' OR (id LIKE 'local:%' AND checked_at>?) OR (repository_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM accounts WHERE id='flow:server' AND state IN ('paused','local-only')))) LIMIT 1").bind(now()-90).first();
 }
 export const browseRoutes=new Hono<ContextEnv>();
 browseRoutes.get('/browse/catalog',async c=>c.json({sites:sourceCatalog,workerReady:await workerReady(c.env)}));
@@ -112,7 +112,7 @@ browseRoutes.post('/browse/pages',async c=>{
     const categories=await c.env.DB.prepare("SELECT items FROM source_pages WHERE provider=? AND category='__categories__' AND status='ready' AND fetched_at>?")
       .bind(value.provider,now()-86400).first<{items:string}>();
     const target=categories&&(JSON.parse(categories.items) as BrowseCategory[]).find(item=>item.id===value.category);
-    if(!target)throw new HTTPException(400,{message:'Refresh this site’s categories and choose an available category.'});
+    if(!target)throw new HTTPException(400,{message:'Refresh this siteÃ¢â‚¬â„¢s categories and choose an available category.'});
     categoryUrl=checkedSiteUrl(value.provider,target.url);
   }
   if(!site?.groups.some(group=>group.targets.some(target=>target.id===value.category))&&!dynamicCategory)
@@ -122,7 +122,7 @@ browseRoutes.post('/browse/pages',async c=>{
   const cacheKey=await digest(JSON.stringify([value.provider,value.category,storedQuery,value.page,value.offset]));
   const existing=await c.env.DB.prepare('SELECT * FROM source_pages WHERE cache_key=?').bind(cacheKey).first<Page>();
   if(existing&&!value.refresh&&existing.status==='ready'&&existing.fetched_at!>now()-600)return c.json({page:pageResponse(existing)});
-  if(!await workerReady(c.env))throw new HTTPException(409,{message:'Connect and sync a GitHub worker in Workers to load site videos.'});
+  if(!await workerReady(c.env))throw new HTTPException(409,{message:'Enable a worker in Workers to load site videos.'});
   await c.env.DB.prepare(`INSERT INTO source_pages(id,cache_key,provider,category,search_query,page_number,page_offset,created_at,updated_at)
     VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET status='queued',claim_hash=NULL,account_id=NULL,
     lease_until=NULL,attempts=0,error=NULL,updated_at=excluded.updated_at
@@ -141,7 +141,7 @@ browseRoutes.post('/browse/categories',async c=>{
   const cacheKey=await digest(JSON.stringify([value.provider,'__categories__']));
   const existing=await c.env.DB.prepare('SELECT * FROM source_pages WHERE cache_key=?').bind(cacheKey).first<Page>();
   if(existing&&!value.refresh&&existing.status==='ready'&&existing.fetched_at!>now()-86400)return c.json({page:pageResponse(existing)});
-  if(!await workerReady(c.env))throw new HTTPException(409,{message:'Connect and sync a GitHub worker in Workers to load site categories.'});
+  if(!await workerReady(c.env))throw new HTTPException(409,{message:'Enable a worker in Workers to load site categories.'});
   await c.env.DB.prepare(`INSERT INTO source_pages(id,cache_key,provider,category,search_query,page_number,page_offset,created_at,updated_at)
     VALUES(?,?,?,'__categories__','',1,0,?,?) ON CONFLICT(cache_key) DO UPDATE SET status='queued',claim_hash=NULL,account_id=NULL,
     lease_until=NULL,attempts=0,error=NULL,updated_at=excluded.updated_at
@@ -164,7 +164,7 @@ browseRoutes.post('/browse/quality',async c=>{
   const cacheKey=await digest(JSON.stringify([page.provider,'__quality__',videoUrl]));
   const existing=await c.env.DB.prepare('SELECT * FROM source_pages WHERE cache_key=?').bind(cacheKey).first<Page>();
   if(existing&&existing.status==='ready'&&existing.fetched_at!>now()-600)return c.json({page:pageResponse(existing)});
-  if(!await workerReady(c.env))throw new HTTPException(409,{message:'Connect and sync a GitHub worker in Workers to inspect video quality.'});
+  if(!await workerReady(c.env))throw new HTTPException(409,{message:'Enable a worker in Workers to inspect video quality.'});
   await c.env.DB.prepare(`INSERT INTO source_pages(id,cache_key,provider,category,search_query,items,page_number,page_offset,created_at,updated_at)
     VALUES(?,?,?,'__quality__',?,?,1,0,?,?) ON CONFLICT(cache_key) DO UPDATE SET status='queued',items=excluded.items,
     has_next=false,next_offset=NULL,fetched_at=NULL,claim_hash=NULL,account_id=NULL,lease_until=NULL,attempts=0,error=NULL,updated_at=excluded.updated_at
@@ -187,7 +187,7 @@ browseRoutes.post('/browse/details',async c=>{
   const cacheKey=await digest(JSON.stringify([page.provider,'__details__',videoUrl]));
   const existing=await c.env.DB.prepare('SELECT * FROM source_pages WHERE cache_key=?').bind(cacheKey).first<Page>();
   if(existing&&!value.refresh&&existing.status==='ready'&&existing.fetched_at!>now()-600)return c.json({page:pageResponse(existing)});
-  if(!await workerReady(c.env))throw new HTTPException(409,{message:'Connect and sync a GitHub worker in Workers to load source details.'});
+  if(!await workerReady(c.env))throw new HTTPException(409,{message:'Enable a worker in Workers to load source details.'});
   await c.env.DB.prepare(`INSERT INTO source_pages(id,cache_key,provider,category,search_query,items,page_number,page_offset,created_at,updated_at)
     VALUES(?,?,?,'__details__',?,?,1,0,?,?) ON CONFLICT(cache_key) DO UPDATE SET status='queued',items=excluded.items,
     has_next=false,next_offset=NULL,fetched_at=NULL,claim_hash=NULL,account_id=NULL,lease_until=NULL,attempts=0,error=NULL,updated_at=excluded.updated_at
@@ -275,8 +275,8 @@ browseWorkerRoutes.post('/browse/claim',async c=>{
   const token=random();
   const currentSource=currentSourceWorker(c.req.header(sourceProtocolHeader));
   const incompatible="(s.provider='HQPorner' OR s.category='__details__' OR s.provider IN ('JoysPorn','RexPorn') AND s.category='__quality__')";
-  const result=await c.env.DB.prepare(`WITH admission AS (SELECT ${admittedBrowseRunSql} AS current_run), priority AS (SELECT
-      (SELECT coalesce(sum(max_workers),0) FROM accounts WHERE enabled=1 AND state='ready'
+  const result=await c.env.DB.prepare(`WITH admission AS (SELECT ${isHosted(c.get('account'))?admittedServerBrowseSql:admittedBrowseRunSql} AS current_run), priority AS (SELECT
+      ${isHosted(c.get('account'))?'false':'true'} AND (SELECT coalesce(sum(max_workers),0) FROM accounts WHERE enabled=1 AND state='ready'
         AND repository_id IS NOT NULL AND github_id IS NOT NULL)=1
       AND EXISTS(SELECT 1 FROM jobs WHERE
         (status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?) AND attempts<max_attempts) OR
@@ -294,7 +294,7 @@ browseWorkerRoutes.post('/browse/claim',async c=>{
       CASE WHEN (SELECT retire FROM compatibility) THEN ? WHEN (NOT (SELECT current_run FROM admission) OR (SELECT files FROM priority)) AND NOT EXISTS(SELECT 1 FROM source_pages
         WHERE status='running' AND account_id=? AND run_id IS NOT DISTINCT FROM ? AND lease_until>?)
         THEN ? ELSE (SELECT active_until FROM browse_runtime WHERE id=1) END AS "idleUntil"`)
-    .bind(c.get('account'),c.get('workerRun'),desiredWorkerVersion(c.env),now(),now()+90,now(),now(),c.get('account'),c.get('workerRun'),now(),
+    .bind(c.get('account'),c.get('workerRun'),isHosted(c.get('account'))?c.get('credential'):desiredWorkerVersion(c.env),now(),now()+90,now(),now(),c.get('account'),c.get('workerRun'),now(),
       await digest(token),c.get('account'),now()+180,now(),c.get('workerRun'),now(),now(),now(),c.get('credential'),now()-10,token,now(),
       c.get('account'),c.get('workerRun'),now(),now()).first<{task:unknown;idleUntil:number}>();
   // A restart can drop the last /retire POST. Watch the exact GitHub run

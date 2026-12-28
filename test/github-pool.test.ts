@@ -1,3 +1,7 @@
+import {createServer} from 'node:http';
+import {createHash} from 'node:crypto';
+import {serverWorkerRoutes} from '../src/server/server-workers';
+import {localAdmin} from '../src/server/local-hosted';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
@@ -1055,5 +1059,78 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at) VALUES('1','3','main','previous-source',?)").bind(now()).run();
     await transfer(1);await pool(env,'auto');assert.equal(posts,0);assert.ok(disabled.has(1));assert.ok(!disabled.has(3));assert.equal(cancellations,0);
     assert.equal(await db.prepare("SELECT capacity_protocol FROM accounts WHERE id='1'").first('capacity_protocol'),0);
+  });
+  await t.test('Local hosted registration is single-use and respects the external switch',async()=>{
+    await reset();
+    const admin=new Hono<ContextEnv>().route('/settings',serverWorkerRoutes).route('/settings',localAdmin);
+    const post=(url:string,data:unknown,token?:string)=>({url,init:{method:'POST',headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},body:JSON.stringify(data)}});
+    const save=async(mode:string)=>{
+      const {url,init}=post('/settings',{mode,limit:1});
+      const response=await admin.request(url,init,env);assert.equal(response.status,200,await response.text());
+    };
+    const connect=async(path:string,data:unknown,token?:string)=>{
+      const {url,init}=post('/api/worker/'+path,data,token);return app.request(url,init,env);
+    };
+    await save('local-only');
+    const issue=await admin.request('/settings/pair',post('',{}).init,env);
+    const {command}=await issue.json() as {command:string};
+    const key=command.split(' ').at(-1);
+    const version=createHash('sha256').update(workerSource).digest('hex');
+    const script=await (await app.request('/api/worker/local/bootstrap.py',{},env)).text();
+    assert.ok(command.includes(createHash('sha256').update(script).digest('hex')));
+    assert.equal((await connect('local/register',{key,version:'0'.repeat(64)})).status,409);
+    const response=await connect('local/register',{key,version});
+    const result=await response.json() as {token:string;workers:{token:string;run:string}[]};
+    assert.equal(response.status,200,JSON.stringify(result).slice(0,50));
+    assert.equal((await connect('local/register',{key,version})).status,401);
+    assert.equal((await connect('local/presence',{stop:false},result.token)).status,200);
+    await listing(1);await transfer(1);
+    await pool(env,'auto');assert.equal(posts,0);
+    assert.equal((await browseRunnerState(env)).state,'running');
+    assert.equal((await connect('browse/claim',{},result.workers[1].token)).status,403);
+    const claim=await connect('browse/claim',{},result.workers[0].token);
+    assert.equal((await claim.json() as {task:{id:string}}).task.id,'page-1');
+    await save('mixed');await pool(env,'auto');assert.equal(posts,0);
+    await transfer(2);await pool(env,'auto');assert.equal(posts,1);
+    await save('paused');
+    assert.equal((await connect('local/presence',{stop:false},result.token)).status,401);
+    assert.equal((await connect('browse/claim',{},result.workers[0].token)).status,401);
+    assert.equal((await pool(env,'auto')).state,'paused');
+    await save('github');
+    assert.equal((await (await admin.request('/settings',{},env)).json() as {mode:string}).mode,'github');
+  });
+  if(process.env.FLOW_TEST_EMBEDDED==='1')await t.test('server starts one real Python browser through the HTTP worker API',async()=>{
+    await reset();
+    const server=createServer(async(req,res)=>{
+      const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(chunk);
+      const r=await app.request(env.PUBLIC_ORIGIN+req.url,{method:req.method,headers:req.headers as Record<string,string>,body:chunks.length?Buffer.concat(chunks):undefined},env);
+      res.writeHead(r.status);res.end(await r.text());
+    });
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const port=(server.address() as {port:number}).port;
+    const origin=env.PUBLIC_ORIGIN;
+    env.PUBLIC_ORIGIN='http://127.0.0.1:'+port;env.ALLOW_LOOPBACK='true';
+    try{
+      const admin=new Hono<ContextEnv>().route('/settings',serverWorkerRoutes);
+      const set=(mode:string)=>admin.request('/settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode,limit:1})},env);
+      const resp=await set('server');assert.equal(resp.status,200,await resp.text());
+      await listing(1);await db.prepare("UPDATE source_pages SET provider='FullPorn',category='feed:latest'").run();
+      await db.prepare('UPDATE browse_runtime SET active_until=?').bind(now()+90).run();
+      const first=await pool(env,'auto');assert.equal(first.submitted.length,1,JSON.stringify({state:first.state,total:first.total}));
+      assert.equal((await pool(env,'auto')).submitted.length,0);
+      for(let i=0;i<45;i++){
+        const page=await db.prepare("SELECT status,error,items FROM source_pages WHERE id='page-1'").first<{status:string;error:string;items:string}>();
+        if(page?.status==='failed')assert.fail(page.error);
+        if(page?.status==='ready'){assert.ok(JSON.parse(page.items).length);break;}
+        await new Promise(r=>setTimeout(r,1000));
+      }
+      assert.equal(await db.prepare("SELECT status FROM source_pages WHERE id='page-1'").first('status'),'ready');
+      await set('paused');
+      for(let i=0;i<8;i++){
+        if(!await db.prepare("SELECT 1 FROM worker_credentials WHERE account_id='flow:server'").first())break;
+        await new Promise(r=>setTimeout(r,1000));
+      }
+      assert.equal(await db.prepare("SELECT 1 FROM worker_credentials WHERE account_id='flow:server'").first(),null);
+    }finally{server.close();env.PUBLIC_ORIGIN=origin;}
   });
 });

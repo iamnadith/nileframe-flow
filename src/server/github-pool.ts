@@ -1,3 +1,4 @@
+import {serverAccount,runOnServer} from './server-workers';
 import {workerTransferDue} from './jobs';
 import { github,conflict,source,sourceId,type Account,type GitHubRepository,type GitHubContent } from './github-oauth';
 import { now,random } from './security';
@@ -241,12 +242,38 @@ async function submit(env:Env,a:Account,key:string,purpose:Purpose,slot:number){
   }
   return id;
 }
+async function workerDemand(env:Env){
+  return env.DB.prepare(`SELECT
+      (SELECT count(*) FROM jobs WHERE
+        ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?) AND attempts<max_attempts) OR
+        (status='running' AND (lease_until>=? OR attempts<max_attempts))) AND ${workerTransferDue}
+        AND (media_id IS NULL OR stage NOT IN ('registered','processing','completed'))) AS files,
+      EXISTS(SELECT 1 FROM jobs WHERE media_id IS NOT NULL AND stage IN ('registered','processing','completed')
+        AND ${workerTransferDue} AND attempts<max_attempts
+        AND (status='queued' AND available_at<=? OR status='running' AND lease_until<?)) OR
+      EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE ${metadataDemand}) OR
+      EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND metadata_mapping_id IS NOT NULL AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS auxiliary,
+      EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
+        WHERE t.provider_scope IN (${scopedMetadataProviders}) AND ${metadataDemand}) AS scoped_metadata`)
+      .bind(now(),now()+90,now(),now(),now(),now(),now(),now(),now(),now(),now()).first<{files:number;auxiliary:boolean;scoped_metadata:boolean}>();
+}
 export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',target?:string){
   const key=random();
   const lock=await env.DB.prepare('UPDATE pool_lock SET key=?,expires_at=? WHERE id=1 AND (expires_at IS NULL OR expires_at<?)')
     .bind(key,now()+150,now()).run();
-  if(!lock.meta.changes)return {state:'pending',submitted:[]};
+  if(!lock.meta.changes)return {state:'pending',submitted:[],total:0};
   try{
+    const local=await serverAccount(env);
+    if(local?.state==='paused'||local?.state==='local-only'){
+      if(target)conflict('Worker starts are paused.');
+      return {state:'paused',submitted:[],total:0};
+    }
+    if(local?.enabled){
+      if(mode==='inspect')return {state:'checked',submitted:[],total:0};
+      if(target)conflict('This server is selected. Switch to GitHub before starting a GitHub worker.');
+      // Keep the pool lock until every server credential has been reserved.
+      return await runOnServer(env,key,local,await workerDemand(env),mode==='browse');
+    }
     const accounts=(await env.DB.prepare(`SELECT * FROM accounts WHERE state<>'removed' AND github_id IS NOT NULL
       AND (repository_id IS NOT NULL OR enabled=1 AND state IN ('connected','needs_sync','provisioning')) ORDER BY updated_at,id`).all<PoolAccount>()).results;
     if(target&&!accounts.some(a=>a.id===target&&a.enabled&&a.state==='ready'))conflict('Enable and sync this account first.');
@@ -280,19 +307,7 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     if(mode==='inspect')return {state:'checked',total,submitted:[]};
     // Registered media only needs lightweight metadata synchronization. Count
     // that as auxiliary work, not another parallel file transfer per row.
-    const demand=mode==='auto'?await env.DB.prepare(`SELECT
-      (SELECT count(*) FROM jobs WHERE
-        ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?) AND attempts<max_attempts) OR
-        (status='running' AND (lease_until>=? OR attempts<max_attempts))) AND ${workerTransferDue}
-        AND (media_id IS NULL OR stage NOT IN ('registered','processing','completed'))) AS files,
-      EXISTS(SELECT 1 FROM jobs WHERE media_id IS NOT NULL AND stage IN ('registered','processing','completed')
-        AND ${workerTransferDue} AND attempts<max_attempts
-        AND (status='queued' AND available_at<=? OR status='running' AND lease_until<?)) OR
-      EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE ${metadataDemand}) OR
-      EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND metadata_mapping_id IS NOT NULL AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS auxiliary,
-      EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
-        WHERE t.provider_scope IN (${scopedMetadataProviders}) AND ${metadataDemand}) AS scoped_metadata`)
-      .bind(now(),now()+90,now(),now(),now(),now(),now(),now(),now(),now(),now()).first<{files:number;auxiliary:boolean;scoped_metadata:boolean}>():null;
+    const demand=mode==='auto'?await workerDemand(env):null;
     // Metadata for a transfer belongs to that file's existing worker demand.
     // A running worker still drains the queue, so it consumes demand as well as
     // capacity. Auxiliary metadata/scans only need one worker without files.
@@ -305,11 +320,12 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     // Old uploads retain their capacity, but cannot satisfy newer scoped work.
     // One acknowledged current dispatch covers all due scopes, even with files.
     const scopedRecovery=demand?.scoped_metadata&&!members.some(m=>m.account.enabled&&m.account.state==='ready'&&m.currentScopedTransfers>0)?1:0;
-    const desired=mode==='manual'?1:Math.max(scopedRecovery,auxiliaryRecovery,0,due-unavailableTransfers-members.reduce((sum,m)=>sum+m.transfers,0));
+    const localSlots=local?.state==='mixed'?local.devices:0;
+    const desired=mode==='manual'?1:Math.max(0,Math.max(scopedRecovery,auxiliaryRecovery,due-unavailableTransfers-members.reduce((sum,m)=>sum+m.transfers,0))-localSlots);
     // A single warm runner drains the interactive listing queue. Count its
     // durable intent even before GitHub's run list catches up, and keep counting
     // it after it starts or goes idle between page requests.
-    const browse=(mode==='auto'||mode==='browse')&&await env.DB.prepare(`SELECT
+    const browse=!localSlots&&(mode==='auto'||mode==='browse')&&await env.DB.prepare(`SELECT
       (? OR EXISTS(SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?))
         OR EXISTS(SELECT 1 FROM browse_runtime WHERE id=1 AND active_until>?))
       AND NOT EXISTS(SELECT 1 FROM dispatches d JOIN accounts a ON a.id=d.account_id
