@@ -2569,26 +2569,30 @@ def _jos_rendered_html(address, *, cancel_check=None, deadline=None):
     from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
     timeout = min(25000, max(1, int((deadline-time.monotonic())*1000))) if deadline else 25000
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, timeout=timeout)
+        browser = playwright.chromium.launch(headless=True, channel='chrome', timeout=timeout)
         try:
             context = browser.new_context(accept_downloads=False)
             page = context.new_page()
             def route_request(route):
                 parts = urllib.parse.urlsplit(route.request.url)
-                if (parts.scheme == 'https' and parts.hostname in {'josporn.club','www.josporn.club','static.cloudflareinsights.com'}
+                if (parts.scheme == 'https' and parts.hostname in {'josporn.club','www.josporn.club','static.cloudflareinsights.com','challenges.cloudflare.com'}
                         and route.request.resource_type not in {'image','media','font'}):
                     route.continue_()
                 else:
                     route.abort()
             context.route('**/*', route_request)
             response = page.goto(address, wait_until='domcontentloaded', timeout=timeout)
-            if response is None or not 200 <= response.status < 300:
-                raise ValueError('Provider rendered page was not available')
+            if response is None:
+                raise ConnectionError('Provider navigation returned no response')
             # Wait for the site's normal rendered navigation, as an ordinary
             # browser does. No CAPTCHA interaction or fingerprint override.
             try:
                 page.locator('#leftcategories a').first.wait_for(state='attached', timeout=timeout)
             except BrowserTimeout:
+                if 'just a moment' in page.title().lower() or 'cf-chl-' in page.content().lower():
+                    raise ValueError('Provider access challenge; automatic browsing is disabled') from None
+                if not 200 <= response.status < 300:
+                    raise urllib.error.HTTPError(address,response.status,'Provider page request failed',{},None) from None
                 raise ValueError('Provider page did not render its category navigation') from None
             if _custom_cancelled(cancel_check, deadline):
                 raise StopWork()
@@ -2624,18 +2628,19 @@ class _SourceResponse:
 
 def _hq_open(address,*,kind='listing',referer='https://hqporner.com/',timeout=12):
     validate=(lambda value:custom_source_url('HQPorner',value,kind='media')) if kind=='media' else _hq_embed_url if kind=='embed' else lambda value:custom_source_url('HQPorner',value,kind=kind)
-    return _curl_source_open(address,validate=validate,referer=referer,timeout=timeout)
+    return _curl_source_open(address,validate=validate,referer=referer,timeout=timeout,headers={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/93.0.4577.63 Safari/537.36'})
 
 
 def _curl_media_open(provider,address,*,referer,timeout):
+    if provider=='HQPorner':return _hq_open(address,kind='media',referer=referer,timeout=timeout)
     return _curl_source_open(address,validate=lambda value:custom_source_url(provider,value,kind='media'),referer=referer,timeout=timeout)
 
 
-def _curl_source_open(address,*,validate,referer,timeout):
+def _curl_source_open(address,*,validate,referer,timeout,headers=None):
     # Independent adapter using the existing MIT curl_cffi dependency and its
     # maintained standard browser transport, with certificate verification on.
     from curl_cffi import requests
-    session=requests.Session(impersonate='chrome',headers={'Referer':referer})
+    session=requests.Session(impersonate='chrome',http_version='v2',trust_env=False,headers={'Referer':referer,**(headers or {})})
     response=None
     try:
         for _ in range(4):
@@ -3131,7 +3136,7 @@ def _playwright_provider_source(provider,page_url,*,quality=None,inspect_only=Fa
     timeout=12000 if deadline is None else min(12000,max(1,int((deadline-time.monotonic())*1000)))
     captured={'phase':'inactive','bootstrap':[],'selected':[]}
     with sync_playwright() as playwright:
-        browser=playwright.chromium.launch(headless=True,channel='chromium',timeout=timeout)
+        browser=playwright.chromium.launch(headless=True,channel='chrome',timeout=timeout)
         try:
             context=browser.new_context(accept_downloads=False)
             def filter_request(route):
@@ -3460,6 +3465,26 @@ def custom_download_failure(error):
     wrapped = re.fullmatch(r'Provider request failed \(HTTP (403|404|410|429|500|502|503|504)\)\.',str(error))
     if wrapped: return 'source_http_'+wrapped.group(1)
     return known.get(str(error),'source_download_failed')
+
+
+def source_browse_failure(error):
+    """Public diagnostic without exception messages, response bodies or signed URLs."""
+    if isinstance(error,urllib.error.HTTPError):
+        status=error.code if isinstance(error.code,int) and 100<=error.code<=599 else 'unknown'
+        return 'The source website returned HTTP '+str(status)+'.'
+    code=custom_download_failure(error)
+    messages={
+        'source_access_challenge':'The source returned an access challenge instead of its video catalog.',
+        'source_browser_missing':'The source browser runtime is unavailable on this runner.',
+        'source_timeout':'The source website did not respond before the request deadline.',
+        'source_connection_failed':'The source connection was interrupted.',
+    }
+    known={
+        'The standard browser runtime is required for JOSPorn':'The source browser runtime is unavailable on this runner.',
+        'Provider page did not render its category navigation':'The source page did not render its catalog navigation before the deadline.',
+        'Provider returned no usable categories':'The source page did not contain recognized categories.',
+    }
+    return messages.get(code,known.get(str(error),'The source catalog could not be read ('+type(error).__name__+').'))
 
 
 def download_custom_media_source(provider, page_url, quality, folder, cancel, progress, *, deadline=None, on_resolved=None):
@@ -4317,9 +4342,14 @@ class Worker:
         try:
             _phase.set('fetching a source listing')
             result = browse_listing(task, cancel_check=self.stop.is_set, deadline=self.deadline - 30)
+        except StopWork:
+            return
         except Exception as error:
             report_failure(error, phase='fetching a source listing')
-            result = {'items': [], 'hasNext': False, 'nextOffset': None, 'error': type(error).__name__}
+            provider=task.get('provider') if task.get('provider') in CUSTOM_SOURCE_SITES else 'catalog'
+            safe=source_browse_failure(error)
+            print('Flow browse failure provider='+provider+' detail='+safe, file=sys.stderr, flush=True)
+            result = {'items': [], 'hasNext': False, 'nextOffset': None, 'error': safe}
         try:
             self.api('/browse/' + task['id'] + '/result', {'claimToken': task['claimToken'], **result})
         except Exception as error:

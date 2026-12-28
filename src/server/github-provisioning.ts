@@ -81,7 +81,7 @@ jobs:
         if: steps.probe.outputs.browser_required == 'true' || steps.probe.outputs.has_work == 'true'
         run: |
           python -m pip install --disable-pip-version-check 'playwright==1.66.1'
-          python -m playwright install --with-deps chromium
+          python -m playwright install --with-deps chrome
           echo 'FLOW_CUSTOM_PLAYWRIGHT_ENABLED=1' >> "$GITHUB_ENV"
       - name: Run finite worker
         if: steps.probe.outputs.has_work == 'true'

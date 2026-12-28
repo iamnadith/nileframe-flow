@@ -67,11 +67,11 @@ test('invalid or missing dispatch slots cannot reach runner allocation',()=>{
   const github=simulator();for(const slot of [undefined,'','0','6','01','1.0','-1','arbitrary','1\n'])github.trigger('workflow_dispatch',slot);
   github.trigger('push','1');assert.equal(github.running.size,0);
 });
-test('Reusable workers install Chromium only after a probe confirms due work',()=>{
+test('Reusable workers install standard Chrome only after a probe confirms due work',()=>{
   const source=generated();
   assert.match(source,/if: steps\.probe\.outputs\.browser_required == 'true'/);
   assert.match(source,/playwright==1\.66\.1/);
-  assert.match(source,/python -m playwright install --with-deps chromium/);
+  assert.match(source,/python -m playwright install --with-deps chrome/);
   assert.match(source,/FLOW_CUSTOM_PLAYWRIGHT_ENABLED=1/);
   assert.ok(source.indexOf('Install browser runtime for reusable workers')<source.indexOf('Run finite worker'));
   assert.equal((source.match(/Install browser runtime for reusable workers/g)||[]).length,1);

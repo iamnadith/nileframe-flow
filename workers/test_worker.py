@@ -1463,7 +1463,7 @@ class BrowseContract(unittest.TestCase):
             with patch.object(SITES['JableTV']['browser'], 'fetch_page', side_effect=RuntimeError('private provider detail')):
                 worker.browse(self.task())
             self.assertEqual(reports[0][0], '/browse/browse-fixture/result')
-            self.assertEqual(reports[0][1], {'claimToken': 'c' * 43, 'items': [], 'hasNext': False, 'nextOffset': None, 'error': 'RuntimeError'})
+            self.assertEqual(reports[0][1], {'claimToken': 'c' * 43, 'items': [], 'hasNext': False, 'nextOffset': None, 'error': 'The source catalog could not be read (RuntimeError).'})
             worker.api = lambda *_args: (_ for _ in ()).throw(runner.RemoteError(409, 'stale'))
             with patch.object(runner, 'browse_listing', return_value={'items': [], 'hasNext': False, 'nextOffset': None}):
                 worker.browse(self.task())
@@ -2449,6 +2449,51 @@ class HQSourceAdapterContract(unittest.TestCase):
         self.assertEqual(item['quality'],{'status':'unavailable','options':[]})
         self.assertEqual(item['metadata']['patch']['title'],'Source EPISODE-123 title')
         self.assertEqual(item['referenceCode'],'')
+
+
+class HostedSourceParityRegression(unittest.TestCase):
+    def test_hq_transport_applies_reference_public_request_headers(self):
+        with patch.object(runner,'_curl_source_open') as opened:
+            runner._hq_open('https://hqporner.com/')
+        self.assertEqual(opened.call_args.kwargs['referer'],'https://hqporner.com/')
+        self.assertIn('Chrome/93.0.4577.63',opened.call_args.kwargs['headers']['User-Agent'])
+
+    def test_jos_waits_for_normal_navigation_after_initial_non_success(self):
+        import types,sys
+        from unittest.mock import MagicMock
+        class BrowserTimeout(Exception):pass
+        manager=MagicMock();playwright=manager.__enter__.return_value
+        browser=playwright.chromium.launch.return_value
+        page=browser.new_context.return_value.new_page.return_value
+        page.goto.return_value.status=503
+        page.url='https://josporn.club/'
+        page.content.return_value='<aside id="leftcategories"><a href="/amateur/">Amateur</a></aside>'
+        module=types.SimpleNamespace(sync_playwright=lambda:manager,TimeoutError=BrowserTimeout)
+        with patch.dict(sys.modules,{'playwright.sync_api':module}),patch.object(runner,'custom_playwright_available',return_value=True):
+            soup=runner._jos_rendered_html('https://josporn.club/')
+        self.assertEqual(playwright.chromium.launch.call_args.kwargs['channel'],'chrome')
+        page.locator.return_value.first.wait_for.assert_called_once()
+        self.assertIsNotNone(soup.select_one('#leftcategories a'))
+        browser.close.assert_called_once()
+
+    def test_browse_diagnostics_preserve_status_without_private_error_text(self):
+        secret='DO_NOT_PRINT_PRIVATE_URL_OR_TOKEN'
+        err=urllib.error.HTTPError('https://private.test/'+secret,403,secret,{},None)
+        self.assertEqual(runner.source_browse_failure(err),'The source website returned HTTP 403.')
+        self.assertNotIn(secret,runner.source_browse_failure(ValueError(secret)))
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            with patch.object(runner,'browse_listing',side_effect=err),patch.object(worker,'api') as api,redirect_stderr(io.StringIO()) as logs:
+                worker.browse({'id':'fixture','provider':'HQPorner','claimToken':'c'*43})
+            self.assertEqual(api.call_args.args[1]['error'],'The source website returned HTTP 403.')
+            self.assertNotIn(secret,logs.getvalue())
+
+    def test_stopping_browse_does_not_publish_a_source_failure(self):
+        with TemporaryDirectory() as root:
+            worker=runner.Worker('https://flow.example.test','fixture',root)
+            with patch.object(runner,'browse_listing',side_effect=runner.StopWork()),patch.object(worker,'api') as api:
+                worker.browse({'id':'fixture','provider':'JOSPorn','claimToken':'c'*43})
+            api.assert_not_called()
 
 if __name__ == '__main__':
     unittest.main()
