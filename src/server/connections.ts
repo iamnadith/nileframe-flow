@@ -8,6 +8,9 @@ export const settingsInput = z.object({ dashboard: z.string().url(), clientId: z
 type Settings = z.infer<typeof settingsInput> & {instanceId:string};
 type Tokens = { access_token: string; refresh_token?: string; expires_in: number };
 export async function getSettings(env: Env): Promise<Settings | null> {
+  return (await getSettingsRecord(env))?.settings??null;
+}
+export async function getSettingsRecord(env: Env) {
   let row=await env.DB.prepare('SELECT value FROM settings WHERE id=1').first<{value:string}>();
   if(!row && env.NILEFRAME_DASHBOARD_URL) {
     const value={dashboard:origin(env.NILEFRAME_DASHBOARD_URL,env),instanceId:crypto.randomUUID()};
@@ -17,7 +20,8 @@ export async function getSettings(env: Env): Promise<Settings | null> {
   if(!row) return null;
   const saved=await unseal<Settings>(env,row.value,'settings');
   const configured=env.NILEFRAME_DASHBOARD_URL?origin(env.NILEFRAME_DASHBOARD_URL,env):saved.dashboard;
-  return configured===saved.dashboard?saved:{dashboard:configured,instanceId:saved.instanceId};
+  const settings:Settings=configured===saved.dashboard?saved:{dashboard:configured,instanceId:saved.instanceId};
+  return {settings,encrypted:row.value};
 }
 export async function saveSettings(env: Env, input: z.infer<typeof settingsInput>) {
   const old=await getSettings(env); const value={...input,instanceId:old?.instanceId??input.instanceId??crypto.randomUUID(),dashboard:origin(env.NILEFRAME_DASHBOARD_URL||input.dashboard,env)};

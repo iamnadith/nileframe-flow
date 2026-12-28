@@ -1,3 +1,5 @@
+import {sourceCatalog} from '../lib/source-catalog';
+import {configurationSourceSite} from '../lib/transfer-configuration';
 import {candidateMatchesMapping} from './metadata-job-mapping';
 import {metadataMappingSnapshotInput} from './metadata-mappings';
 import {metadataContentIdentity,metadataContentIdentityHash} from './metadata-content-identity';
@@ -288,26 +290,83 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
 workerTasks.post('/scans/claim',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
   const token=random();
-  const watcher=await c.env.DB.prepare(`UPDATE watchers SET scan_token=?,scan_account=?,scan_until=?,scan_run_id=? WHERE id=(SELECT id FROM watchers
-    WHERE enabled=1 AND ${sourceScanCompatibleSql(c.req.header(sourceProtocolHeader))} AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?) ORDER BY next_scan LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,provider,category,baseline`)
+  const watcher=await c.env.DB.prepare(`WITH claimed AS (UPDATE watchers SET scan_token=?,scan_account=?,scan_until=?,scan_run_id=? WHERE id=(SELECT id FROM watchers
+    WHERE enabled=1 AND ${sourceScanCompatibleSql(c.req.header(sourceProtocolHeader))} AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?) ORDER BY next_scan LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,provider,category,baseline)
+    SELECT claimed.*,ARRAY(SELECT source_url FROM discoveries WHERE watcher_id=claimed.id ORDER BY first_seen DESC,source_url LIMIT 200) AS "knownUrls" FROM claimed`)
     .bind(await digest(token),c.get('account'),now()+120,c.get('workerRun'),now(),now()).first();
   return c.json({scan:watcher?{...watcher,claimToken:token}:null});
 });
+const scanItem=z.object({url:z.string().url().max(2048),title:z.string().min(1).max(200),referenceCode:z.string().max(255).default(''),publishedAt:z.number().int().nonnegative().nullable()});
 workerTasks.post('/scans/:id/result',async c=>{
-  const input=z.object({claimToken:z.string().length(43),complete:z.boolean().default(true),error:z.string().max(300).optional(),items:z.array(z.object({url:z.string().url().max(2048),title:z.string().min(1).max(200),referenceCode:z.string().max(255).default(''),publishedAt:z.number().int().nonnegative().nullable()})).max(100)}).parse(await boundedJson(c.req.raw,128000));
-  const watcher=await c.env.DB.prepare('SELECT * FROM watchers WHERE id=? AND enabled=1 AND scan_account=? AND scan_token=? AND scan_until>?')
-    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{id:string;panel_id:string;baseline:number;interval_minutes:number}>();
+  const input=z.object({claimToken:z.string().length(43),complete:z.boolean().default(true),error:z.string().min(1).max(300).optional(),
+    firstPageUrls:z.array(scanItem.shape.url).max(200).optional(),items:z.array(scanItem).max(100)}).parse(await boundedJson(c.req.raw,512000));
+  const scanHash=await digest(input.claimToken);
+  const watcher=await c.env.DB.prepare(`SELECT w.*,t.first_page_urls,c.settings->'undatedArrivals' AS arrivals FROM watchers w
+    LEFT JOIN watcher_configuration_targets t ON t.watcher_id=w.id AND t.active=1
+    LEFT JOIN watcher_configurations c ON c.id=t.configuration_id AND c.enabled=1
+    WHERE w.id=? AND w.enabled=1 AND w.scan_account=? AND w.scan_token=? AND w.scan_until>?`)
+    .bind(c.req.param('id'),c.get('account'),scanHash,now()).first<{id:string;panel_id:string;baseline:number;interval_minutes:number;quality:string;provider:string;category:string;arrivals:boolean|null;first_page_urls:string[]|null}>();
   if(!watcher)throw new HTTPException(409,{message:'The watcher stopped or its scan claim expired.'});
+  const custom=sourceCatalog.find(site=>site.id===watcher.provider)?.type==='other';
+  const arrivals=watcher.arrivals===true&&custom&&['HQPorner','JOSPorn','JoysPorn','RexPorn','FullPorn'].includes(watcher.provider)&&
+    (watcher.category==='feed:latest'||watcher.category.startsWith('category:'));
+  const page=arrivals&&input.complete&&!input.error&&input.firstPageUrls?.length?input.firstPageUrls:null;
+  if(page&&(new Set(page).size!==page.length||page.some(url=>configurationSourceSite(url)!==watcher.provider||new URL(url).hash)))
+    throw new HTTPException(400,{message:'The watcher first page contains duplicate or unrelated source URLs.'});
   let queued=0,review=0;
-  for(const item of input.items){
+  type Item=z.infer<typeof scanItem>;
+  const enqueue=async(item:Item)=>{
+    await createJob(c.env,jobInput.parse({sourceUrl:item.url,title:item.title,panelId:watcher.panel_id,quality:watcher.quality,referenceCode:custom?'':item.referenceCode||inferReferenceCode(item.title,item.url)}),watcher.id,scanHash);
+    queued++;
+  };
+  // Save a whole page in one round trip. The source may repeat an item in
+  // multiple sections. A missing date cannot replace stronger evidence.
+  const unique=new Map<string,Item>();
+  for(const item of input.items)if(!unique.has(item.url)||item.publishedAt!==null)unique.set(item.url,item);
+  const discoveries=[];
+  for(const item of unique.values()){
     const state=item.publishedAt===null?'date_review':item.publishedAt<watcher.baseline?'history':item.publishedAt>now()+86400?'date_review':'queued';
-    await c.env.DB.prepare('INSERT INTO discoveries(watcher_id,source_url,data,state,first_seen) VALUES(?,?,?,?,?) ON CONFLICT(watcher_id,source_url) DO UPDATE SET data=excluded.data,state=excluded.state')
-      .bind(watcher.id,item.url,JSON.stringify(item),state,now()).run();
-    if(state==='queued'){await createJob(c.env,jobInput.parse({sourceUrl:item.url,title:item.title,panelId:watcher.panel_id,referenceCode:inferReferenceCode(item.title,item.url)}),watcher.id,await digest(input.claimToken));queued++;}
-    if(state==='date_review')review++;
+    if(state==='queued')await enqueue(item);
+    discoveries.push({item,state});
   }
-  await c.env.DB.prepare(`UPDATE watchers SET last_scan=CASE WHEN ?=1 AND ?::text IS NULL THEN ? ELSE last_scan END,next_scan=CASE WHEN ?=1 THEN ? ELSE next_scan END,
-    scan_error=?,scan_until=CASE WHEN ?=1 THEN NULL ELSE ?::bigint END,scan_token=CASE WHEN ?=1 THEN NULL ELSE scan_token END WHERE id=? AND scan_token=?`)
-    .bind(input.complete?1:0,input.error??null,now(),input.complete?1:0,now()+(input.error?900:watcher.interval_minutes*60),input.error??null,input.complete?1:0,now()+120,input.complete?1:0,watcher.id,await digest(input.claimToken)).run();
+  const reviewed=new Set<string>();
+  if(discoveries.length){
+    const saved=await c.env.DB.prepare(`WITH claimed AS (SELECT id FROM watchers WHERE id=? AND enabled=1 AND scan_token=? AND scan_until>? FOR SHARE)
+      INSERT INTO discoveries(watcher_id,source_url,data,state,first_seen,undated_scan)
+      SELECT claimed.id,v->'item'->>'url',(v->'item')::text,v->>'state',?,
+        CASE WHEN v->'item'->>'publishedAt' IS NULL THEN ?::text END
+      FROM claimed CROSS JOIN jsonb_array_elements(?::jsonb) v
+      ON CONFLICT(watcher_id,source_url) DO UPDATE SET data=excluded.data,state=excluded.state,undated_scan=NULL
+      WHERE excluded.data::jsonb->>'publishedAt' IS NOT NULL RETURNING source_url,state`)
+      .bind(watcher.id,scanHash,now(),now(),arrivals?scanHash:null,JSON.stringify(discoveries)).all<{source_url:string;state:string}>();
+    for(const row of saved.results)if(row.state==='date_review')reviewed.add(row.source_url);
+    review=reviewed.size;
+  }
+  if(page){
+    const previous=new Set(watcher.first_page_urls??[]),anchor=page.findIndex(url=>previous.has(url));
+    // Require exact discovery evidence, even for URLs omitted from the worker's
+    // current batch because they were already known. Never infer a date.
+    const rows=await c.env.DB.prepare(`SELECT source_url,data,state,undated_scan FROM discoveries WHERE watcher_id=?
+      AND source_url IN (SELECT jsonb_array_elements_text(?::jsonb))`).bind(watcher.id,JSON.stringify(page))
+      .all<{source_url:string;data:string;state:string;undated_scan:string|null}>();
+    const byUrl=new Map(rows.results.map(row=>[row.source_url,row]));
+    if(byUrl.size!==page.length)throw new HTTPException(400,{message:'The watcher first page includes unknown items.'});
+    for(const url of page.slice(0,Math.max(0,anchor))){
+      const row=byUrl.get(url)!;
+      if(row.state!=='date_review'||row.undated_scan!==scanHash)continue;
+      const item=scanItem.parse(JSON.parse(row.data));
+      if(item.url!==url||item.publishedAt!==null)continue;
+      await enqueue(item);
+      await c.env.DB.prepare("UPDATE discoveries SET state='queued',undated_scan=NULL WHERE watcher_id=? AND source_url=? AND undated_scan=?")
+        .bind(watcher.id,url,scanHash).run();
+      if(reviewed.has(url))review--;
+    }
+  }
+  const saved=await c.env.DB.prepare(`WITH finished AS (UPDATE watchers SET last_scan=CASE WHEN ?=1 AND ?::text IS NULL THEN ? ELSE last_scan END,next_scan=CASE WHEN ?=1 THEN ? ELSE next_scan END,
+    scan_error=?,scan_until=CASE WHEN ?=1 THEN NULL ELSE ?::bigint END,scan_token=CASE WHEN ?=1 THEN NULL ELSE scan_token END WHERE id=? AND scan_token=? AND enabled=1 AND scan_until>? RETURNING id),
+    baseline AS (UPDATE watcher_configuration_targets t SET first_page_urls=?::jsonb FROM finished WHERE t.watcher_id=finished.id AND t.active=1 AND ?)
+    SELECT id FROM finished`)
+    .bind(input.complete?1:0,input.error??null,now(),input.complete?1:0,now()+(input.error?900:watcher.interval_minutes*60),input.error??null,input.complete?1:0,now()+120,input.complete?1:0,watcher.id,scanHash,now(),page?JSON.stringify(page):null,!!page).first();
+  if(!saved)throw new HTTPException(409,{message:'The watcher stopped or its scan claim expired.'});
   return c.json({queued,review});
 });

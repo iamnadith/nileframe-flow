@@ -1,3 +1,5 @@
+import {transferDeletionRoutes} from './transfer-deletions';
+import {watcherConfigurationRoutes,watcherMutation} from './watcher-configurations';
 import {metadataMappingRoutes,metadataMappingSnapshot} from './metadata-mappings';
 import {metadataJobMappingRoutes} from './metadata-job-mapping';
 import {transferConfigurationRoutes} from './transfer-configurations';
@@ -10,7 +12,7 @@ import { HTTPException } from 'hono/http-exception';
 import { z, ZodError } from 'zod';
 import type { ContextEnv } from './types';
 import { boundedJson, digest, externalJson, now, random, seal } from './security';
-import { DashboardAuthorizationError,destination, getSettings, saveSettings, settingsInput, syncPanels } from './connections';
+import { DashboardAuthorizationError,destination, getSettings, getSettingsRecord, saveSettings, settingsInput, syncPanels } from './connections';
 import {resumeConnectionJobs} from './connection-recovery';
 import { appendEvent, checkpoint, checkpointInput, claimJob, controlJob, createJob, jobInput, requireClaim,publicJob } from './jobs';
 import { githubRoutes, exchangeRunner } from './github';
@@ -68,6 +70,8 @@ app.use('/api/*',async(c,next)=>{
   }}
 });
 app.route('/api',operator);
+app.route('/api',watcherConfigurationRoutes);
+app.route('/api',transferDeletionRoutes);
 app.get('/api/health',async c=>{
   await c.env.DB.prepare('SELECT 1 AS ready').first();
   return c.json({name:'Nileframe Flow',version:1,release:'source-page-metadata-v1',status:'ok',database:'ready',workerVersion:desiredWorkerVersion(c.env)});
@@ -86,27 +90,47 @@ app.route('/api',uploadRoutes);
 app.post('/api/worker/exchange',async c=>c.json(await exchangeRunner(c.env,await boundedJson(c.req.raw))));
 app.get('/api/settings',async c=>{ const settings=await getSettings(c.env); return c.json({dashboard:settings?.dashboard??'',configuredByEnvironment:!!c.env.NILEFRAME_DASHBOARD_URL,clientId:settings?.clientId??'',hasSecret:!!settings?.clientSecret,callbackUrl:c.env.PUBLIC_ORIGIN+'/api/connect/callback'}); });
 app.put('/api/settings',async c=>{ await saveSettings(c.env,settingsInput.parse(await boundedJson(c.req.raw))); return c.json({ok:true}); });
+const dashboardScopes=(mediaDelete:boolean)=>'profile email panels:read media:upload media:metadata offline_access'+(mediaDelete?' media:delete':'');
 app.get('/api/connect/start',async c=>{
+  const permission=c.req.queries('permission')??[];
+  if(permission.length>1||permission.length&&permission[0]!=='media-delete')throw new HTTPException(400,{message:'Unknown Dashboard permission.'});
+  const mediaDelete=permission[0]==='media-delete';
   const settings=await getSettings(c.env); if(!settings) throw new HTTPException(409,{message:'Configure the Nileframe client first.'});
   const discovery=await externalJson(settings.dashboard+'/.well-known/oauth-authorization-server');
   if(discovery.issuer!==settings.dashboard || discovery.token_endpoint!==settings.dashboard+'/api/v1/oauth/token') throw new HTTPException(409,{message:'The dashboard discovery issuer does not match.'});
-  const state=random(),verifier=random(),enrollment=!settings.clientId||!settings.clientSecret;
-  await c.env.DB.prepare('INSERT INTO oauth_states(hash,session_hash,verifier,expires_at,dashboard,enrollment) VALUES(?,?,?,?,?,?)').bind(await digest(state),c.get('session'),verifier,now()+300,settings.dashboard,enrollment?1:0).run();
+  const state=random(),verifier=random(),enrollment=mediaDelete||!settings.clientId||!settings.clientSecret;
+  await c.env.DB.prepare('INSERT INTO oauth_states(hash,session_hash,verifier,expires_at,dashboard,enrollment,media_delete,expected_client,instance_id) VALUES(?,?,?,?,?,?,?,?,?)')
+    .bind(await digest(state),c.get('session'),verifier,now()+300,settings.dashboard,enrollment?1:0,mediaDelete,settings.clientId??null,settings.instanceId).run();
   const challenge=btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(verifier))))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
   const url=new URL(settings.dashboard+(enrollment?'/applications/connect':'/oauth/authorize')); url.search=new URLSearchParams({
     ...(enrollment?{name:'Nileframe Flow',instance_id:settings.instanceId,client_type:'confidential'}:{response_type:'code',client_id:settings.clientId!}),
-    redirect_uri:c.env.PUBLIC_ORIGIN+'/api/connect/callback',scope:'profile email panels:read media:upload media:metadata offline_access',state,code_challenge:challenge,code_challenge_method:'S256'}).toString();
+    redirect_uri:c.env.PUBLIC_ORIGIN+'/api/connect/callback',scope:dashboardScopes(mediaDelete),state,code_challenge:challenge,code_challenge_method:'S256'}).toString();
   return c.redirect(url.href);
 });
 app.get('/api/connect/callback',async c=>{
   const state=c.req.query('state')??'',code=c.req.query('code')??'';
-  const entry=await c.env.DB.prepare('DELETE FROM oauth_states WHERE hash=? AND session_hash=? AND expires_at>? RETURNING verifier,dashboard,enrollment')
-    .bind(await digest(state),c.get('session'),now()).first<{verifier:string;dashboard:string;enrollment:number}>();
-  const settings=await getSettings(c.env);
-  if(!entry || !settings || entry.dashboard!==settings.dashboard || c.req.query('iss')!==settings.dashboard || !/^[A-Za-z0-9_-]{43}$/.test(code)) throw new HTTPException(400,{message:'The connection response expired or did not match. Start again.'});
+  const entry=await c.env.DB.prepare('DELETE FROM oauth_states WHERE hash=? AND session_hash=? AND expires_at>? RETURNING verifier,dashboard,enrollment,media_delete,expected_client,instance_id')
+    .bind(await digest(state),c.get('session'),now()).first<{verifier:string;dashboard:string;enrollment:number;media_delete:boolean;expected_client:string|null;instance_id:string|null}>();
+  const record=await getSettingsRecord(c.env),settings=record?.settings;
+  if(!entry || !record || !settings || entry.dashboard!==settings.dashboard || entry.instance_id!==settings.instanceId ||
+    entry.expected_client!==(settings.clientId??null) || c.req.query('iss')!==settings.dashboard || !/^[A-Za-z0-9_-]{43}$/.test(code)) throw new HTTPException(400,{message:'The connection response expired or did not match. Start again.'});
   const tokens=await externalJson(settings.dashboard+(entry.enrollment?'/api/v1/applications/enrollment':'/api/v1/oauth/token'),{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({
     ...(!entry.enrollment?{grant_type:'authorization_code',client_id:settings.clientId!,client_secret:settings.clientSecret!}:{}),code,code_verifier:entry.verifier,redirect_uri:c.env.PUBLIC_ORIGIN+'/api/connect/callback'})});
-  if(entry.enrollment) await saveSettings(c.env,{dashboard:settings.dashboard,instanceId:settings.instanceId,clientId:tokens.clientId,clientSecret:tokens.clientSecret});
+  if(entry.enrollment){
+    if(entry.expected_client && tokens?.clientId!==entry.expected_client)throw new HTTPException(409,{message:'Use the Dashboard account that originally connected this Flow instance. The existing client was preserved.'});
+    const value=settingsInput.safeParse({...settings,clientId:tokens?.clientId,clientSecret:tokens?.clientSecret});
+    if(!value.success||!value.data.clientId||!value.data.clientSecret||tokens.dashboardUrl!==settings.dashboard)
+      throw new HTTPException(502,{message:'The Dashboard returned an invalid client registration.'});
+    // Enrollment redeems a rotating client secret. Preserve that credential
+    // even if subsequent grant checks fail, without replacing newer settings.
+    const saved=await c.env.DB.prepare('UPDATE settings SET value=?,updated_at=? WHERE id=1 AND value=?')
+      .bind(await seal(c.env,value.data,'settings'),now(),record.encrypted).run();
+    if(!saved.meta.changes)throw new HTTPException(409,{message:'Dashboard settings changed during authorization. Start again.'});
+  }
+  const granted=typeof tokens?.scope==='string'?new Set<string>(tokens.scope.split(/\s+/)):new Set<string>();
+  const requested=dashboardScopes(entry.media_delete).split(' ');
+  if(granted.size!==requested.length||requested.some(scope=>!granted.has(scope)))
+    throw new HTTPException(409,{message:'The Dashboard granted different permissions than requested. Reconnect with the intended permissions.'});
   const me=await externalJson(settings.dashboard+'/api/v1/me',{headers:{authorization:'Bearer '+tokens.access_token}});
   if(!me.sub || !tokens.refresh_token) throw new HTTPException(502,{message:'The dashboard returned an incomplete connection.'});
   const id=await digest(settings.dashboard+'\n'+me.sub);
@@ -187,22 +211,15 @@ app.put('/api/watchers/:id/metadata-mapping',async c=>{
   const watcher=await c.env.DB.prepare('SELECT panel_id FROM watchers WHERE id=?').bind(c.req.param('id')).first<{panel_id:string}>();
   if(!watcher)throw new HTTPException(404,{message:'Watcher not found.'});
   await metadataMappingSnapshot(c.env,watcher.panel_id,metadataMappingId);
-  const updated=await c.env.DB.prepare('UPDATE watchers SET metadata_mapping_id=? WHERE id=? AND (scan_until IS NULL OR scan_until<?) RETURNING id').bind(metadataMappingId,c.req.param('id'),now()).first();
+  const updated=await watcherMutation(()=>c.env.DB.prepare("SELECT flow_mutate_legacy_watcher(?,'mapping',?,?) AS watcher").bind(c.req.param('id'),now(),metadataMappingId).first());
   if(!updated)throw new HTTPException(409,{message:'A watcher scan is active. Stop it before changing the mapping.'});
   return c.json({ok:true});
 });
 app.post('/api/watchers/:id/control',async c=>{
   const {operation}=z.object({operation:z.enum(['start','stop','scan'])}).parse(await boundedJson(c.req.raw));
-  if(operation!=='stop'&&!await c.env.DB.prepare('SELECT id FROM watchers WHERE id=? AND metadata_mapping_id IS NOT NULL').bind(c.req.param('id')).first())throw new HTTPException(409,{message:'Choose a metadata mapping before starting this watcher.'});
-  const statements=[c.env.DB.prepare(`UPDATE watchers SET enabled=CASE WHEN ?='start' THEN 1 WHEN ?='stop' THEN 0 ELSE enabled END,
-    scan_token=CASE WHEN ?='stop' THEN NULL ELSE scan_token END,scan_until=CASE WHEN ?='stop' THEN NULL ELSE scan_until END,
-    next_scan=CASE WHEN ? IN ('start','scan') THEN ? ELSE next_scan END WHERE id=? RETURNING *`)
-    .bind(operation,operation,operation,operation,operation,now(),c.req.param('id'))];
-  if(operation==='stop')statements.push(c.env.DB.prepare("UPDATE jobs SET status=CASE WHEN status='running' THEN 'pause_requested' ELSE 'paused' END,paused_by_watcher=1 WHERE watcher_id=? AND status IN ('queued','running')").bind(c.req.param('id')));
-  if(operation==='start')statements.push(c.env.DB.prepare("UPDATE jobs SET status=CASE WHEN status='pause_requested' THEN 'running' ELSE 'queued' END,paused_by_watcher=0,available_at=? WHERE watcher_id=? AND status IN ('paused','pause_requested') AND paused_by_watcher=1").bind(now(),c.req.param('id')));
-  const result=(await c.env.DB.batch(statements))[0].results[0];
-  if(!result)throw new HTTPException(404,{message:'Watcher not found.'});
-  return c.json({watcher:result});
+  const result=await watcherMutation(()=>c.env.DB.prepare('SELECT flow_mutate_legacy_watcher(?,?,?) AS watcher')
+    .bind(c.req.param('id'),operation,now()).first<{watcher:unknown}>());
+  return c.json({watcher:result!.watcher});
 });
 
 // Worker runtime credentials are separate from browser sessions and never

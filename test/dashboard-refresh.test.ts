@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
 import {connect,database} from '../src/server/database';
-import {dashboardTokens,DashboardAuthorizationError,saveSettings} from '../src/server/connections';
-import {now,seal} from '../src/server/security';
+import {dashboardTokens,DashboardAuthorizationError,getSettings,saveSettings} from '../src/server/connections';
+import {digest,now,seal} from '../src/server/security';
+import {app} from '../src/server/index';
 import type {Env} from '../src/server/types';
 
 test('Dashboard rotating grants preserve authorization boundaries through failures',async t=>{
@@ -64,5 +65,64 @@ test('Dashboard rotating grants preserve authorization boundaries through failur
  await t.test('concurrent reconnect survives an old rejected refresh',async()=>{
   await install();const original=globalThis.fetch;globalThis.fetch=async()=>{await install('callback');await db.prepare("UPDATE connections SET expires_at=? WHERE id='fixture'").bind(now()+900).run();throw Error('Old request failed');};
   try{assert.equal((await dashboardTokens(env,'fixture')).token,'callback');assert.equal((await status())?.status,'connected');}finally{globalThis.fetch=original;}
+ });
+ await t.test('optional deletion enrollment binds the client, scope and one-time callback',async t=>{
+  const original=globalThis.fetch,hub=env.NILEFRAME_DASHBOARD_URL!,previous=await getSettings(env);
+  t.after(()=>{globalThis.fetch=original;});
+  assert.ok(previous?.clientId);
+  const baseline='profile email panels:read media:upload media:metadata offline_access',elevated=baseline+' media:delete';
+  await db.prepare('INSERT INTO sessions(hash,expires_at) VALUES(?,?)').bind(await digest('fixture'),now()+600).run();
+  const call=(path:string)=>app.request(env.PUBLIC_ORIGIN+'/api/connect/'+path,{headers:{Cookie:'__Host-nileframe-flow=fixture'}},env);
+  const begin=async(extra='')=>{
+   const response=await call('start'+extra);
+   assert.equal(response.status,302);
+   return new URL(response.headers.get('location')!);
+  };
+  const callback=(target:URL)=>call('callback?'+new URLSearchParams({iss:hub,state:target.searchParams.get('state')!,code:'c'.repeat(43)}));
+  let client=previous.clientId,scope=elevated,redemptions=0,identityReads=0;
+  globalThis.fetch=async(input,init)=>{
+   const url=String(input);
+   if(url===hub+'/.well-known/oauth-authorization-server')return Response.json({issuer:hub,token_endpoint:hub+'/api/v1/oauth/token'});
+   if(url===hub+'/api/v1/applications/enrollment'||url===hub+'/api/v1/oauth/token'){
+    redemptions++;
+    const form=new URLSearchParams(String(init?.body));
+    assert.equal(form.get('code_verifier')?.length,43);
+    assert.equal(form.has('client_secret'),url.endsWith('/token'));
+    return Response.json({clientId:client,clientSecret:'r'.repeat(43),dashboardUrl:hub,scope,access_token:'access',refresh_token:'refresh',expires_in:900});
+   }
+   if(url===hub+'/api/v1/me'){identityReads++;return Response.json({sub:'connected-user',name:'Account'});}
+   if(url===hub+'/api/v1/panels')return Response.json({panels:[]});
+   throw new Error('Unexpected request');
+  };
+  assert.equal((await call('start?permission=invalid')).status,400);
+  assert.equal((await call('start?permission=media-delete&permission=media-delete')).status,400);
+  const standard=await begin();
+  assert.equal(standard.pathname,'/oauth/authorize');
+  assert.equal(standard.searchParams.get('scope'),baseline);
+  assert.equal(standard.searchParams.get('client_id'),previous.clientId);
+  assert.equal((await callback(standard)).status,409,'reject an unexpected delete grant');
+  const upgrade=await begin('?permission=media-delete');
+  assert.equal(upgrade.pathname,'/applications/connect');
+  assert.equal(upgrade.searchParams.get('instance_id'),previous.instanceId);
+  assert.equal(upgrade.searchParams.get('scope'),elevated);
+  client='nf_client_'+'d'.repeat(32);
+  assert.equal((await callback(upgrade)).status,409);
+  assert.deepEqual(await getSettings(env),previous);
+  client=previous.clientId;
+  assert.equal((await callback(upgrade)).status,400);
+  assert.equal(redemptions,2);
+  assert.equal(identityReads,0);
+  const accepted=await begin('?permission=media-delete');
+  assert.equal((await callback(accepted)).status,302);
+  assert.deepEqual(await getSettings(env),{...previous,clientSecret:'r'.repeat(43)});
+  assert.equal(identityReads,1);
+  scope=baseline;
+  const reconnect=await begin();
+  assert.equal(reconnect.searchParams.get('scope'),baseline);
+  assert.equal((await callback(reconnect)).status,302);
+  const stale=await begin('?permission=media-delete');
+  await saveSettings(env,{...previous,clientId:'nf_client_'+'f'.repeat(32)});
+  assert.equal((await callback(stale)).status,400);
+  assert.equal(redemptions,4);
  });
 });

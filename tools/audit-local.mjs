@@ -11,7 +11,7 @@ import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),folder=join(root,'.runtime');
-const dashboardRoot=resolve(root,'../nileframe-dashboard'),panelRoot=join(folder,'media-panel');
+const dashboardRoot=resolve(process.env.FLOW_AUDIT_DASHBOARD_SOURCE||resolve(root,'../nileframe-dashboard')),panelRoot=join(folder,'media-panel');
 const panelSource=resolve(process.env.FLOW_AUDIT_PANEL_SOURCE||resolve(root,'../media-panel'));
 const panelBuild=process.env.FLOW_AUDIT_PANEL_BUILD?resolve(process.env.FLOW_AUDIT_PANEL_BUILD):null;
 const dashboardRequire=createRequire(join(dashboardRoot,'package.json')),apiRequire=createRequire(join(root,'package.json'));
@@ -139,20 +139,20 @@ if(process.argv.includes('--test-build')){
     assert.equal((await fetch(origin+'/api/health')).status,200);
     console.log('PASS Runtime API remains protected and healthy after the startup wake.');
   }finally{await cleanup();}
-}else if(['--test-source-details-ui','--test-transfer-config-ui','--test-library-videos-ui','--test-reset-ui','--test-site-browser','--test-metadata-ui','--test-console-ui','--test-group-mappings-ui','--test-panel-access-ui','--test-browse-runner-ui','--test-auth-recovery-ui'].some(flag=>process.argv.includes(flag))){
+}else if(['--test-watcher-configurations-ui','--test-source-details-ui','--test-transfer-config-ui','--test-library-videos-ui','--test-reset-ui','--test-site-browser','--test-metadata-ui','--test-console-ui','--test-group-mappings-ui','--test-panel-access-ui','--test-browse-runner-ui','--test-auth-recovery-ui'].some(flag=>process.argv.includes(flag))){
   try{
     const pg=await database(),flowPort=await port(),flowOrigin='http://127.0.0.1:'+flowPort;
     const migrate=processRun('migrate',process.execPath,['--import','tsx','scripts/migrate.ts'],{cwd:root,env:{...process.env,DATABASE_URL:pg.url}});
     assert.equal(await migrate.done,0,migrate.auditLog);
     const accountId=randomUUID(),connectionId=randomUUID(),token=secret(),key=secret(),encryptionSecret=randomBytes(32).toString('hex');
     const time=Math.floor(Date.now()/1000);
-    const mappingUi=process.argv.includes('--test-transfer-config-ui')||process.argv.includes('--test-source-details-ui');
+    const mappingUi=process.argv.includes('--test-watcher-configurations-ui')||process.argv.includes('--test-transfer-config-ui')||process.argv.includes('--test-source-details-ui');
     let panelOrigin='https://panel.example.test',connectionTokens='fixture-token';
     if(mappingUi){
       const fixturePort=await port();panelOrigin='http://127.0.0.1:'+fixturePort;
       storage=httpServer((request,response)=>{
         const path=new URL(request.url,panelOrigin).pathname;
-        if(request.headers.authorization!=='Bearer fixture-mapping-access'){response.writeHead(401);return response.end();}
+        if(path!=='/api/v1/integrations/capabilities'&&request.headers.authorization!=='Bearer fixture-mapping-access'){response.writeHead(401);return response.end();}
         response.setHeader('Content-Type','application/json');
         if(path==='/api/v1/integrations/capabilities'){response.end(JSON.stringify({metadataFields:['title','semanticDescription','performers','tags','categories','studio','referenceCode']}));return;}
         if(path==='/api/v1/integrations/groups'){response.end(JSON.stringify({revision:0,groups:[]}));return;}
@@ -170,7 +170,7 @@ if(process.argv.includes('--test-build')){
     const server=processRun('flow',process.execPath,[apiRequire.resolve('next/dist/bin/next'),'start','--hostname','127.0.0.1','--port',String(flowPort)],{cwd:root,env:{...process.env,NODE_ENV:'production',DATABASE_URL:pg.url,PUBLIC_ORIGIN:flowOrigin,SETUP_KEY:key,ENCRYPTION_KEY:encryptionSecret,ALLOW_LOOPBACK:'true',GITHUB_CLIENT_ID:'',GITHUB_CLIENT_SECRET:'',NILEFRAME_DASHBOARD_URL:''}});
     await waitHttp(flowOrigin+'/api/health',server);
     const metadataUi=process.argv.includes('--test-metadata-ui'),consoleUi=process.argv.includes('--test-console-ui'),groupMappingsUi=process.argv.includes('--test-group-mappings-ui'),panelAccessUi=process.argv.includes('--test-panel-access-ui');
-    const script=process.argv.includes('--test-source-details-ui')?'source-details-ui':process.argv.includes('--test-transfer-config-ui')?'transfer-config-ui':process.argv.includes('--test-library-videos-ui')?'library-videos-ui':process.argv.includes('--test-reset-ui')?'reset-ui':metadataUi?'metadata-ui':consoleUi?'console-ui':groupMappingsUi?'group-mappings-ui':panelAccessUi?'panel-access-ui':process.argv.includes('--test-browse-runner-ui')?'browse-runner-ui':process.argv.includes('--test-auth-recovery-ui')?'auth-recovery-ui':'site-browser';
+    const script=process.argv.includes('--test-watcher-configurations-ui')?'watcher-configurations-ui':process.argv.includes('--test-source-details-ui')?'source-details-ui':process.argv.includes('--test-transfer-config-ui')?'transfer-config-ui':process.argv.includes('--test-library-videos-ui')?'library-videos-ui':process.argv.includes('--test-reset-ui')?'reset-ui':metadataUi?'metadata-ui':consoleUi?'console-ui':groupMappingsUi?'group-mappings-ui':panelAccessUi?'panel-access-ui':process.argv.includes('--test-browse-runner-ui')?'browse-runner-ui':process.argv.includes('--test-auth-recovery-ui')?'auth-recovery-ui':'site-browser';
     const check=processRun(script,process.execPath,['tools/audit-'+script+'.mjs'],{cwd:root,env:{...process.env,FLOW_TEST_URL:flowOrigin,FLOW_TEST_SETUP_KEY:key,FLOW_TEST_WORKER_TOKEN:token}});
     const code=await check.done;
     console.log(check.auditLog);
@@ -200,10 +200,10 @@ if(process.argv.includes('--test-build')){
     assert.deepEqual(row,{state:'removed',token:'',enabled:'0'});
     assert.equal((await pg.db.query('SELECT * FROM worker_credentials WHERE account_id=$1',[fixtureId])).rowCount,0);
   }finally{await cleanup();}
-}else if(['--test-metadata-mappings','--test-metadata-auto','--test-workflow-trust','--test-github-origin','--test-reset','--test-api','--test-migrations','--test-library','--test-videos','--test-pool','--test-database','--test-progress','--test-metadata-sync','--test-panel-groups','--test-panel-access-recovery','--test-github-auth','--test-dashboard-refresh','--test-connection-recovery','--test-metadata-preferences'].some(flag=>process.argv.includes(flag))){
+}else if(['--test-transfer-source-settings','--test-transfer-deletions','--test-watcher-configurations','--test-metadata-mappings','--test-metadata-auto','--test-workflow-trust','--test-github-origin','--test-reset','--test-api','--test-migrations','--test-library','--test-videos','--test-pool','--test-database','--test-progress','--test-metadata-sync','--test-panel-groups','--test-panel-access-recovery','--test-github-auth','--test-dashboard-refresh','--test-connection-recovery','--test-metadata-preferences'].some(flag=>process.argv.includes(flag))){
   try{
     const pg=await database();
-    const entry=process.argv.includes('--test-metadata-mappings')?'test/metadata-mappings.test.ts':process.argv.includes('--test-metadata-auto')?'test/metadata-auto.test.ts':process.argv.includes('--test-workflow-trust')?'test/github-workflow-trust.test.ts':process.argv.includes('--test-github-origin')?'test/github-origin.test.ts':process.argv.includes('--test-metadata-preferences')?'test/metadata-preferences.test.ts':process.argv.includes('--test-videos')?'test/metadata-videos.test.ts':process.argv.includes('--test-connection-recovery')?'test/connection-recovery.test.ts':process.argv.includes('--test-dashboard-refresh')?'test/dashboard-refresh.test.ts':process.argv.includes('--test-github-auth')?'test/github-token-refresh.test.ts':process.argv.includes('--test-panel-access-recovery')?'test/panel-access-recovery.test.ts':process.argv.includes('--test-reset')?'test/workspace-reset.test.ts':process.argv.includes('--test-panel-groups')?'test/panel-groups.test.ts':process.argv.includes('--test-metadata-sync')?'test/metadata-sync.test.ts':process.argv.includes('--test-progress')?'test/transfer-progress.test.ts':process.argv.includes('--test-database')?'test/database-recovery.test.ts':process.argv.includes('--test-pool')?'test/github-pool.test.ts':process.argv.includes('--test-library')?'test/metadata-library.test.ts':process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
+    const entry=process.argv.includes('--test-transfer-source-settings')?'test/transfer-source-settings.test.ts':process.argv.includes('--test-transfer-deletions')?'test/transfer-deletions.test.ts':process.argv.includes('--test-watcher-configurations')?'test/watcher-configurations.test.ts':process.argv.includes('--test-metadata-mappings')?'test/metadata-mappings.test.ts':process.argv.includes('--test-metadata-auto')?'test/metadata-auto.test.ts':process.argv.includes('--test-workflow-trust')?'test/github-workflow-trust.test.ts':process.argv.includes('--test-github-origin')?'test/github-origin.test.ts':process.argv.includes('--test-metadata-preferences')?'test/metadata-preferences.test.ts':process.argv.includes('--test-videos')?'test/metadata-videos.test.ts':process.argv.includes('--test-connection-recovery')?'test/connection-recovery.test.ts':process.argv.includes('--test-dashboard-refresh')?'test/dashboard-refresh.test.ts':process.argv.includes('--test-github-auth')?'test/github-token-refresh.test.ts':process.argv.includes('--test-panel-access-recovery')?'test/panel-access-recovery.test.ts':process.argv.includes('--test-reset')?'test/workspace-reset.test.ts':process.argv.includes('--test-panel-groups')?'test/panel-groups.test.ts':process.argv.includes('--test-metadata-sync')?'test/metadata-sync.test.ts':process.argv.includes('--test-progress')?'test/transfer-progress.test.ts':process.argv.includes('--test-database')?'test/database-recovery.test.ts':process.argv.includes('--test-pool')?'test/github-pool.test.ts':process.argv.includes('--test-library')?'test/metadata-library.test.ts':process.argv.includes('--test-migrations')?'test/migrations.test.ts':'test/jobs.test.ts';
     const tests=processRun('tests',process.execPath,['--import','tsx','--test',entry],{cwd:root,env:{...process.env,TEST_DATABASE_URL:pg.url}});
     process.exitCode=await tests.done;
     console.log(tests.auditLog);
@@ -218,7 +218,8 @@ if(process.argv.includes('--test-build')){
   // Include the published identity allocator and its native registration paths,
   // rather than testing new receipts against pre-allocator upload helpers.
   for(const path of ['src/platforms/postgres.ts','src/db/migration.ts','src/media/query.ts','src/media/actions.ts',
-    'src/admin/processing/server.ts','workers/backend-orchestrator/src/media-identity.mjs','workers/backend-orchestrator/src/index.ts']){
+    'src/admin/processing/server.ts','src/media/deletion.ts','workers/backend-orchestrator/src/integration-deletions.mjs',
+    'workers/backend-orchestrator/src/media-identity.mjs','workers/backend-orchestrator/src/index.ts']){
     await mkdir(dirname(join(panelRoot,path)),{recursive:true});
     await copyFile(join(panelSource,path),join(panelRoot,path));
   }
@@ -423,13 +424,18 @@ if(process.argv.includes('--test-build')){
   await panelProcess.done;
   panelProcess=startSamplePanel();
   await waitHttp(panelOrigin+'/favicon.ico',panelProcess);
+  let metadataMappingId;
   await scenario('Media Panel requires verified local project approval',async()=>{
     // Compile the fixture's integration route before Flow's bounded HTTP call.
     // Production runs a compiled server; a cold Next development compilation
     // must not be mistaken for an integration request timing out.
     await waitHttp(panelOrigin+'/api/v1/integrations/session');
     const target=(await expect(await flowCall('/connections'),200)).panels[0];
-    const blocked=(await expect(await flowCall('/jobs',{sourceUrl:storageOrigin+'/sample.mp4',title:'Synthetic sample video',referenceCode:'SAMPLE-001',panelId:target.id}),201)).job;
+    await waitHttp(panelOrigin+'/api/v1/integrations/capabilities');
+    const definition={panelId:target.id,name:'Synthetic HTTP test',system:'jav',providers:['javtrailers'],groupCatalogRevision:null,
+      mappings:['title','referenceCode','caption','performers','tags','studio','categories','description'].map(source=>({source,target:source==='description'?'semanticDescription':source}))};
+    metadataMappingId=(await expect(await flowCall('/metadata-mappings',definition),201)).profile.id;
+    const blocked=(await expect(await flowCall('/jobs',{sourceUrl:storageOrigin+'/sample.mp4',title:'Synthetic sample video',referenceCode:'SAMPLE-001',panelId:target.id,metadataMappingId}),201)).job;
     await flow.db.query("UPDATE jobs SET status='failed',error='panel_approval_required' WHERE id=$1",[blocked.id]);
     const waiting=await expect(await flowCall('/panels/'+encodeURIComponent(target.id)+'/authorize',{}),200);
     assert.equal(waiting.authorized,false);assert.ok(waiting.approvalUrl);
@@ -458,7 +464,7 @@ if(process.argv.includes('--test-build')){
   await flow.db.query('INSERT INTO accounts(id,login,token,updated_at) VALUES($1,$2,$3,$4)',[accountId,'local-sample-runner','not-a-real-github-token',Math.floor(Date.now()/1000)]);
   await flow.db.query('INSERT INTO worker_credentials(hash,account_id,expires_at) VALUES($1,$2,$3)',[hash(workerToken),accountId,Math.floor(Date.now()/1000)+3600]);
   const selected=(await expect(await flowCall('/connections'),200)).panels[0];let job;
-  await scenario('Create an exact-asset sample download job',async()=>{job=(await expect(await flowCall('/jobs',{sourceUrl:storageOrigin+'/sample.mp4',title:'Synthetic sample video',referenceCode:'SAMPLE-001',panelId:selected.id}),201)).job;});
+  await scenario('Create an exact-asset sample download job',async()=>{job=(await expect(await flowCall('/jobs',{sourceUrl:storageOrigin+'/sample.mp4',title:'Synthetic sample video',referenceCode:'SAMPLE-001',panelId:selected.id,metadataMappingId}),201)).job;});
   // Metadata providers are not contacted for a synthetic reference code.
   await flow.db.query("UPDATE metadata_tasks SET status='no_match' WHERE job_id=$1",[job.id]);
   const venvPython=resolve(root,'../UAV-Downloader/.venv/Scripts/python.exe'),useVenv=existsSync(venvPython);
@@ -662,7 +668,7 @@ if(process.argv.includes('--test-build')){
     assert.equal(trace.job.status,'completed',JSON.stringify(trace.job));assert.equal(trace.job.media_id,job.media_id);
   });
   await scenario('Manual file upload resumes under the same ID and registers separately',async()=>{
-    const file={panelId:selected.id,title:'Local file',name:'sample.mp4',mime:'video/mp4',size:sample.length,sha256:hash(sample)};
+    const file={panelId:selected.id,metadataMappingId,title:'Local file',name:'sample.mp4',mime:'video/mp4',size:sample.length,sha256:hash(sample)};
     const first=await expect(await flowCall('/uploads',file),200),second=await expect(await flowCall('/uploads',file),200);
     assert.equal(first.id,second.id);assert.notEqual(first.id,job.id);
     const path='/uploads/'+first.id;

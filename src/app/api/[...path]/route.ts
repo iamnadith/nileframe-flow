@@ -30,10 +30,11 @@ async function handle(request:Request) {
     try{await reconcileProcessing(env);}catch{console.warn('Processing status refresh deferred.');}
     try{await wakeWorkerPool(env);}catch{console.warn('Worker dispatch refresh deferred.');}
   });
-  const workChanged=request.method==='POST'&&/^\/api\/(connections\/[^/]+\/sync|browse\/(pages|transfers|runner)|panels\/[^/]+\/authorize|jobs(?:\/[^/]+\/(?:control|reference-code|metadata(?:\/(?:approve|enrich))?))?|watchers\/[^/]+\/control|uploads\/[^/]+\/completion|github\/accounts\/[^/]+\/(control|provision))$/.test(path);
+  const workChanged=request.method==='POST'&&/^\/api\/(connections\/[^/]+\/sync|browse\/(pages|transfers|runner)|panels\/[^/]+\/authorize|jobs(?:\/[^/]+\/(?:control|reference-code|metadata(?:\/(?:approve|enrich))?))?|watcher-configurations(?:\/[^/]+\/control)?|watchers\/[^/]+\/control|uploads\/[^/]+\/completion|github\/accounts\/[^/]+\/(control|provision))$/.test(path);
+  const watcherEdited=request.method==='PUT'&&/^\/api\/watcher-configurations\/[^/]+$/.test(path);
   const accountRemoved=request.method==='DELETE'&&/^\/api\/github\/accounts\/[^/]+$/.test(path);
   const groupsChanged=request.method==='PUT'&&/^\/api\/panels\/[^/]+\/metadata-groups$/.test(path);
-  if(response.ok&&(workChanged||accountRemoved||groupsChanged)){
+  if(response.ok&&(workChanged||watcherEdited||accountRemoved||groupsChanged)){
     after(async()=>{
       try{await maintain(env);await pool(env,'auto');await indexPendingMetadata(env,5);}
       catch{console.warn('Worker pool check deferred. See Workers for account status.');}

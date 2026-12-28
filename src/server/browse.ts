@@ -1,4 +1,4 @@
-import {jobMetadataMapping} from './metadata-job-mapping';
+import {jobMetadataMapping,assertMappingSource} from './metadata-job-mapping';
 import {requireTransferConfiguration} from './transfer-configurations';
 import {Hono} from 'hono';
 import {HTTPException} from 'hono/http-exception';
@@ -12,6 +12,8 @@ import {browseActivity} from './browse-runtime';
 import {metadataCandidate,metadataProvenance,verifiedCandidate,type MetadataCandidate} from './metadata-auto-policy';
 import {sourcePerformerSlug} from '../lib/source-performer';
 import {currentSourceWorker,sourceProtocolHeader} from './source-protocol';
+import {configurationSourceSite} from '../lib/transfer-configuration';
+import type {MetadataMappingSnapshot} from './metadata-mappings';
 
 export type BrowseVideo={id:string;url:string;title:string;thumbnail:string;duration:string;referenceCode:string;
   publishedAt?:number|null;metadata?:MetadataCandidate;quality?:{status:'not_checked'|'available'|'unavailable';options:string[]}};
@@ -101,6 +103,7 @@ browseRoutes.post('/browse/pages',async c=>{
   const value=input.parse(await boundedJson(c.req.raw));
   const site=sourceCatalog.find(site=>site.id===value.provider);
   if(site&&!site.available)throw new HTTPException(503,{message:site.availabilityReason??'This source is unavailable.'});
+  if(value.query.trim()&&value.category.startsWith('category:'))value.category=site?.groups.flatMap(group=>group.targets).find(target=>target.id==='feed:latest'||target.id==='latest')?.id??'latest';
   const dynamicCategory=nonJavVideoPaths[value.provider]&&value.category.startsWith('category:');
   let categoryUrl='';
   if(dynamicCategory){
@@ -198,13 +201,17 @@ browseRoutes.get('/browse/pages/:id',async c=>{
   return c.json({page:pageResponse(row)});
 });
 browseRoutes.post('/browse/transfers',async c=>{
-  const selection=z.object({configurationId:z.uuid().optional(),metadataMappingId:z.uuid().optional(),panelId:jobInput.shape.panelId,quality:jobInput.shape.quality,
+  const selection=z.object({configurationId:z.uuid().optional(),configurationRevision:z.number().int().positive().optional(),metadataMappingId:z.uuid().optional(),panelId:jobInput.shape.panelId,quality:jobInput.shape.quality,
     items:z.array(z.object({pageId:z.uuid(),videoId:z.string().regex(/^[a-f0-9]{64}$/),quality:qualityInput.optional()})).min(1).max(50)}).parse(await boundedJson(c.req.raw));
   await requireTransferConfiguration(c.env,selection.configurationId);
-  const mapping=await jobMetadataMapping(c.env,selection);
+  const configuration=selection.configurationId?await c.env.DB.prepare('SELECT revision FROM transfer_configurations WHERE id=?').bind(selection.configurationId).first<{revision:number}>():null;
+  const configurationRevision=selection.configurationRevision??configuration?.revision;
+  if(selection.configurationId&&(!configuration||configuration.revision!==configurationRevision))throw new HTTPException(409,{message:'This transfer configuration changed. Reload it before queuing.'});
+  const mapping=selection.configurationId?null:await jobMetadataMapping(c.env,selection);
+  const mappings=new Map<string,MetadataMappingSnapshot>();
   const pages=(await c.env.DB.prepare('SELECT * FROM source_pages WHERE id=ANY(string_to_array(?,\',\')) AND fetched_at IS NOT NULL')
     .bind([...new Set(selection.items.map(item=>item.pageId))].join(',')).all<Page>()).results;
-  const videos=new Map<string,{video:BrowseVideo;quality:z.infer<typeof jobInput.shape.quality>;provider:string}>();
+  const videos=new Map<string,{video:BrowseVideo;quality:z.infer<typeof jobInput.shape.quality>;provider:string;mapping:MetadataMappingSnapshot}>();
   for(const item of selection.items){
     const page=pages.find(page=>page.id===item.pageId);
     const found=page&&(JSON.parse(page.items) as BrowseVideo[]).find(video=>video.id===item.videoId);
@@ -220,20 +227,27 @@ browseRoutes.post('/browse/transfers',async c=>{
         .bind(page.provider,found.url,now()-600,found.url,quality).first<boolean>('confirmed');
       if(!confirmed)throw new HTTPException(409,{message:'Check this video\u2019s available qualities before requesting a specific resolution.'});
     }
-    videos.set(found.id,{video:found,quality,provider:page.provider});
+    const key=configurationSourceSite(found.url)??found.url;
+    if(!mapping&&!mappings.has(key))mappings.set(key,await jobMetadataMapping(c.env,{...selection,configurationRevision,sourceUrl:found.url}));
+    const selectedMapping=mapping??mappings.get(key)!;
+    assertMappingSource(selectedMapping,found.url);
+    videos.set(found.id,{video:found,quality,provider:page.provider,mapping:selectedMapping});
   }
-  const rows=await Promise.all([...videos.values()].map(async ({video:value,quality,provider})=>({
+  const rows=await Promise.all([...videos.values()].map(async ({video:value,quality,provider,mapping})=>({
     id:crypto.randomUUID(),asset_id:crypto.randomUUID(),upload_id:crypto.randomUUID(),metadata_id:crypto.randomUUID(),
-    source_key:await digest(sourceUrl(value.url,c.env)),source_url:value.url,title:value.title,reference_code:nonJavVideoPaths[provider]?value.referenceCode.trim():inferReferenceCode(value.title,value.url),quality,
+    source_key:await digest(sourceUrl(value.url,c.env)),source_url:value.url,title:value.title,reference_code:nonJavVideoPaths[provider]?value.referenceCode.trim():inferReferenceCode(value.title,value.url),quality,mapping,
   })));
   const payload=JSON.stringify(rows);
-  const [panel,,,,jobs]=await c.env.DB.batch([
+  const [configured,panel,,,,jobs]=await c.env.DB.batch([
+    c.env.DB.prepare('SELECT id FROM transfer_configurations WHERE id=? AND revision=? FOR SHARE').bind(selection.configurationId??null,configurationRevision??null),
     c.env.DB.prepare('SELECT id FROM panels WHERE id=? AND enabled=1 FOR SHARE').bind(selection.panelId),
     c.env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,metadata_mapping_snapshot,available_at,created_at,updated_at)
-      SELECT v.id,v.asset_id,v.upload_id,v.source_key,v.source_url,v.quality,v.title,v.reference_code,?,?::jsonb,?,?,?
-      FROM jsonb_to_recordset(?::text::jsonb) AS v(id text,asset_id text,upload_id text,source_key text,source_url text,title text,reference_code text,quality text)
-      WHERE EXISTS(SELECT 1 FROM panels WHERE id=? AND enabled=1) ON CONFLICT(source_key,quality,panel_id) DO NOTHING`)
-      .bind(selection.panelId,JSON.stringify(mapping),now(),now(),now(),payload,selection.panelId),
+      SELECT v.id,v.asset_id,v.upload_id,v.source_key,v.source_url,v.quality,v.title,v.reference_code,?,v.mapping,?,?,?
+      FROM jsonb_to_recordset(?::text::jsonb) AS v(id text,asset_id text,upload_id text,source_key text,source_url text,title text,reference_code text,quality text,mapping jsonb)
+      WHERE EXISTS(SELECT 1 FROM panels WHERE id=? AND enabled=1)
+      AND (?::text IS NULL OR EXISTS(SELECT 1 FROM transfer_configurations WHERE id=? AND revision=?))
+      ON CONFLICT(source_key,quality,panel_id) DO NOTHING`)
+      .bind(selection.panelId,now(),now(),now(),payload,selection.panelId,selection.configurationId??null,selection.configurationId??null,configurationRevision??null),
     c.env.DB.prepare(`INSERT INTO events(job_id,kind,data,dedupe,created_at)
       SELECT j.id,'queued',jsonb_build_object('assetId',j.asset_id,'uploadId',j.upload_id)::text,'created:'||j.id,?
       FROM jobs j JOIN jsonb_to_recordset(?::text::jsonb) AS v(id text) ON j.id=v.id ON CONFLICT(dedupe) DO NOTHING`).bind(now(),payload),
@@ -246,9 +260,10 @@ browseRoutes.post('/browse/transfers',async c=>{
     c.env.DB.prepare(`INSERT INTO transfer_configuration_jobs(configuration_id,job_id)
       SELECT c.id,j.id FROM transfer_configurations c CROSS JOIN jobs j
       JOIN jsonb_to_recordset(?::text::jsonb) AS v(source_key text,quality text) ON j.source_key=v.source_key AND j.quality=v.quality
-      WHERE c.id=? AND j.panel_id=? ON CONFLICT DO NOTHING`).bind(payload,selection.configurationId??null,selection.panelId),
+      WHERE c.id=? AND c.revision=? AND j.panel_id=? ON CONFLICT DO NOTHING`).bind(payload,selection.configurationId??null,configurationRevision??null,selection.panelId),
   ]);
   if(!panel.results.length)throw new HTTPException(409,{message:'Choose a connected, accessible panel.'});
+  if(selection.configurationId&&!configured.results.length)throw new HTTPException(409,{message:'This transfer configuration changed. Reload it before queuing.'});
   return c.json({jobs:(jobs.results as unknown as Job[]).map(publicJob)},201);
 });
 

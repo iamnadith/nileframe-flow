@@ -6,6 +6,13 @@ import {sourceMetadataProvider,sourceMetadataForUrl} from './metadata-source';
 import {boundedJson,now} from './security';
 import {queueInitialMetadata} from './metadata-preferences';
 import type {Env,ContextEnv} from './types';
+import {metadataPlatformForUrl} from '../lib/metadata-platforms';
+import type {MetadataMappingSnapshot} from './metadata-mappings';
+import {configurationPresetId,configurationSourceSite,type TransferConfigurationSettings} from '../lib/transfer-configuration';
+
+export function assertMappingSource(snapshot:MetadataMappingSnapshot,sourceUrl:string){
+  if(snapshot.platforms&&(/^https:\/\/(?:www[.])?(?:hanime1[.]me|huangguoai[.]com)\//.test(sourceUrl)||!snapshot.platforms.includes(metadataPlatformForUrl(sourceUrl))))throw new HTTPException(409,{message:'Choose a metadata preset that covers this source website.'});
+}
 
 /** Result-side enforcement accompanies worker negotiation; it is not trust in a header. */
 export function candidateMatchesMapping(snapshot:unknown,value:{provider:string;patch:Record<string,unknown>;provenance:Record<string,{provider:string}>},sourceUrl:string){
@@ -20,12 +27,15 @@ export function candidateMatchesMapping(snapshot:unknown,value:{provider:string;
 }
 
 /** Resolve operator intent once and persist the full authored definition. */
-export async function jobMetadataMapping(env:Env,input:{panelId:string;configurationId?:string;metadataMappingId?:string},watcherId:string|null=null){
+export async function jobMetadataMapping(env:Env,input:{panelId:string;configurationId?:string;configurationRevision?:number;metadataMappingId?:string;sourceUrl?:string},watcherId:string|null=null){
   let selected=input.metadataMappingId;
   if(input.configurationId){
-    const configuration=await env.DB.prepare('SELECT settings FROM transfer_configurations WHERE id=?').bind(input.configurationId).first<{settings:{panelIds:string[];metadataMappingIds?:Record<string,string>}}>();
+    const configuration=await env.DB.prepare('SELECT settings,revision FROM transfer_configurations WHERE id=?').bind(input.configurationId).first<{settings:TransferConfigurationSettings;revision:number}>();
     if(!configuration||!configuration.settings.panelIds.includes(input.panelId))throw new HTTPException(409,{message:'Choose a destination saved in this transfer configuration.'});
-    const saved=configuration.settings.metadataMappingIds?.[input.panelId];
+    if(input.configurationRevision!==undefined&&configuration.revision!==input.configurationRevision)throw new HTTPException(409,{message:'This transfer configuration changed. Reload it before queuing.'});
+    const site=input.sourceUrl?configurationSourceSite(input.sourceUrl):undefined;
+    if(input.sourceUrl&&(!site||configuration.settings.sites.length&&!configuration.settings.sites.includes(site)))throw new HTTPException(409,{message:'Choose a source saved in this transfer configuration.'});
+    const saved=configurationPresetId(configuration.settings,input.panelId,site);
     if(selected&&saved!==selected)throw new HTTPException(409,{message:'The selected metadata mapping differs from this configuration. Reload it before queuing.'});
     selected=saved;
   }
@@ -36,7 +46,9 @@ export async function jobMetadataMapping(env:Env,input:{panelId:string;configura
     selected=watcher.metadata_mapping_id??undefined;
   }
   if(!selected)throw new HTTPException(409,{message:'mapping_required: Choose a metadata mapping preset for this destination.'});
-  return metadataMappingSnapshot(env,input.panelId,selected);
+  const snapshot=await metadataMappingSnapshot(env,input.panelId,selected);
+  if(input.sourceUrl!==undefined)assertMappingSource(snapshot,input.sourceUrl);
+  return snapshot;
 }
 
 export const metadataJobMappingRoutes=new Hono<ContextEnv>();

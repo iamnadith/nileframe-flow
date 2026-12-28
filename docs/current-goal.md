@@ -97,3 +97,26 @@ The current preset/queue/source implementation passed the final42-migration prod
 
 - Current hotfix scope: standard Chrome runtime parity for JOS/Joy/Rex, normal JOS navigation waiting after an initial error response, HQ public request-header/HTTP2 parity, and safe browse HTTP-status diagnostics.183 worker tests,17 sync/admission tests and the production build passed. Local HQ/JOS catalogs returned nonempty results; actual hosted catalog success remains open. The registered worker is a full main-repository fork, verified by GitHub comparison. A new account will fork/reuse the same main source and synchronize it before dispatch.
 - New mapping acceptance: choose platforms before field mapping; show each selected platform's supported/original source fields and availability instead of a universal field list, show Panel destinations independently, and require an authored preset for every transfer. This extension is in progress, not complete.
+
+
+## Platform-specific mapping acceptance - current user steering
+
+- [ ] Group metadata source choices under Porn, with only JAV and Other websites in the new editor; remove the mixed/By source option from new authoring while preserving existing queued snapshots.
+- [ ] Offer All or Specific providers/sites for each choice. When Other/All is selected, each actual site retains its own original supported fields and manual mappings.
+- [ ] Show original collector/page field names and conditional availability by selected site/provider, rather than a universal field list. Do not imply every record contains every supported field.
+- [ ] List Panel destinations before a source field is picked; show incompatible targets visibly disabled instead of hiding all fields. A custom-group discovery failure must not hide independently advertised built-in fields.
+- [ ] Require mapped presets for transfers and watchers; enforce source-site coverage and per-site mapping at enqueue and synchronization, with immutable existing-job snapshots. Always ask stays within preset coverage.
+- [ ] Publish the independently tested HQ/JOS runtime correction and full-source-fork verification; verify a fresh hosted runner after deployment/reconnection without claiming local results prove hosted availability.
+
+
+## 2026-12-28 resumed audit: dispatch is the immediate release gate
+
+- [ ] Publish and verify the repository-scoped runner-slot index migration. Reproduced the production-shaped failure: an observed browse reservation in the deleted repository owns account slot1, and the old account-wide unique index rejects dispatch into slot1 in the replacement repository. Preserve the historical reservation and enforce the same five-run total through admission budgeting.
+- [ ] Count only currently authorized/enrolled repository dispatches as satisfying browse demand. Retained historical or revoked-account reservations must not strand browsing or pending file demand; transiently inaccessible current workers must not be duplicated.
+- [ ] Replace indefinite Starting with Queued, Starting, Stalled, Running or Blocked based on actual dispatch and heartbeat evidence. Preserve identity-correct run links and current selections. Distinguish network, database and operation-specific permission errors.
+- [ ] Verify actual hosted runs/heartbeats and queued transfer claims after deployment; local tests do not close this gate. Production read-only snapshot showed50 completed,3 queued and3 failed source403 files, with only an observed historical browser and no active credentials.
+- [ ] Finish integrating and validating the locally prepared multi-platform watcher create/edit flow, shared per-site All/selected searchable categories and source controls in transfer configurations, and explicit mapping/provider/common/site-specific field editor.
+- [ ] Complete exact transfer/configuration deletion choices and authorized Panel-media deletion receipts; protect running work, shared memberships and manual metadata. The local modules are not a published/verified feature yet.
+- [ ] Finish source transport parity and hosted tests for all five added sites, including the reported JoysPorn403 files and duplicate-content-header completion validation. Preserve reference-repo user changes.
+
+The user explicitly requested continued implementation until these and the preceding cumulative requirements are fulfilled. Keep each outstanding gate open and retain scoped release evidence.

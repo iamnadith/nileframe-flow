@@ -1,3 +1,4 @@
+import {reconcileTransferDeletions} from './transfer-deletions';
 import {recoverMetadataCastCredits} from './metadata-cast-recovery';
 import {recoverMetadataLanguageFlags} from './metadata-language-recovery';
 import {queueMissingInitialMetadata} from './metadata-preferences';
@@ -12,6 +13,7 @@ import {resumeInitialSourceMetadata} from './metadata-source-recovery';
 export async function maintain(env: Env) {
   const scheduled=await env.DB.prepare('UPDATE pool_lock SET maintained_at=? WHERE id=1 AND maintained_at<=? RETURNING id').bind(now(),now()-30).first();
   if(!scheduled)return;
+  try{await reconcileTransferDeletions(env);}catch{console.warn('Exact transfer deletion reconciliation deferred.');}
   await blockUnavailableConnections(env);
   // Only seed first lookups. Saved evidence can still be reconciled locally.
   await queueMissingInitialMetadata(env);

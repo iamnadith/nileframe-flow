@@ -1,5 +1,4 @@
 import {jobMetadataMapping} from './metadata-job-mapping';
-import {requireTransferConfiguration,linkConfigurationJob} from './transfer-configurations';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import type { Env, Job } from './types';
@@ -14,7 +13,7 @@ const hosts=['jable.tv','fs1.app','jablet.com','jablet.tv','supjav.com','missav.
   'josporn.club','www.josporn.club','joysporn.com','www.joysporn.com','rexporn.pro','www.rexporn.pro','fullporn.to','www.fullporn.to','hqporner.com','www.hqporner.com','m.hqporner.com'];
 export const qualityInput=sourceQualityInput;
 export const jobInput=z.object({sourceUrl:z.string().url().max(2048),panelId:z.string().min(1).max(200),title:z.string().trim().min(1).max(200),
-  configurationId:z.uuid().optional(),metadataMappingId:z.uuid().optional(),referenceCode:z.string().trim().max(255).default(''),quality:qualityInput.default('highest')});
+  configurationId:z.uuid().optional(),configurationRevision:z.number().int().positive().optional(),metadataMappingId:z.uuid().optional(),referenceCode:z.string().trim().max(255).default(''),quality:qualityInput.default('highest')});
 export function sourceUrl(value: string, env: Env) {
   const url=new URL(value);
   if(url.username || url.password || url.hash || url.port || url.protocol!=='https:' || !hosts.includes(url.hostname)) {
@@ -23,8 +22,14 @@ export function sourceUrl(value: string, env: Env) {
   }
   return url.href;
 }
+export async function pinJobConfiguration(env:Env,input:{configurationId?:string;configurationRevision?:number}){
+  if(!input.configurationId)return undefined;
+  const row=await env.DB.prepare('SELECT revision FROM transfer_configurations WHERE id=?').bind(input.configurationId).first<{revision:number}>();
+  if(!row||input.configurationRevision!==undefined&&input.configurationRevision!==row.revision)throw new HTTPException(409,{message:'This transfer configuration changed. Reload before adding files.'});
+  return row.revision;
+}
 export async function createJob(env: Env, input: z.infer<typeof jobInput>, watcherId: string|null=null,scanHash:string|null=null) {
-  await requireTransferConfiguration(env,input.configurationId);
+  input={...input,configurationRevision:await pinJobConfiguration(env,input)};
   const source=new URL(input.sourceUrl),providerHost=source.hostname.replace(/^www[.]/,'');
   const customSource=['josporn.club','joysporn.com','rexporn.pro','fullporn.to','hqporner.com','m.hqporner.com'].includes(providerHost);
   input={...input,referenceCode:customSource?input.referenceCode.trim():referenceCode(input.referenceCode,input.sourceUrl,input.title)};
@@ -35,12 +40,23 @@ export async function createJob(env: Env, input: z.infer<typeof jobInput>, watch
   if(!panel) throw new HTTPException(409,{message:'Choose a connected, accessible panel.'});
   const url=sourceUrl(input.sourceUrl,env), sourceKey=await digest(url), id=crypto.randomUUID();
   const mapping=await jobMetadataMapping(env,input,watcherId);
-  await env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,watcher_id,metadata_mapping_snapshot,available_at,created_at,updated_at)
-    SELECT ?,?,?,?,?,?,?,?,?,?,?::jsonb,?,?,? WHERE ?::text IS NULL OR EXISTS(
-      SELECT 1 FROM watchers WHERE id=? AND enabled=1 AND scan_token=? AND scan_until>?)
+  const [configGuard,watcherGuard,,selected]=await env.DB.batch([
+    env.DB.prepare('SELECT id FROM transfer_configurations WHERE id=? AND revision=? FOR SHARE').bind(input.configurationId??null,input.configurationRevision??null),
+    env.DB.prepare('SELECT id FROM watchers WHERE id=? AND enabled=1 AND scan_token=? AND scan_until>? FOR SHARE').bind(watcherId,scanHash,now()),
+    env.DB.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,reference_code,panel_id,watcher_id,metadata_mapping_snapshot,available_at,created_at,updated_at)
+    SELECT ?,?,?,?,?,?,?,?,?,?,?::jsonb,?,?,? WHERE (?::text IS NULL OR EXISTS(
+      SELECT 1 FROM watchers WHERE id=? AND enabled=1 AND scan_token=? AND scan_until>?))
+      AND (?::text IS NULL OR EXISTS(SELECT 1 FROM transfer_configurations WHERE id=? AND revision=?))
     ON CONFLICT(source_key,quality,panel_id) DO NOTHING`)
-    .bind(id,crypto.randomUUID(),crypto.randomUUID(),sourceKey,url,input.quality,input.title,input.referenceCode,input.panelId,watcherId,JSON.stringify(mapping),now(),now(),now(),watcherId,watcherId,scanHash,now()).run();
-  let job=(await env.DB.prepare('SELECT * FROM jobs WHERE source_key=? AND quality=? AND panel_id=?').bind(sourceKey,input.quality,input.panelId).first<Job>())!;
+    .bind(id,crypto.randomUUID(),crypto.randomUUID(),sourceKey,url,input.quality,input.title,input.referenceCode,input.panelId,watcherId,JSON.stringify(mapping),now(),now(),now(),watcherId,watcherId,scanHash,now(),input.configurationId??null,input.configurationId??null,input.configurationRevision??null),
+    env.DB.prepare('SELECT * FROM jobs WHERE source_key=? AND quality=? AND panel_id=?').bind(sourceKey,input.quality,input.panelId),
+    env.DB.prepare(`INSERT INTO transfer_configuration_jobs(configuration_id,job_id)
+      SELECT c.id,j.id FROM transfer_configurations c CROSS JOIN jobs j WHERE c.id=? AND c.revision=?
+      AND j.source_key=? AND j.quality=? AND j.panel_id=? ON CONFLICT DO NOTHING`)
+      .bind(input.configurationId??null,input.configurationRevision??null,sourceKey,input.quality,input.panelId),
+  ]);
+  if(input.configurationId&&!configGuard.results.length||watcherId&&!watcherGuard.results.length)throw new HTTPException(409,{message:'This configuration or watcher changed before the file was queued. Reload and retry.'});
+  let job=selected.results[0] as unknown as Job;
   if(!job) throw new HTTPException(409,{message:'This watcher stopped or the scan expired.'});
   if(job.id===id) await appendEvent(env,id,'queued',{assetId:job.asset_id,uploadId:job.upload_id},'created:'+id);
   if(job.id===id)await queueInitialMetadata(env,id);
@@ -52,7 +68,6 @@ export async function createJob(env: Env, input: z.infer<typeof jobInput>, watch
       job=current;
     }
   }
-  await linkConfigurationJob(env,input.configurationId,job.id);
   return publicJob(job);
 }
 export async function updateReferenceCode(env:Env,id:string,code:string,version:number,previousCode?:string){

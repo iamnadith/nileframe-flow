@@ -9,6 +9,19 @@ import {seal,now} from '../src/server/security';
 import {metadataMappingRoutes,metadataMappingDefinition,metadataMappingSnapshot,applyMetadataMapping,metadataMappingOptions} from '../src/server/metadata-mappings';
 import {transferConfigurationRoutes} from '../src/server/transfer-configurations';
 import type {ContextEnv,Env} from '../src/server/types';
+import {fieldsForMetadataPlatform,commonMetadataFields,mappingCoversSite} from '../src/lib/metadata-platforms';
+
+test('platform capabilities reflect selected collectors and preserve original names',()=>{
+ const castOnly=fieldsForMetadataPlatform('jav',['avdanyu']);
+ assert.deepEqual(castOnly.map(field=>field.id),['referenceCode','performers']);
+ assert.ok(castOnly.every(field=>field.providers?.includes('avdanyu')));
+ const own=commonMetadataFields(['HQPorner','JoysPorn']);
+ assert.ok(own.some(field=>field.id==='title'));assert.equal(own.some(field=>field.id==='referenceCode'),false);
+ assert.match(fieldsForMetadataPlatform('JoysPorn').find(field=>field.id==='performers')!.originalName,/vid_info/);
+ assert.equal(mappingCoversSite({system:'source',platforms:['JoysPorn']},'JoysPorn'),true);
+ assert.equal(mappingCoversSite({system:'source',platforms:['JoysPorn']},'HQPorner'),false);
+ assert.equal(mappingCoversSite({system:'jav',platforms:['jav']},'Hanime1'),false);
+});
 
 test('mapping definitions require explicit system/providers, unique typed destinations and caption distinction',()=>{
  const value={name:'Explicit',panelId:'panel',system:'jav',providers:['javtrailers'],mappings:[{source:'caption',target:'caption'}],groupCatalogRevision:null};
@@ -69,6 +82,21 @@ test('mapping profiles preserve immutable job snapshots, hold missing mappings a
  assert.equal((await call('/metadata-mappings/'+id,{revision:2},'DELETE')).status,409);
  await db.prepare('DELETE FROM transfer_configurations').run();assert.equal((await call('/metadata-mappings/'+id,{revision:2},'DELETE')).status,200);
  assert.equal((await applyMetadataMapping(env,job,{patch:{title:'Still mapped'}})).patch.title,'Still mapped','Deleting a profile cannot change an existing immutable job snapshot.');
+ const siteSnapshot={...snapshot,system:'source',providers:[],platforms:['HQPorner','JoysPorn'],groupCatalogRevision:null,
+  mappings:[{platform:'common',source:'title',target:'title'},{platform:'HQPorner',source:'originalTitle',target:'title'}]};
+ assert.ok(metadataMappingDefinition.safeParse(siteSnapshot).success===false,'Snapshot identity fields are not accepted as new authored definitions');
+ await db.prepare('UPDATE jobs SET metadata_mapping_snapshot=?::jsonb WHERE id=?').bind(JSON.stringify(siteSnapshot),jobId).run();
+ const sourceValues={patch:{title:'Common source title'},projectData:{originalTitle:'Exact HQ original title'}};
+ assert.equal((await applyMetadataMapping(env,{...job,source_url:'https://hqporner.com/hdporn/1-fixture.html'},sourceValues)).patch.title,'Exact HQ original title');
+ assert.equal((await applyMetadataMapping(env,{...job,source_url:'https://joysporn.com/view/1'},sourceValues)).patch.title,'Common source title');
+ const missingOverride=await applyMetadataMapping(env,{...job,source_url:'https://hqporner.com/hdporn/1-fixture.html'},{patch:{title:'Do not silently override operator intent'}});
+ assert.equal(missingOverride.patch.title,undefined);assert.ok(missingOverride.warnings.some(warning=>warning.source==='originalTitle'));
+ await assert.rejects(()=>applyMetadataMapping(env,{...job,source_url:'https://jable.tv/videos/not-selected/'},sourceValues),/does not cover/);
+ await db.prepare('UPDATE jobs SET metadata_mapping_snapshot=?::jsonb WHERE id=?').bind(JSON.stringify(snapshot),jobId).run();
+ const normalFetch=globalThis.fetch;
+ globalThis.fetch=async(address,init)=>String(address).endsWith('/groups')?new Response(null,{status:503}):normalFetch(address,init);
+ try{const partial=await metadataMappingOptions(env,'panel');assert.ok(partial.targets.some(target=>target.id==='title'));assert.ok(partial.warnings.length>0);}
+ finally{globalThis.fetch=normalFetch;}
  const retained=(await call('/metadata-mappings',value)).data.profile;
  await db.prepare("INSERT INTO sessions(hash,expires_at) VALUES('reset-session',?)").bind(now()+3600).run();
  await db.prepare("INSERT INTO flow_operator(id,username,password_hash,salt) VALUES(1,'fixture','reset-password','salt')").run();

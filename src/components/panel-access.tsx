@@ -77,6 +77,7 @@ export function usePanelAccess(){
     return new Promise<boolean>(resolve=>{pending.current=resolve;});
   }
   const notice=challenge&&<Alert><ShieldCheck/><AlertTitle>Approve upload access</AlertTitle><AlertDescription>
+    <p>Review all requested permissions in Media Panel, including deletion if you requested it.</p>
     <p>Waiting for approval from {new URL(challenge.approvalUrl).hostname}. Flow checks automatically when access is approved. Your selection and media identities are preserved.</p>
     <div className="flex flex-wrap gap-2">
       <Button variant="outline" size="sm" asChild><a href={challenge.approvalUrl} target="_blank" rel="noopener noreferrer">Open Media Panel<ExternalLink data-icon="inline-end"/></a></Button>

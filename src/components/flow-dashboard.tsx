@@ -4,7 +4,7 @@ import {useEffect,useState,useSyncExternalStore,type CSSProperties,type MouseEve
 import Link from 'next/link';
 import {toast} from 'sonner';
 import {Activity,ArrowDownToLine,ArrowRight,ArrowUpRight,Check,ChevronRight,Database,Fingerprint,GitBranch,Layers3,LayoutDashboard,LibraryBig,Link2,LogOut,Moon,Radio,RefreshCw,Search,Settings2,Sun,Workflow,Globe2} from 'lucide-react';
-import {api,type Job,type Panel,type Watcher,useResource} from '@/lib/api';
+import {api,type Job,type Panel,useResource} from '@/lib/api';
 import {Alert,AlertDescription,AlertTitle} from './ui/alert';
 import {Badge} from './ui/badge';
 import {Button} from './ui/button';
@@ -15,9 +15,10 @@ import {Separator} from './ui/separator';
 import {Sidebar,SidebarContent,SidebarFooter,SidebarGroup,SidebarGroupContent,SidebarGroupLabel,SidebarHeader,SidebarInset,SidebarMenu,SidebarMenuButton,SidebarMenuItem,SidebarProvider,SidebarTrigger,useSidebar} from './ui/sidebar';
 import {Skeleton} from './ui/skeleton';
 import {Blank,Status,TransferTable,TraceView,size} from './transfer-table';
-import {ConnectionsView,MetadataView,SettingsView,WatchersView,WorkersView} from './flow-views';
+import {ConnectionsView,MetadataView,SettingsView,WorkersView} from './flow-views';
 import {SiteBrowser} from './site-browser';
 import {TransfersView} from './transfer-configurations';
+import {WatcherConfigurationsView} from './watcher-configurations';
 import {MetadataLibrary} from './metadata-library';
 import {MetadataMappings} from './metadata-mappings';
 import {Tabs,TabsList,TabsTrigger,TabsContent} from './ui/tabs';
@@ -75,12 +76,10 @@ function Workspace(){
   },[]);
   const overview=useResource<Overview>('/overview',view==='overview');
   const connections=useResource<Connections>('/connections',true,15000);
-  const watchers=useResource<{watchers:Watcher[]}>('/watchers',view==='watchers');
-  const issues=[view==='overview'&&overview.error,['connections','watchers','overview','transfers'].includes(view)&&connections.error,
-    view==='watchers'&&watchers.error].filter(Boolean);
+  const issues=[view==='overview'&&overview.error,['connections','watchers','overview','transfers'].includes(view)&&connections.error].filter(Boolean);
   const panels=connections.data?.panels.filter(panel=>panel.enabled)??[];
   const total=(states:string[])=>overview.data?.counts.filter(count=>states.includes(count.status)).reduce((sum,count)=>sum+Number(count.total),0)??0;
-  const refresh=()=>{overview.refresh();connections.refresh();watchers.refresh();window.dispatchEvent(new Event('flow-refresh'));};
+  const refresh=()=>{overview.refresh();connections.refresh();window.dispatchEvent(new Event('flow-refresh'));};
   function navigate(next:string,tab?:string){
     const url=new URL(location.href);url.search='';url.searchParams.set('view',next);if(tab)url.searchParams.set('tab',tab);history.pushState(null,'',url);window.dispatchEvent(new Event('flow-navigation'));
     setSearchOpen(false);setOpenMobile(false);window.scrollTo({top:0});
@@ -136,7 +135,7 @@ function Workspace(){
           </>}
           {view==='transfers'&&<TransfersView key={transferTab} initialTab={transferTab} onWorkers={()=>navigate('workers')} panels={panels} onTrace={setTrace} onChange={refresh}/>}
           {view==='browse'&&<SiteBrowser panels={panels} onWorkers={()=>navigate('workers')} onQueued={refresh}/>}
-          {view==='watchers'&&<WatchersView watchers={watchers.data?.watchers??[]} panels={panels} onChange={refresh}/>}
+          {view==='watchers'&&<WatcherConfigurationsView panels={panels} onChange={refresh} onWorkers={()=>navigate('workers')}/>}
           {view==='connections'&&<ConnectionsView data={connections.data} onChange={refresh}/>}
           {view==='workers'&&<WorkersView onChange={refresh}/>}
           {view==='metadata'&&<Tabs value={new URLSearchParams(query).get('tab')==='mappings'?'mappings':'records'} onValueChange={tab=>navigate('metadata',tab)}><TabsList variant="line" aria-label="Metadata view"><TabsTrigger value="records">Media records</TabsTrigger><TabsTrigger value="mappings">Mappings</TabsTrigger></TabsList><TabsContent value="records"><MetadataView jobs={[]} onTrace={setTrace} onChange={refresh}/></TabsContent><TabsContent value="mappings"><MetadataMappings panels={panels}/></TabsContent></Tabs>}

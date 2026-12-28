@@ -81,8 +81,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
   const mappingPanelResponse=(value:Parameters<typeof fetch>[0],init?:RequestInit)=>{
     const address=String(value);
     if(!['https://panel.example.test/api/v1/integrations/capabilities','https://panel.example.test/api/v1/integrations/groups'].includes(address))return;
-    assert.match(new Headers(init?.headers).get('authorization')??'',/^Bearer /);
-    assert.ok(new Headers(init?.headers).get('X-Nileframe-Installation'));
+    if(address.endsWith('/groups')){assert.match(new Headers(init?.headers).get('authorization')??'',/^Bearer /);assert.ok(new Headers(init?.headers).get('X-Nileframe-Installation'));}
     return address.endsWith('/groups')?Response.json({error:'Custom groups are not configured in this fixture.'},{status:404}):
       Response.json({metadataFields:['title','semanticDescription','caption','performers','tags','categories','studio','referenceCode'],referenceEnabled:true});
   };
