@@ -23,7 +23,7 @@ The command fetches the script over HTTPS from the configured Flow origin and ch
 
 ## This server
 
-Use a continuously running Linux x86-64 host with enough RAM for Chrome and disk space for concurrent files. Select **Dockerfile.server** as the Dockerfile from the repository root, configure the normal Flow runtime environment and expose the service port (default 3000). The image runs database migrations on container startup, then starts Next.js. The scheduler and Python child processes run in the same container. No additional service is required.
+Use a continuously running Linux x86-64 host with enough RAM for Chrome and disk space for concurrent files. In Coolify select the Dockerfile build pack, leave the base directory at the repository root and use the default **Dockerfile** path. Existing deployments can keep **Dockerfile.server**. For either path, configure the normal Flow runtime environment and expose the service port (default 3000). The image runs database migrations on container startup, then starts Next.js. The scheduler and Python child processes run in the same container. No additional service is required.
 
 Alternatively, install the same Python 3.12 dependencies listed in Dockerfile.server, Chrome, FFmpeg and ffprobe alongside a normal Node deployment. Set FLOW_SERVER_PYTHON to the absolute path to the virtual environment's Python executable. Keep the workers directory in the application root. The same host must reach PUBLIC_ORIGIN over HTTPS. Start with one transfer and increase the limit only after checking disk, CPU and memory.
 

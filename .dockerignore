@@ -1,0 +1,17 @@
+.git
+.next
+.runtime
+node_modules
+.env*
+.dev.vars*
+**/.env*
+**/__pycache__
+.venv
+*.log
+downloads
+data
+docs
+test
+*.mp4
+*.mkv
+*.tsbuildinfo
