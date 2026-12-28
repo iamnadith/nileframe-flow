@@ -47,7 +47,7 @@ NON_JAV_SITES = [
         'id': 'HQPorner', 'name': 'HQPorner', 'type': 'other', 'available': True,
         'dynamicCategories': True, 'qualityMode': 'variants', 'watchable': True,
         'groups': [{'id': 'feeds', 'name': 'Feeds', 'targets': [
-            {'id': 'feed:latest', 'name': 'Latest videos'},
+            {'id': 'feed:latest', 'name': 'Home'},
             {'id': 'feed:top-all', 'name': 'Top all time'},
             {'id': 'feed:top-week', 'name': 'Top this week'},
             {'id': 'feed:top-month', 'name': 'Top this month'},

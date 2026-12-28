@@ -2712,6 +2712,42 @@ class HostedSourceParityRegression(unittest.TestCase):
         browser.close.assert_not_called()
         runner.close_source_browser();browser.close.assert_called_once()
 
+    def test_hq_home_is_the_root_and_does_not_load_the_category_directory(self):
+        from bs4 import BeautifulSoup
+        with patch.object(runner,'_custom_fetch_html',return_value=BeautifulSoup('<a href="/hdporn/12-test.html">Test</a>','html.parser')) as fetch:
+            runner.custom_browse_listing({'provider':'HQPorner','category':'feed:latest','page':1})
+        self.assertEqual(fetch.call_count,1)
+        self.assertEqual(fetch.call_args.args,('HQPorner','https://hqporner.com/'))
+
+    def test_jos_shares_home_between_categories_and_listing(self):
+        import types,sys
+        from unittest.mock import MagicMock
+        manager=MagicMock()
+        page=manager.__enter__.return_value.chromium.launch.return_value.new_context.return_value.new_page.return_value
+        page.goto.return_value.status=200
+        page.url='https://josporn.club/'
+        page.content.return_value='<aside id="leftcategories"><a href="/sample/">Sample</a></aside><a href="/videos/12-title"><img alt="Test"></a>'
+        module=types.SimpleNamespace(sync_playwright=lambda:manager,TimeoutError=TimeoutError)
+        with patch.dict(sys.modules,{'playwright.sync_api':module}),patch.object(runner,'custom_playwright_available',return_value=True):
+            try:
+                first=runner._jos_rendered_html(page.url)
+                first.select_one('aside').decompose()
+                second=runner._jos_rendered_html(page.url)
+                self.assertIsNotNone(second.select_one('aside'))
+                self.assertEqual(page.goto.call_count,1)
+                runner._SOURCE_BROWSER.state['home']=(0,'',page.url)
+                runner._jos_rendered_html(page.url)
+                self.assertEqual(page.goto.call_count,2)
+            finally:runner.close_source_browser()
+
+    def test_one_transient_get_retry_without_replaying_denials_or_search_forms(self):
+        for status,form,expected in [(503,None,2),(403,None,1),(429,None,1),(503,{'story':'test'},1)]:
+            err=urllib.error.HTTPError('https://josporn.club/',status,'fixture',{},None)
+            with patch.object(runner,'_custom_fetch_once',side_effect=err) as once,patch.object(runner.time,'sleep'):
+                with self.assertRaises(urllib.error.HTTPError):
+                    runner._custom_fetch_html('JOSPorn',err.url,form=form)
+                self.assertEqual(once.call_count,expected)
+
     def test_browse_diagnostics_preserve_status_without_private_error_text(self):
         secret='DO_NOT_PRINT_PRIVATE_URL_OR_TOKEN'
         err=urllib.error.HTTPError('https://private.test/'+secret,403,secret,{},None)

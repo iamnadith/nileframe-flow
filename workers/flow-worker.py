@@ -2617,16 +2617,34 @@ def _jos_rendered_html(address, *, cancel_check=None, deadline=None):
             else:route.abort()
         context.route('**/*',route_request)
         # The reference initializes its category/home page before a first detail.
-        targets=['https://josporn.club/',address] if state['fresh'] and address!='https://josporn.club/' else [address]
+        root=CUSTOM_SOURCE_SITES['JOSPorn']['root']
+        # Category discovery and Latest use the same document. Keep a short
+        # snapshot in this browser session only, never a failed response.
+        cached=state.get('home')
+        if address==root and cached and time.monotonic()-cached[0]<30:
+            if _custom_cancelled(cancel_check,deadline):raise StopWork()
+            soup=BeautifulSoup(cached[1],'html.parser')
+            soup._flow_source_url=cached[2]
+            return soup
+        targets=[root,address] if state['fresh'] and address!=root else [address]
         for target in targets:
+            if _custom_cancelled(cancel_check,deadline):raise StopWork()
             response=page.goto(target,wait_until='domcontentloaded',timeout=timeout)
             if response is None:raise ConnectionError('Provider navigation returned no response')
-            try:page.locator('#leftcategories a').first.wait_for(state='attached',timeout=timeout)
+            selector='#leftcategories a, a[href*="/videos/"] img' if '/videos/' not in urllib.parse.urlsplit(target).path else '#leftcategories a, .story_description, video'
+            wait=min(timeout,max(1,int((deadline-time.monotonic())*1000))) if deadline else timeout
+            try:page.locator(selector).first.wait_for(state='attached',timeout=wait)
             except BrowserTimeout:
                 if _custom_is_challenge(page.title(),page.content()[:100000],False):raise ValueError('Provider access challenge; automatic browsing is disabled') from None
                 if not 200<=response.status<300:raise urllib.error.HTTPError(target,response.status,'Provider page request failed',{},None) from None
                 raise ValueError('Provider page did not render its category navigation') from None
             if _custom_cancelled(cancel_check,deadline):raise StopWork()
+            if target==root and page.url==root:
+                html=page.content()
+                if len(html.encode('utf-8'))>2000000:raise ValueError('Provider response too large')
+                if _custom_is_challenge(page.title(),html,True):raise ValueError('Provider access challenge; automatic browsing is disabled')
+                if 200<=response.status<300 and 'leftcategories' in html and '/videos/' in html:
+                    state['home']=(time.monotonic(),html,page.url)
         custom_source_url('JOSPorn',page.url,kind='detail' if '/videos/' in urllib.parse.urlsplit(address).path else 'listing')
         soup=BeautifulSoup(page.content(),'html.parser')
         soup._flow_source_url=page.url
@@ -2772,6 +2790,21 @@ def _hq_read_html(address,*,kind='listing',cancel_check=None,deadline=None):
 
 
 def _custom_fetch_html(provider, url, *, kind='listing', form=None, cancel_check=None, deadline=None):
+    try:
+        return _custom_fetch_once(provider,url,kind=kind,form=form,cancel_check=cancel_check,deadline=deadline)
+    except urllib.error.HTTPError as error:
+        # One more GET for a transient browser error. Never replay forms,
+        # challenges, denials, throttles, or the HQ adapter's own retries.
+        if provider=='HQPorner' or form is not None or error.code not in {502,503,504}:raise
+        if error.headers and error.headers.get('Retry-After'):raise
+        if deadline is not None and deadline-time.monotonic()<28:raise
+    for _ in range(20):
+        if _custom_cancelled(cancel_check,deadline):raise StopWork()
+        time.sleep(.1)
+    return _custom_fetch_once(provider,url,kind=kind,form=form,cancel_check=cancel_check,deadline=deadline)
+
+
+def _custom_fetch_once(provider, url, *, kind='listing', form=None, cancel_check=None, deadline=None):
     config = CUSTOM_SOURCE_SITES.get(provider)
     if not config:
         raise ValueError('Unsupported source provider')

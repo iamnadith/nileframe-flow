@@ -965,7 +965,7 @@ export const sourceCatalog:SourceSite[] = [
         "targets": [
           {
             "id": "feed:latest",
-            "name": "Latest videos"
+            "name": "Home"
           },
           {
             "id": "feed:top-all",
