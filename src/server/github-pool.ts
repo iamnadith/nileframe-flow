@@ -294,6 +294,7 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     const submitted=[];
     let scopedRecoveryPending=scopedRecovery>0;
     const rejected=new Set<string>();
+    const workflowReady=new Set<string>();
     requests:for(const purpose of requested){
       let rejectedError:unknown;
       for(;;){
@@ -303,6 +304,21 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
         if(!next){if(rejectedError)throw rejectedError;break requests;}
         try{
           const slot=next.availableSlots[0];
+          const a=next.account;
+          // A restart between persisting the pin and GitHub's enable PUT
+          // leaves a ready account with a disabled workflow. Repair only
+          // the current verified enrollment, before reserving any slots.
+          if(!workflowReady.has(a.id)){
+            await setWorkerWorkflowState(env,a,a.repository!,true,async()=>{
+              const head=await github<{object:{sha:string}}>(env,a,'/repos/'+a.repository+'/git/ref/heads/'+a.branch);
+              if(head.object.sha!==a.workflow_sha||!next.currentScopedCapable||!await env.DB.prepare(`SELECT id FROM accounts
+                WHERE id=? AND enabled=1 AND state='ready' AND capacity_protocol=1 AND repository_id=? AND workflow_sha=?
+                AND runner_slots=? AND max_workers=? AND branch=? AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)`)
+                .bind(a.id,a.repository_id!,a.workflow_sha,a.runner_slots??5,a.max_workers,a.branch,key,now()+16).first())
+                conflict('Worker enrollment changed before activation. Refresh the pool.');
+            });
+            workflowReady.add(a.id);
+          }
           submitted.push(await submit(env,next.account,key,purpose,slot));
           if(purpose==='transfer')scopedRecoveryPending=false;
           next.availableSlots.shift();

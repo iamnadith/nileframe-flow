@@ -18,6 +18,9 @@ async function handle(request:Request) {
     return Response.json({error:'Missing Flow server configuration.'},{status:503});
   const response=await readWithRecovery(request,async input=>app.fetch(input,env));
   const path=new URL(request.url).pathname;
+  if(response.ok&&path==='/api/browse/runner'&&response.headers.get('X-Flow-Browse-Pending')==='1')after(async()=>{
+    try{await wakeWorkerPool(env);}catch{console.warn('Pending browser reconciliation deferred.');}
+  });
   if(response.status===302&&['/api/github/callback','/api/connect/callback'].includes(path)){
     const target=response.headers.get('location');
     const result=target?new URL(target,request.url).searchParams:null;
@@ -42,7 +45,7 @@ async function handle(request:Request) {
   }
   if(response.ok&&!workChanged){
     const retiredAccount=response.headers.get('X-Flow-Retired-Account'),retiredRun=response.headers.get('X-Flow-Retired-Run');
-    if((path==='/api/worker/retire'||path==='/api/worker/work-state')&&retiredAccount&&retiredRun)after(async()=>{
+    if((path==='/api/worker/retire'||path==='/api/worker/work-state'||path==='/api/worker/browse/claim')&&retiredAccount&&retiredRun)after(async()=>{
       try{await replaceRetiredRunner(env,retiredAccount,retiredRun);}catch{console.warn('Worker replacement deferred to the scheduled pool check.');}
     });
     const checkpoint=path.match(/^\/api\/worker\/jobs\/([^/]+)\/checkpoint$/);

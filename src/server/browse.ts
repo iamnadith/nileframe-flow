@@ -297,6 +297,13 @@ browseWorkerRoutes.post('/browse/claim',async c=>{
     .bind(c.get('account'),c.get('workerRun'),desiredWorkerVersion(c.env),now(),now()+90,now(),now(),c.get('account'),c.get('workerRun'),now(),
       await digest(token),c.get('account'),now()+180,now(),c.get('workerRun'),now(),now(),now(),c.get('credential'),now()-10,token,now(),
       c.get('account'),c.get('workerRun'),now(),now()).first<{task:unknown;idleUntil:number}>();
+  // A restart can drop the last /retire POST. Watch the exact GitHub run
+  // when instructing it to exit, without freeing capacity early.
+  const run=c.get('workerRun');
+  if(run&&result&&!result.task&&result.idleUntil<=now()){
+    c.header('X-Flow-Retired-Account',c.get('account'));
+    c.header('X-Flow-Retired-Run',run);
+  }
   return c.json(result);
 });
 browseWorkerRoutes.post('/browse/:id/result',async c=>{

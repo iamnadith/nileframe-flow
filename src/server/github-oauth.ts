@@ -73,7 +73,7 @@ async function api<T>(token:string,path:string,method='GET',body?:unknown,allow4
     conflict('GitHub found an upstream sync conflict. Resolve the fork conflict before dispatch; Flow did not overwrite it.');
   if(!response.ok){
     if(response.status===403)conflict('GitHub denied permission to '+step+' (403). Check account access and repository Actions policies.');
-    if(response.status===422)conflict('GitHub rejected this operation. Check the fork network and Actions settings, then sync again.');
+    if(response.status===422)conflict('GitHub rejected the request to '+step+' (422). Check the fork network and Actions settings, then sync again.');
     throw new HTTPException(502,{message:'GitHub returned '+response.status+' while trying to '+step+'. Retry synchronization.'});
   }
   const text=await response.text();

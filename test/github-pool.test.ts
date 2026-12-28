@@ -97,6 +97,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       return Response.json(mismatchedLookup&&run?{...run,id:run.id+10000}:run);
     }
     assert.equal(path[2],'/actions/workflows/flow-worker.yml/dispatches');repositoryLifecycle.push('dispatch:'+account);
+    if(disabled.has(repositoryId))return new Response('{}',{status:422});
     if(account===rejectAccountDispatch)return new Response('{}',{status:401});
     if(rejectDispatch)return new Response('{}',{status:403});
     if(uncertainDispatch)throw new TypeError('Fixture connection lost after dispatch');
@@ -152,9 +153,10 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await next();
   });
   browseApp.route('/',browseWorkerRoutes);
-  const browseCall=async(path='/browse/claim',data:unknown={})=>{
+  const browseCall=async(path='/browse/claim',data:unknown={},retiring=false)=>{
     const response=await browseApp.request('https://flow.example.test'+path,
       {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)},env);
+    assert.equal(response.headers.get('X-Flow-Retired-Run'),retiring?'101':null);
     const body=await response.text();assert.equal(response.status,200,body);return JSON.parse(body);
   };
   await t.test('many listing pages and concurrent requests reserve exactly one browser across accounts',async()=>{
@@ -368,10 +370,10 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await db.prepare("UPDATE accounts SET worker_version='previous' WHERE id='1'").run();
     const active=await browseCall();assert.equal(active.task,null);assert.ok(active.idleUntil>now());
     await browseCall('/browse/page-1/result',{claimToken:first.task.claimToken,items:[],hasNext:false});
-    const oldVersion=await browseCall();assert.equal(oldVersion.task,null);assert.ok(oldVersion.idleUntil<=now());
+    const oldVersion=await browseCall('/browse/claim',{},true);assert.equal(oldVersion.task,null);assert.ok(oldVersion.idleUntil<=now());
     await db.prepare("UPDATE accounts SET worker_version=? WHERE id='1'").bind(desiredWorkerVersion(env)).run();
     await db.prepare("UPDATE dispatches SET admission_sha='old' WHERE run_id='101'").run();
-    const oldCommit=await browseCall();assert.equal(oldCommit.task,null);assert.ok(oldCommit.idleUntil<=now());
+    const oldCommit=await browseCall('/browse/claim',{},true);assert.equal(oldCommit.task,null);assert.ok(oldCommit.idleUntil<=now());
     const state=await browseRunnerState(env);
     assert.equal(state.state,'starting');assert.match(state.message,/previous browser/);
     assert.deepEqual(await db.prepare('SELECT * FROM browse_runtime WHERE id=1').first(),original);
@@ -383,13 +385,13 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await replaceRetiredRunner(env,'1','101',{waitMs:500,pause:async()=>{runs[0].status='completed';}});
     assert.equal(posts,1);assert.equal(runs[1].purpose,'browse');
     await pool(env,'auto');assert.equal(posts,1,'new run remains exclusively reserved');
-    assert.equal((await browseCall()).task,null,'retired run cannot claim the pending listing');
+    assert.equal((await browseCall('/browse/claim',{},true)).task,null,'retired run cannot claim the pending listing');
   });
   await t.test('idle one-slot browser yields without consuming a pending page or clearing activity',async()=>{
     await reset();await oneSlot();await listing(1);await transfer(1);
     const before=await db.prepare('SELECT * FROM browse_runtime WHERE id=1').first();
     await admitBrowser();
-    const start=now(),result=await browseCall();
+    const start=now(),result=await browseCall('/browse/claim',{},true);
     assert.equal(result.task,null);assert.ok(result.idleUntil>=start&&result.idleUntil<=now());
     assert.deepEqual(await db.prepare('SELECT * FROM browse_runtime WHERE id=1').first(),before);
     assert.deepEqual(await db.prepare("SELECT status,attempts,claim_hash FROM source_pages WHERE id='page-1'").first(),
@@ -406,7 +408,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     const occupied=await browseCall();assert.equal(occupied.task,null);assert.ok(occupied.idleUntil>now());
     assert.deepEqual(await db.prepare("SELECT * FROM source_pages WHERE id='page-1'").first(),active);
     await browseCall('/browse/page-1/result',{claimToken:first.task.claimToken,items:[],hasNext:false});
-    const idle=await browseCall();assert.equal(idle.task,null);assert.ok(idle.idleUntil<=now());
+    const idle=await browseCall('/browse/claim',{},true);assert.equal(idle.task,null);assert.ok(idle.idleUntil<=now());
     assert.equal(await db.prepare("SELECT attempts FROM source_pages WHERE id='page-2'").first('attempts'),0);
   });
   await t.test('one-slot policy preserves explicit starts and ignores long transfer backoff',async()=>{
@@ -910,6 +912,25 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     repositoryNames[1]='renamed';const reader=(await db.prepare("SELECT * FROM accounts WHERE id='2'").first<Account>())!;
     assert.equal(await reconcileRemoved(env,reader),1,'An old observation or accepted cancellation cannot release a live run');
     run.status='completed';assert.equal(await reconcileRemoved(env,reader),0);
+  });
+  await t.test('warm browser recovers a disabled pinned workflow before dispatch, once',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await db.prepare('UPDATE browse_runtime SET active_until=? WHERE id=1').bind(now()+600).run();
+    disabled.add(1);
+    await pool(env,'auto');await pool(env,'auto');
+    assert.deepEqual(workflowEvents,['enable:1']);assert.equal(posts,1);
+    assert.equal(runs[0].purpose,'browse');
+  });
+  await t.test('denied workflow recovery creates no phantom reservations',async()=>{
+    await reset();disabled.add(1);await listing(1);
+    const prior=globalThis.fetch;
+    globalThis.fetch=async(input,init)=>String(input).endsWith('/flow-worker.yml/enable')
+      ?new Response(null,{status:403}):prior(input,init);
+    try{
+      await assert.rejects(()=>pool(env,'browse','1'),/denied permission to enable/);
+      assert.equal(posts,0);
+      assert.equal(await db.prepare('SELECT count(*)::int n FROM dispatches').first('n'),0);
+    }finally{globalThis.fetch=prior;}
   });
   await t.test('workflow state changes skip redundant mutations and verify real transitions',async()=>{
     await reset();const a=(await db.prepare("SELECT * FROM accounts WHERE id='1'").first<Account>())!;
