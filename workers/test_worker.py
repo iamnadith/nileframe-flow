@@ -2094,8 +2094,8 @@ class CustomSourceAdapterContract(unittest.TestCase):
 
     def test_targets_and_pagination_use_exact_provider_routes(self):
         expected = {
-            'JoysPorn': {'feed:latest': 'https://joysporn.com/', 'feed:popular': 'https://joysporn.com/most-popular/',
-                         'feed:top-rated': 'https://joysporn.com/top-rated/'},
+            'JoysPorn': {'feed:latest': 'https://joysporn.com/', 'feed:popular': 'https://joysporn.com/apapu/',
+                         'feed:top-rated': 'https://joysporn.com/viewsing/'},
             'RexPorn': {'feed:latest': 'https://rexporn.pro/', 'feed:popular': 'https://rexporn.pro/most-popular',
                         'feed:top-rated': 'https://rexporn.pro/top-rated'},
             'FullPorn': {'feed:latest': 'https://www.fullporn.to/', 'feed:popular': 'https://www.fullporn.to/most-popular/',
@@ -2452,6 +2452,57 @@ class HQSourceAdapterContract(unittest.TestCase):
 
 
 class HostedSourceParityRegression(unittest.TestCase):
+    def test_reference_browser_sites_use_rendered_catalog_when_runtime_is_available(self):
+        page=runner.BeautifulSoup('<title>Source catalog</title><h1>Source catalog</h1>','html.parser') if hasattr(runner,'BeautifulSoup') else self._source_soup()
+        for provider in ['JoysPorn','RexPorn','FullPorn']:
+            with patch.object(runner,'custom_playwright_available',return_value=True),patch.object(runner,'_custom_rendered_html',return_value=page) as rendered,patch.object(runner,'public_html') as direct:
+                result=runner._custom_fetch_html(provider,runner.CUSTOM_SOURCE_SITES[provider]['root'])
+            self.assertIs(result,page);rendered.assert_called_once();direct.assert_not_called()
+
+    @staticmethod
+    def _source_soup():
+        from bs4 import BeautifulSoup
+        return BeautifulSoup('<title>Source catalog</title><h1>Source catalog</h1>','html.parser')
+
+    def test_all_custom_streams_use_source_root_referer_and_public_client_header(self):
+        for provider in ['JoysPorn','RexPorn','FullPorn','JOSPorn']:
+            with patch.object(runner,'_curl_source_open') as opened:
+                runner._curl_media_open(provider,'fixture',referer='detail-page',timeout=9)
+            self.assertEqual(opened.call_args.kwargs['referer'],runner.CUSTOM_SOURCE_SITES[provider]['root'])
+            self.assertEqual(opened.call_args.kwargs['headers']['User-Agent'],'Mozilla/5.0')
+
+    def test_video_headers_accept_equivalent_duplicates_but_reject_html_and_partial_ranges(self):
+        self.assertEqual(runner._source_media_type({'Content-Type':'video/mp4, application/octet-stream'}),'video/mp4')
+        self.assertEqual(runner._source_media_length({'Content-Length':'6, 6'}),6)
+        self.assertEqual(runner._source_media_length({'Content-Length':'6','Content-Range':'bytes 0-5/6'}),6)
+        for value in ['', 'text/html', 'video/mp4, text/html']:
+            with self.assertRaisesRegex(ValueError,'not a video'):runner._source_media_type({'Content-Type':value})
+        for value in ['6, 7','-1','6x',',6']:
+            with self.assertRaisesRegex(ValueError,'size headers'):runner._source_media_length({'Content-Length':value})
+        for value in ['bytes 1-5/6','bytes 0-0/6','bytes 0-5/*']:
+            with self.assertRaisesRegex(ValueError,'incomplete byte range'):runner._source_media_length({'Content-Range':value})
+
+    def test_joy_popular_and_rated_use_native_feed_routes(self):
+        self.assertEqual(runner._custom_base('JoysPorn','feed:popular','')[0],'https://joysporn.com/apapu/')
+        self.assertEqual(runner._custom_base('JoysPorn','feed:top-rated','')[0],'https://joysporn.com/viewsing/')
+
+    def test_source_resolution_waits_for_visible_control_before_classifying_initial_status(self):
+        import types,sys
+        from unittest.mock import MagicMock
+        manager=MagicMock();playwright=manager.__enter__.return_value
+        browser=playwright.chromium.launch.return_value
+        page=browser.new_context.return_value.new_page.return_value
+        page.goto.return_value.status=403
+        page.title.return_value='Public source detail'
+        page.content.return_value='<h1>Public source detail</h1><button id="dlink">Download</button>'
+        page.locator.return_value.first.count.return_value=1
+        page.locator.return_value.first.is_visible.return_value=True
+        fake=types.ModuleType('playwright.sync_api');fake.sync_playwright=lambda:manager
+        with patch.dict(sys.modules,{'playwright.sync_api':fake}),patch.object(runner,'custom_playwright_available',return_value=True),patch.object(runner,'_source_choice',return_value={'quality':'720','url':'fixture'}) as choice:
+            result=runner._playwright_provider_source('JoysPorn','https://joysporn.com/view/9416',quality='720')
+        self.assertEqual(result['quality'],'720');choice.assert_called_once()
+        page.locator.return_value.first.wait_for.assert_called_once()
+
     def test_hq_transport_applies_reference_public_request_headers(self):
         with patch.object(runner,'_curl_source_open') as opened:
             runner._hq_open('https://hqporner.com/')
