@@ -15,11 +15,11 @@ GitHub workers and embedded processes can return their current work after a mode
 ## Local hosted
 
 1. Use the HTTPS Flow dashboard. Enable **External workers** and **Local hosted**. Clear **GitHub Actions** if every job must run on your machine.
-2. Select **Add local worker**. Choose the command for Windows PowerShell or Linux/macOS.
-3. Run the generated command on a trusted computer with Python 3.12, venv support, Chrome and enough temporary disk space. On Windows the command uses the Python launcher. On Linux install Chrome's system dependencies first.
+2. Select **Add local worker**. On Windows choose **Download Windows launcher**, save Flow-Local.cmd in a private folder on a drive with enough space, and double-click it. The launcher uses Windows Package Manager to install missing Python 3.12 and Google Chrome. Review any installer prompts. The worker installs its Python packages and bundled FFmpeg and checks Chrome before registering. Keep the file private and delete it after registration.
+3. Alternatively run the manual command on a trusted computer with Python 3.12, venv support, Chrome and enough temporary disk space. On Windows the command uses the Python launcher. On Linux install Chrome's system dependencies first.
 4. Keep the terminal open. The session registers automatically and stops after about six hours. Press Ctrl+C to stop earlier or use **Disconnect** in the dashboard.
 
-The command fetches the script over HTTPS from the configured Flow origin and checks the embedded SHA-256 before execution. It installs the worker dependencies into a reusable virtual environment under ~/.nileframe-flow. The command contains a private single-use pairing code valid for 30 minutes. Keep it out of shared terminals, screenshots and logs. Generate a fresh command if it expires or the deployed worker changes. No inbound port, GitHub token or database credentials are needed. Connected sessions check in every 20 seconds. A lost connection expires after 90 seconds.
+The command fetches the script over HTTPS from the configured Flow origin and checks the embedded SHA-256 before execution. It installs the worker dependencies into a reusable virtual environment under ~/.nileframe-flow for the manual command. The Windows launcher defaults to .nileframe-flow beside the launcher, including its temporary downloads. FLOW_LOCAL_HOME overrides the runtime directory. The command contains a private single-use pairing code valid for 30 minutes. Keep it out of shared terminals, screenshots and logs. Generate a fresh command if it expires or the deployed worker changes. No inbound port, GitHub token or database credentials are needed. Connected sessions check in every 20 seconds. A lost connection expires after 90 seconds.
 
 ## This server
 

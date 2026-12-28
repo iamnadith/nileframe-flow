@@ -290,13 +290,13 @@ export function WorkersView({onChange}:{onChange:()=>void}){
   const external=settings?.mode==='github'||settings?.mode==='mixed'||settings?.mode==='local-only';
   const gitEnabled=settings?.mode==='github'||settings?.mode==='mixed';
   const localEnabled=settings?.mode==='local-only'||settings?.mode==='mixed';
-  const [pair,setPair]=useState<{command:string;expires:number;id:string}|null>(null);
+  const [pair,setPair]=useState<{command:string;launcher:string;expires:number;id:string}|null>(null);
   const [windows,setWindows]=useState(true);
   const command=pair?(windows?'py -3.12 ':'python3.12 ')+pair.command:'';
   async function configure(path:string,body:unknown){
     setPending('execution');setNotice('');
     try{
-      const result=await api<{command:string;expires:number;id:string}>('/server-workers'+path,body);
+      const result=await api<{command:string;launcher:string;expires:number;id:string}>('/server-workers'+path,body);
       setPair(path==='/pair'?result:null);
       execution.refresh();refresh();onChange();
     }catch(e){setNotice(e instanceof Error?e.message:'Could not update workers.');}
@@ -392,14 +392,23 @@ export function WorkersView({onChange}:{onChange:()=>void}){
           <label className="flex items-center gap-2"><input type="checkbox" checked={gitEnabled} disabled={busy} onChange={()=>mode(gitEnabled?(localEnabled?'local-only':'paused'):localEnabled?'mixed':'github')}/>GitHub Actions</label>
           <label className="flex items-center gap-2"><input type="checkbox" checked={localEnabled} disabled={busy} onChange={()=>mode(localEnabled?(gitEnabled?'github':'paused'):gitEnabled?'mixed':'local-only')}/>Local hosted</label>
           {localEnabled&&<>
-            <p className="text-xs text-muted-foreground">Run on a trusted machine with Python 3.12 and Chrome. Each session adds one transfer slot for up to six hours. The first connected machine handles browsing. Close with Ctrl+C.</p>
+            <p className="text-xs text-muted-foreground">The Windows launcher checks Python 3.12, Chrome and FFmpeg and installs missing dependencies. Each session adds one transfer slot for up to six hours. The first connected machine handles browsing. Close with Ctrl+C.</p>
             {settings.devices.map(device=><div key={device.id} className="flex flex-wrap items-center justify-between gap-2"><span>{device.login} / last seen {new Date(device.checked_at*1000).toLocaleTimeString()}</span><Button size="sm" variant="outline" disabled={busy} onClick={()=>configure('/disconnect',{id:device.id})}>Disconnect</Button></div>)}
             <Button size="sm" disabled={busy} onClick={()=>configure('/pair',{})}>Add local worker</Button>
             {pair&&!settings.devices.some(device=>device.id===pair.id)&&<div className="min-w-0 space-y-2 rounded-md border bg-background p-3">
               <div className="flex flex-wrap items-center justify-between gap-2"><select aria-label="Command platform" className="rounded border bg-background p-1" value={windows?'windows':'unix'} onChange={e=>setWindows(e.target.value==='windows')}><option value="windows">Windows PowerShell</option><option value="unix">Linux / macOS</option></select>
                 <Button size="sm" variant="outline" onClick={async()=>{try{await navigator.clipboard.writeText(command);toast.success('Command copied');}catch{toast.error('Select and copy the command manually.');}}}>Copy command</Button></div>
+              {windows&&pair.launcher&&<div className="space-y-2">
+                <Button size="sm" onClick={()=>{
+                  const url=URL.createObjectURL(new Blob([pair.launcher],{type:'application/octet-stream'}));
+                  const link=document.createElement('a');link.href=url;link.download='Flow-Local.cmd';link.click();
+                  setTimeout(()=>URL.revokeObjectURL(url),30000);
+                }}>Download Windows launcher</Button>
+                <p className="text-xs text-muted-foreground">Save in a private folder on a drive with space and double-click. Setup uses Windows Package Manager if needed. Runtime and temporary files stay beside the launcher. Delete the private launcher after pairing.</p>
+              </div>}
+              <p className="text-xs font-medium">Manual command for Python 3.12 and Chrome</p>
               <textarea readOnly rows={4} aria-label="One-time command" className="w-full resize-y rounded bg-muted p-2 font-mono text-xs" onFocus={e=>e.target.select()} value={command}/>
-              <p className="text-xs text-muted-foreground">Private one-time command. Expires at {new Date(pair.expires*1000).toLocaleTimeString()}. Installs dependencies in ~/.nileframe-flow. Keep the terminal open.</p>
+              <p className="text-xs text-muted-foreground">Private one-time command. Expires at {new Date(pair.expires*1000).toLocaleTimeString()}. Keep the terminal open. Do not share the launcher or command.</p>
               <Button size="sm" variant="ghost" disabled={busy} onClick={()=>configure('/disconnect',{id:pair.id})}>Revoke command</Button>
             </div>}
           </>}

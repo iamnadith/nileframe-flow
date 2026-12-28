@@ -330,3 +330,7 @@ Verification included the desktop/mobile control audit, isolated Next build, 40 
 ### Coolify default build path, 2026-12-28
 
 Coolify requested Dockerfile and failed before the first build step. Added a root Dockerfile and .dockerignore matching the Dockerfile.server recipe and exclusions tested in run 52321828574. Preserve both entry points when changing the runtime. The earlier build verified the recipe. A new deployment is required to confirm the Coolify rollout.
+
+### Local hosted startup on Windows, 2026-12-28
+
+A live Python 3.12 default bootstrap request received Cloudflare 1010. The same endpoint returned HTTP 200 for the Flow client. Identify the worker on bootstrap, registration and heartbeat requests. The generated Windows launcher ran with a test ticket against a local HTTPS harness requiring the Flow user agent, checked Chrome and FFmpeg, paired, requested work and retired both roles. The machine had Python, Chrome and a previously installed worker environment. Fresh WinGet installations and live production pairing remain unverified.

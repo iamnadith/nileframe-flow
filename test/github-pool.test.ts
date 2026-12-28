@@ -1073,7 +1073,12 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     };
     await save('local-only');
     const issue=await admin.request('/settings/pair',post('',{}).init,env);
-    const {command}=await issue.json() as {command:string};
+    const {command,launcher}=await issue.json() as {command:string;launcher:string};
+    assert.match(command,/NileframeFlow\/0\.1/);
+    assert.ok(launcher.includes('py -3.12 '+command+'\r\n'));
+    assert.match(launcher,/Python\.Python\.3\.12/);
+    assert.match(launcher,/Google\.Chrome/);
+    assert.equal(issue.headers.get('cache-control'),'no-store');
     const key=command.split(' ').at(-1);
     const version=createHash('sha256').update(workerSource).digest('hex');
     const script=await (await app.request('/api/worker/local/bootstrap.py',{},env)).text();

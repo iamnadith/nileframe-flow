@@ -13,6 +13,37 @@ async function bootstrap(){
   const text=await readFile('workers/local-hosted.py','utf8');
   return text.replaceAll('\r\n','\n').replace('__FLOW_WORKER__',Buffer.from(workerSource).toString('base64'));
 }
+// The command is assembled only from the validated HTTPS origin, digest and base64url ticket.
+function windowsLauncher(command:string){
+  return [
+    '@echo off','setlocal DisableDelayedExpansion',
+    'echo Nileframe Flow - Local hosted',
+    'echo Keep this window open. Press Ctrl+C to stop.',
+    'if not defined FLOW_LOCAL_HOME set "FLOW_LOCAL_HOME=%~dp0.nileframe-flow"',
+    'if not exist "%FLOW_LOCAL_HOME%\\temp" mkdir "%FLOW_LOCAL_HOME%\\temp"',
+    'if not exist "%FLOW_LOCAL_HOME%\\temp" goto failed',
+    'set "TEMP=%FLOW_LOCAL_HOME%\\temp"','set "TMP=%TEMP%"',
+    'set "PIP_CACHE_DIR=%FLOW_LOCAL_HOME%\\pip"',
+    'cd /d "%SystemRoot%\\System32" || goto failed',
+    'py -3.12 -I -c "import sys" >nul 2>&1 && goto chrome',
+    'if exist "%LocalAppData%\\Programs\\Python\\Python312\\python.exe" goto chrome',
+    'echo Installing Python 3.12 with Windows Package Manager...',
+    'winget install --id Python.Python.3.12 --exact --source winget --scope user || goto failed',
+    ':chrome',
+    'if exist "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe" goto launch',
+    'if exist "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe" goto launch',
+    'if exist "%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe" goto launch',
+    'echo Installing Google Chrome with Windows Package Manager...',
+    'winget install --id Google.Chrome --exact --source winget || goto failed',
+    ':launch',
+    'if exist "%LocalAppData%\\Programs\\Python\\Python312\\python.exe" goto direct',
+    'py -3.12 '+command,'goto result',
+    ':direct','"%LocalAppData%\\Programs\\Python\\Python312\\python.exe" '+command,
+    ':result','if not errorlevel 1 exit /b 0',
+    ':failed','echo Setup stopped. Check the error above, free disk space and Windows App Installer.',
+    'echo If the pairing code expired, download a new launcher from Workers.','pause','exit /b 1',''
+  ].join('\r\n');
+}
 export const localAdmin=new Hono<ContextEnv>();
 export const localConnect=new Hono<ContextEnv>();
 localAdmin.post('/pair',async c=>{
@@ -26,8 +57,10 @@ localAdmin.post('/pair',async c=>{
     .bind(id,'Local '+id.slice(6,14),now(),await digest(key),expires).first();
   if(!saved)throw new HTTPException(409,{message:'Enable External workers and Local hosted first.'});
   // Only the digest of the one-time code is retained. Never include it in a URL.
-  const program="import sys,hashlib,urllib.request as u;s=u.urlopen('"+origin.origin+"/api/worker/local/bootstrap.py',timeout=30).read();hashlib.sha256(s).hexdigest()=='"+fingerprint+"' or sys.exit('Flow changed. Generate another command.');exec(s)";
-  return c.json({expires,id,command:'-I -c "'+program+'" '+origin.origin+' '+key});
+  const program="import sys,hashlib,urllib.request as u;s=u.urlopen(u.Request('"+origin.origin+"/api/worker/local/bootstrap.py',headers={'User-Agent':'NileframeFlow/0.1'}),timeout=60).read();hashlib.sha256(s).hexdigest()=='"+fingerprint+"' or sys.exit('Flow changed. Generate another command.');exec(s)";
+  const command='-I -c "'+program+'" '+origin.origin+' '+key;
+  c.header('Cache-Control','no-store');
+  return c.json({expires,id,command,launcher:windowsLauncher(command)});
 });
 localAdmin.post('/disconnect',async c=>{
   const {id}=z.object({id:z.string().regex(/^local:[a-f0-9-]{36}$/)}).parse(await boundedJson(c.req.raw));

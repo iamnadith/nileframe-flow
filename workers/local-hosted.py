@@ -23,7 +23,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def request(origin, path, data, token=None):
-    headers = {'Content-Type': 'application/json'}
+    headers = {'Content-Type': 'application/json', 'User-Agent': 'NileframeFlow/0.1'}
     if token:
         headers['Authorization'] = 'Bearer ' + token
     req = urllib.request.Request(origin + '/api/worker/local/' + path,
@@ -34,6 +34,9 @@ def request(origin, path, data, token=None):
 
 def serve(origin, key):
     import importlib.util
+    from uav_downloader.sites.base import locate_ffmpeg
+    if not locate_ffmpeg():
+        raise SystemExit('FFmpeg unavailable. Check the runtime directory and disk space.')
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         chrome = p.chromium.launch(channel='chrome', headless=True)
@@ -113,12 +116,13 @@ def install(origin, key):
     root = Path(os.environ.get('FLOW_LOCAL_HOME') or Path.home() / '.nileframe-flow') / 'runtime-v1'
     python = root / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     if not (root / 'installed').exists():
-        print('Preparing isolated Flow dependencies...', flush=True)
+        print('Preparing isolated Flow dependencies in', root, flush=True)
         venv.create(root, with_pip=True)
         subprocess.run([str(python), '-m', 'pip', 'install', '--disable-pip-version-check',
                         'https://codeload.github.com/Alos21750/UAV-Downloader/zip/8d3fdda8da310d0dc597991a0bb6b93961d2f7c7',
-                        'curl-cffi==0.15.0', 'playwright==1.66.1'], check=True)
+                        'curl-cffi==0.15.0', 'playwright==1.66.1', 'imageio-ffmpeg==0.6.0'], check=True)
         (root / 'installed').touch()
+    print('Checking FFmpeg, Chrome and Flow access...', flush=True)
     with tempfile.TemporaryDirectory(prefix='flow-session-') as folder:
         path = Path(folder) / 'local-hosted.py'
         path.write_bytes(s)
