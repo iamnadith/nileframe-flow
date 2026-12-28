@@ -932,6 +932,34 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       assert.equal(await db.prepare('SELECT count(*)::int n FROM dispatches').first('n'),0);
     }finally{globalThis.fetch=prior;}
   });
+  await t.test('activation tolerates stale GitHub verification without a second PUT',async()=>{
+    await reset();disabled.add(1);const prior=globalThis.fetch;let stale=true;
+    globalThis.fetch=async(input,init)=>{
+      if(!disabled.has(1)&&stale&&String(input).endsWith('/flow-worker.yml')){
+        stale=false;return Response.json({state:'disabled_manually'});
+      }
+      return prior(input,init);
+    };
+    try{
+      await pool(env,'browse','1');assert.equal(posts,1);assert.deepEqual(workflowEvents,['enable:1']);assert.equal(stale,false);
+    }finally{globalThis.fetch=prior;}
+  });
+  await t.test('expired observed old fork slots need two 404 checks and no usable credentials',async()=>{
+    await reset();failedAccount=3;failedStatus=404;
+    const id=await legacyReservation('1',{repositoryId:'3',sha:'expired-pin',budget:2,slot:1});
+    await db.prepare("UPDATE dispatches SET state='observed',run_id='8822',purpose='browse' WHERE id=?").bind(id).run();
+    await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,expires_at) VALUES('1','3','main','expired-pin',?,?)").bind(now()-99999,now()-1).run();
+    await db.prepare("INSERT INTO worker_credentials(hash,account_id,expires_at,run_id,purpose) VALUES('old-check','1',?,'8822','browse')").bind(now()+90).run();
+    const count=()=>db.prepare('SELECT absence_count FROM dispatches WHERE id=?').bind(id).first('absence_count');
+    await pool(env,'inspect','1');assert.equal(await count(),0);
+    await db.prepare("DELETE FROM worker_credentials WHERE hash='old-check'").run();
+    await pool(env,'inspect','1');await pool(env,'inspect','1');assert.equal(await count(),1);
+    await db.prepare('UPDATE dispatches SET absence_last_at=? WHERE id=?').bind(now()-61,id).run();
+    await pool(env,'inspect','1');assert.equal(await count(),2);
+    assert.equal(await db.prepare('SELECT retirement_reason FROM dispatches WHERE id=?').bind(id).first('retirement_reason'),'expired_previous_repository');
+    await recoverBudget();
+    assert.equal(await db.prepare("SELECT runner_slots FROM accounts WHERE id='1'").first('runner_slots'),2);
+  });
   await t.test('workflow state changes skip redundant mutations and verify real transitions',async()=>{
     await reset();const a=(await db.prepare("SELECT * FROM accounts WHERE id='1'").first<Account>())!;
     disabled.add(1);

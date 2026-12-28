@@ -259,19 +259,21 @@ type WorkerAccount={id:string;login:string;repository:string|null;state:string;e
 function ReservationDetails({account}:{account:WorkerAccount}){
   if(!account.reservationCount&&!account.retiredReservationCount)return null;
   return <details className="mt-2 rounded border bg-muted/20 px-2 py-1.5 text-xs">
-    <summary className="cursor-pointer font-medium">Runner reservations ({account.reservationCount} active{account.retiredReservationCount?`, ${account.retiredReservationCount} safely released in 30 days`:''})</summary>
+    <summary className="cursor-pointer font-medium">Runner reservations ({account.reservationCount} held{account.retiredReservationCount?`, ${account.retiredReservationCount} released in 30 days`:''})</summary>
     <ul className="mt-2 flex flex-col gap-2">
       {account.reservations.map(reservation=><li key={reservation.id} className="min-w-0 border-t pt-2">
         <div className="flex flex-wrap items-center gap-2"><code className="break-all">{reservation.id}</code><Status value={reservation.state}/></div>
         <p className="mt-1 text-muted-foreground">{reservation.purpose||reservation.kind} · repository {reservation.repository_id||'unknown'} · slot {reservation.slot??'unassigned'}</p>
         <p className="mt-1 text-muted-foreground">Run {reservation.run_id||'not linked'} · created {new Date(reservation.created_at*1000).toLocaleString()} · updated {new Date(reservation.updated_at*1000).toLocaleString()}</p>
-        {reservation.absence_count>0&&<p className="mt-1 text-amber-700 dark:text-amber-300">{reservation.absence_count}/2 complete GitHub inventories found no matching run. A second check is required at least 30 minutes later.</p>}
+        {reservation.absence_count>0&&<p className="mt-1 text-amber-700 dark:text-amber-300">{reservation.run_id?'Previous repository unavailable. Worker authorization expired. Flow will recheck in one minute.':'First inventory found no matching run. Flow will check again after 30 minutes.'}</p>}
       </li>)}
       {account.reservationCount>account.reservations.length&&<li className="border-t pt-2 text-muted-foreground">Showing {account.reservations.length} of {account.reservationCount}. Refresh the account to update its inventory.</li>}
       {account.retiredReservations.map(reservation=><li key={'retired-'+reservation.id} className="min-w-0 border-t pt-2">
         <div className="flex flex-wrap items-center gap-2"><code className="break-all">{reservation.id}</code><Status value="released"/></div>
         <p className="mt-1 text-muted-foreground">{reservation.purpose||'worker'} · repository {reservation.repository_id||'checked worker repositories'} · released {new Date(reservation.retired_at*1000).toLocaleString()}</p>
-        <p className="mt-1 text-muted-foreground">No matching run was found in two complete GitHub inventories at least 30 minutes apart, after the six-hour worker timeout. No transfer or media rows were changed.</p>
+        <p className="mt-1 text-muted-foreground">{reservation.retirement_reason==='expired_previous_repository'?
+          'The previous repository was unavailable twice after its worker authorization and six-hour run window expired.':
+          'No matching run was found in two complete GitHub inventories at least 30 minutes apart, after the six-hour worker timeout.'} No transfer or media rows were changed.</p>
         {reservation.retirement_evidence?.complete&&<p className="mt-1 break-words text-muted-foreground">Checked {reservation.retirement_evidence.workflowPath}: {reservation.retirement_evidence.repositories.map(repo=>`repo ${repo.repositoryId} at ${new Date(repo.checkedAt*1000).toLocaleString()}`).join(' · ')}</p>}
       </li>)}
       {account.retiredReservationCount>account.retiredReservations.length&&<li className="border-t pt-2 text-muted-foreground">Showing {account.retiredReservations.length} of {account.retiredReservationCount} safely released reservations from the last 30 days.</li>}

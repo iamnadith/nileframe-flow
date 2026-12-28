@@ -11,6 +11,10 @@ export async function setWorkerWorkflowState(env:Env,account:Account,repository:
   if(enabled&&!['disabled_manually','disabled_inactivity','disabled_fork'].includes(current.state))conflict('GitHub has not indexed an available worker workflow. Retry synchronization.');
   await beforeChange?.();
   await github(env,account,path+(enabled?'/enable':'/disable'),'PUT');
-  const verified=await github<{state:string}>(env,account,path);
-  if(!matches(verified.state))conflict('GitHub has not confirmed the worker workflow '+(enabled?'activation':'shutdown')+'. Retry synchronization.');
+  for(const delay of [0,350,800,1600,2500]){
+    if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
+    const verified=await github<{state:string}>(env,account,path);
+    if(matches(verified.state))return;
+  }
+  conflict('Waiting for GitHub to confirm workflow '+(enabled?'activation':'shutdown')+'. Flow will check again automatically.');
 }

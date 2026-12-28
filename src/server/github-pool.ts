@@ -98,6 +98,7 @@ async function inspect(env:Env,a:Account,key:string){
   }
   const previousRepositories=new Set((await knownWorkerRepositories(env,a.id)).filter(id=>id!==a.repository_id));
   const inventories:WorkerInventory[]=[];
+  const missingRepositories:string[]=[];
   let previousFenced=false;
   async function fencePrevious(){
     if(previousFenced)return;
@@ -113,7 +114,7 @@ async function inspect(env:Env,a:Account,key:string){
     // A missing historical repository cannot be controlled. Do not confuse its
     // retained enrollment with a current target or release unresolved runners.
     // Their durable owners still reduce the new repository's admission budget.
-    if(!previous)continue;
+    if(!previous){missingRepositories.push(repositoryId);continue;}
     await fencePrevious();
     if(String(previous.id)!==repositoryId||String(previous.owner.id)!==a.github_id||
       repositoryId===sourceId&&(previous.full_name.toLowerCase()!==source.toLowerCase()||previous.private||previous.fork))
@@ -126,6 +127,36 @@ async function inspect(env:Env,a:Account,key:string){
     await reconcileWorkerRuns(env,a,repositoryId!,previous.full_name,path=>github(env,a,path),inventories);
   }
   const observed=await reconcileWorkerRuns(env,a,a.repository_id!,a.repository!,path=>github(env,a,path),inventories);
+  // A deleted repository cannot supply a terminal run receipt. Release only
+  // observed, pinned runs from a previous enrollment after authorization has
+  // expired and two separate checks agree. Never infer completion for a lost POST.
+  for(const id of missingRepositories){
+    const at=now();
+    await env.DB.prepare(`WITH candidates AS (
+      SELECT d.id,d.absence_count=1 AS confirmed,
+        jsonb_build_object('reason','expired_previous_repository','repositoryId',d.repository_id,
+          'runId',d.run_id,'checkedAt',?::bigint,'status',404) AS evidence
+      FROM dispatches d JOIN accounts a ON a.id=d.account_id
+      WHERE d.account_id=? AND d.repository_id=? AND a.repository_id=? AND a.repository_id<>d.repository_id
+        AND a.enabled=1 AND a.state='ready' AND d.kind='dispatch' AND d.state='observed'
+        AND d.run_id IS NOT NULL AND d.capacity_protocol=1 AND d.updated_at<=? AND d.created_at<=?
+        AND (d.absence_count=0 OR (d.absence_count=1 AND d.absence_last_at<=?
+          AND d.absence_first_evidence->>'reason'='expired_previous_repository'))
+        AND EXISTS(SELECT 1 FROM worker_workflows w WHERE w.account_id=d.account_id AND w.repository_id=d.repository_id
+          AND w.sha=d.admission_sha AND w.expires_at<=?)
+        AND NOT EXISTS(SELECT 1 FROM worker_workflows w WHERE w.account_id=d.account_id AND w.repository_id=d.repository_id
+          AND (w.expires_at IS NULL OR w.expires_at>?))
+        AND NOT EXISTS(SELECT 1 FROM worker_credentials c WHERE c.account_id=d.account_id AND c.run_id=d.run_id AND c.expires_at>?)
+        AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)
+      FOR UPDATE OF d
+    ) UPDATE dispatches d SET absence_count=d.absence_count+1,absence_first_at=coalesce(d.absence_first_at,?),
+      absence_last_at=?,absence_first_evidence=coalesce(d.absence_first_evidence,c.evidence),absence_last_evidence=c.evidence,
+      state=CASE WHEN c.confirmed THEN 'completed' ELSE d.state END,
+      retired_at=CASE WHEN c.confirmed THEN ?::bigint END,
+      retirement_reason=CASE WHEN c.confirmed THEN 'expired_previous_repository' END
+      FROM candidates c WHERE d.id=c.id`)
+      .bind(at,a.id,id,a.repository_id!,at-workerRunWindow,at-workerRunWindow,at-60,at,at,at,key,at+16,at,at,at).run();
+  }
   await retireConfirmedAbsent(env,a,key,inventories,new Set([...previousRepositories,a.repository_id!]));
   const runs=observed.map(run=>({id:String(run.id),status:run.status,url:run.html_url}));
   const owners=await runnerOwners(env,a.id);

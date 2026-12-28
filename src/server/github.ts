@@ -44,7 +44,7 @@ githubRoutes.get('/accounts',async c=>{
         count(*) OVER(PARTITION BY d.account_id)::integer AS retired_count,
         row_number() OVER(PARTITION BY d.account_id ORDER BY d.retired_at DESC,d.id)::integer AS position
       FROM dispatches d JOIN accounts a ON a.id=d.account_id AND a.state<>'removed'
-      WHERE d.retirement_reason='confirmed_absent_after_two_complete_inventories' AND d.retired_at>?
+      WHERE d.retirement_reason IN ('confirmed_absent_after_two_complete_inventories','expired_previous_repository') AND d.retired_at>?
     ) recent WHERE position<=20 ORDER BY account_id,position`).bind(now()-30*86400).all<RetiredReservationDiagnostic>(),
     removedRuns(c.env),
   ]);
