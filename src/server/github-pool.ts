@@ -327,10 +327,10 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     // it after it starts or goes idle between page requests.
     const browse=!localSlots&&(mode==='auto'||mode==='browse')&&await env.DB.prepare(`SELECT
       (? OR EXISTS(SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?))
-        OR EXISTS(SELECT 1 FROM browse_runtime WHERE id=1 AND active_until>?))
+        OR EXISTS(SELECT 1 FROM browse_runtime WHERE id=1 AND manual_start_pending=1))
       AND NOT EXISTS(SELECT 1 FROM dispatches d JOIN accounts a ON a.id=d.account_id
         WHERE ${currentBrowseDispatchSql}) AS needed`)
-      .bind(mode==='browse',now(),now()).first<boolean>('needed');
+      .bind(mode==='browse',now()).first<boolean>('needed');
     // With just one configured slot a warm browser must not monopolize every
     // replacement. Its durable activity window remains for after files drain.
     // Explicit manual starts keep their existing semantics.

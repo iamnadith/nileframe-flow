@@ -300,6 +300,7 @@ browseWorkerRoutes.post('/browse/claim',async c=>{
     WHERE (SELECT current_run FROM admission) AND NOT (SELECT files FROM priority) AND NOT (SELECT retire FROM compatibility)
     AND id=(SELECT s.id FROM source_pages s WHERE attempts<3 AND (status='queued' OR (status='running' AND lease_until<?)) AND ${currentSource?'true':`NOT ${incompatible}`}
     ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,provider,category,search_query,page_number,page_offset),
+    started AS (UPDATE browse_runtime SET manual_start_pending=0 WHERE id=1 AND manual_start_pending=1 AND (SELECT current_run FROM admission)),
     presence AS (UPDATE worker_credentials SET last_seen=?,last_activity=CASE WHEN EXISTS(SELECT 1 FROM claimed) THEN ? ELSE last_activity END
       WHERE hash=? AND (last_seen<? OR EXISTS(SELECT 1 FROM claimed)) RETURNING hash)
     SELECT (SELECT jsonb_build_object('id',id,'provider',provider,'category',category,'query',search_query,'page',page_number,'offset',page_offset,'claimToken',?::text) FROM claimed) AS task,

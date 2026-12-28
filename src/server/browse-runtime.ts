@@ -57,6 +57,7 @@ browseRuntimeRoutes.post('/browse/runner',async c=>{
   const state=await browseRunnerState(c.env);
   if(['offline','blocked'].includes(state.state)&&!state.canStart)throw new HTTPException(409,{message:state.message});
   await browseActivity(c.env);
+  if(state.canStart)await c.env.DB.prepare('UPDATE browse_runtime SET manual_start_pending=1 WHERE id=1').run();
   // The HTTP adapter schedules provisioning/dispatch after this fast response.
   return c.json(await browseRunnerState(c.env));
 });

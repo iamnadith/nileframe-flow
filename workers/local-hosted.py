@@ -21,6 +21,14 @@ DEPENDENCIES = (
     'curl-cffi==0.15.0', 'playwright==1.66.1', 'imageio-ffmpeg==0.6.0',
 )
 RUNTIME_VERSION = hashlib.sha256('\n'.join(DEPENDENCIES).encode()).hexdigest()
+WINDOWS_PLATFORM_FALLBACK = '''# Flow-private fallback for a stalled Windows WMI provider.
+import os
+if os.name == 'nt':
+    import platform
+    def _flow_unavailable_wmi(*args):
+        raise OSError('WMI query unavailable in this Flow runtime')
+    platform._wmi_query = _flow_unavailable_wmi
+'''
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -118,6 +126,23 @@ def serve(origin, key):
         print('Local hosted disconnected.')
 
 
+def prepare_windows_platform(root, python):
+    if os.name != 'nt':
+        return
+    query = [str(python), '-I', '-c', 'import platform; platform.uname(); platform.processor()']
+    try:
+        subprocess.run(query, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+    except subprocess.TimeoutExpired:
+        print('Windows system information is not responding. Enabling the native Python fallback in this isolated runtime.', flush=True)
+        site = root / 'Lib/site-packages'
+        site.mkdir(parents=True, exist_ok=True)
+        (site / 'flow_windows_platform.py').write_text(WINDOWS_PLATFORM_FALLBACK, encoding='utf-8')
+        # .pth executes before pip's isolated build sitecustomize, including
+        # child build hooks. Python then uses its real OS/registry fallbacks.
+        (site / 'flow_windows_platform.pth').write_text('import flow_windows_platform\n', encoding='utf-8')
+        subprocess.run(query, check=True, timeout=8)
+
+
 def prepare_runtime(home):
     root = home / 'runtime-v1'
     python = root / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
@@ -127,14 +152,24 @@ def prepare_runtime(home):
         ready = (python.is_file() and marker.is_file() and marker.read_text() == RUNTIME_VERSION)
     except (OSError, UnicodeError):
         ready = False
+    if not ready:
+        print('Creating isolated Flow Python runtime...', flush=True)
+        venv.create(root, with_pip=False)
+    prepare_windows_platform(root, python)
     if ready:
-        ready = subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        try:
+            ready = subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).returncode == 0
+        except subprocess.TimeoutExpired:
+            ready = False
+        if not ready:
+            venv.create(root, with_pip=False)
     if not ready:
         print('Preparing isolated Flow dependencies in', root, flush=True)
-        venv.create(root, with_pip=True)
+        subprocess.run([str(python), '-I', '-m', 'ensurepip', '--upgrade'], check=True, timeout=120)
         subprocess.run([str(python), '-m', 'pip', 'install', '--disable-pip-version-check',
-                        *DEPENDENCIES], check=True)
-        subprocess.run(probe, check=True)
+                        '--progress-bar', 'off', '--timeout', '60', '--retries', '2', *DEPENDENCIES], check=True, timeout=1800)
+        print('Checking installed Flow dependencies...', flush=True)
+        subprocess.run(probe, check=True, timeout=30)
         marker.write_text(RUNTIME_VERSION)
     return python
 
@@ -170,3 +205,5 @@ if __name__ == '__main__':
             install(sys.argv[1], sys.argv[2])
     except urllib.error.HTTPError as error:
         raise SystemExit('Flow returned HTTP %s. Check Local hosted and generate a fresh command.' % error.code)
+    except subprocess.TimeoutExpired:
+        raise SystemExit('Flow setup timed out. Check the last setup step and generate a fresh command to retry; cached downloads are kept.')

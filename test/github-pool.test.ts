@@ -18,7 +18,7 @@ import {browseWorkerRoutes} from '../src/server/browse';
 import type {ContextEnv,Env} from '../src/server/types';
 import type {Account} from '../src/server/github-oauth';
 import {setWorkerWorkflowState} from '../src/server/github-workflow-state';
-import {browseRunnerState} from '../src/server/browse-runtime';
+import {browseRunnerState,browseRuntimeRoutes} from '../src/server/browse-runtime';
 
 test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to an isolated PostgreSQL database.');
@@ -123,7 +123,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     runs.splice(0);workflowEvents.splice(0);repositoryLifecycle.splice(0);posts=0;rejectDispatch=false;rejectAccountDispatch=0;uncertainDispatch=false;mismatchedLookup=false;failedLookup=false;runLookups=0;failedAccount=0;failedStatus=401;provisions=0;beforeSource=undefined;
     await db.prepare('DELETE FROM source_pages').run();await db.prepare('DELETE FROM metadata_tasks').run();
     await db.prepare('DELETE FROM dispatches').run();await db.prepare('DELETE FROM jobs').run();await db.prepare('DELETE FROM worker_workflows').run();
-    await db.prepare('UPDATE browse_runtime SET last_activity=0,active_until=0 WHERE id=1').run();
+    await db.prepare('UPDATE browse_runtime SET last_activity=0,active_until=0,manual_start_pending=0 WHERE id=1').run();
     for(let i=1;i<=2;i++){
       await db.prepare("UPDATE accounts SET repository='sample-'||id||'/worker',enabled=1,state='ready',capacity_protocol=1,capacity_checked_at=NULL,last_error=NULL,runs='[]',sync_key=NULL,sync_until=NULL,workflow_sha='head',worker_version=?,max_workers=CASE WHEN id='1' THEN 2 ELSE 5 END,runner_slots=CASE WHEN id='1' THEN 2 ELSE 5 END,token=? WHERE id=?")
       .bind(desiredWorkerVersion(env),await seal(env,'fixture-access','github:'+i),String(i)).run();
@@ -182,11 +182,21 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   await t.test('manual browser start works before a page request and reuses an idle running browser',async()=>{
     await reset();
     assert.equal((await pool(env,'auto')).submitted.length,0);
-    assert.equal((await pool(env,'browse')).submitted.length,1);
+    const control=new Hono<ContextEnv>();control.route('/',browseRuntimeRoutes);
+    const start=await control.request('/browse/runner',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'},env);
+    assert.equal(start.status,200);assert.equal(await db.prepare('SELECT manual_start_pending FROM browse_runtime WHERE id=1').first('manual_start_pending'),1);
+    assert.equal((await pool(env,'auto')).submitted.length,1);
     assert.equal((await pool(env,'browse')).submitted.length,0);
     runs[0].hidden=false;runs[0].status='in_progress';
     assert.equal((await pool(env,'browse')).submitted.length,0);
     await listing(1);await pool(env,'auto');assert.equal(posts,1);
+  });
+  await t.test('only an admitted browser acknowledges a manual start request',async()=>{
+    await reset();await db.prepare('UPDATE browse_runtime SET manual_start_pending=1,active_until=? WHERE id=1').bind(now()+3600).run();
+    await browseCall('/browse/claim',{},true);
+    assert.equal(await db.prepare('SELECT manual_start_pending FROM browse_runtime WHERE id=1').first('manual_start_pending'),1);
+    await admitBrowser();await browseCall();
+    assert.equal(await db.prepare('SELECT manual_start_pending FROM browse_runtime WHERE id=1').first('manual_start_pending'),0);
   });
   await t.test('a browser reservation on a missing old repository cannot strand browsing or pending transfers',async()=>{
     await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
@@ -235,15 +245,14 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       assert.equal(blocked.message.includes('private proxy'),false);
     }finally{globalThis.fetch=priorFetch;}
   });
-  await t.test('recent browsing activity hands off a finite runner without requiring a queued page',async()=>{
+  await t.test('recent browsing activity does not start or replace an unused browser',async()=>{
     await reset();
     await db.prepare('UPDATE browse_runtime SET last_activity=?,active_until=? WHERE id=1').bind(now(),now()+3600).run();
-    await pool(env,'auto');assert.equal(posts,1);assert.equal(runs[0].purpose,'browse');
+    await pool(env,'auto');assert.equal(posts,0,'Idle keepalive is not cold-start demand');
+    await pool(env,'browse');assert.equal(posts,1);
     runs[0].hidden=false;runs[0].status='completed';
-    await pool(env,'auto');assert.equal(posts,2,'The durable activity window survives runner retirement');
-    runs[1].hidden=false;runs[1].status='completed';
-    await db.prepare('UPDATE browse_runtime SET active_until=? WHERE id=1').bind(now()-1).run();
-    await pool(env,'auto');assert.equal(posts,2,'Expired browsing activity cannot perpetually replace idle runners');
+    await pool(env,'auto');assert.equal(posts,1,'A completed idle browser is not relaunched');
+    await listing(1);await pool(env,'auto');assert.equal(posts,2,'A fresh page request starts one browser');
   });
   await t.test('browser and transfers fill each account limit independently without losing demand',async()=>{
     await reset();await listing(1);for(let i=1;i<=8;i++)await transfer(i);
@@ -554,19 +563,14 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.equal(posts,3,'A completed transfer queue cannot keep replacing runners');
     assert.ok(runs.every(run=>run.purpose==='transfer'));
   });
-  await t.test('browser retirement preserves a live activity window and stops after inactivity',async()=>{
+  await t.test('browser retirement does not replace an unused session inside its old activity window',async()=>{
     await reset();
     await db.prepare('UPDATE browse_runtime SET last_activity=?,active_until=? WHERE id=1').bind(now(),now()+3600).run();
-    await pool(env,'auto');assert.equal(posts,1);
+    await pool(env,'browse');assert.equal(posts,1);
     const retiring=runs[0];retiring.hidden=false;retiring.status='in_progress';
     await pool(env,'inspect');
     await replaceRetiredRunner(env,String(retiring.account),String(retiring.id),{waitMs:500,pause:async()=>{retiring.status='completed';}});
-    assert.equal(posts,2);assert.ok(runs.every(run=>run.purpose==='browse'));
-    assert.equal(runs.filter(run=>run.status!=='completed').length,1);
-    await db.prepare('UPDATE browse_runtime SET active_until=? WHERE id=1').bind(now()-1).run();
-    const idle=runs[1];idle.hidden=false;idle.status='completed';
-    await replaceRetiredRunner(env,String(idle.account),String(idle.id),{waitMs:0});
-    assert.equal(posts,2,'One-hour inactivity does not create a replacement browser');
+    assert.equal(posts,1,'Idle time alone cannot replace a retired browser');
   });
   await t.test('retirement replaces a processing poll due shortly without waiting for a scheduled probe',async()=>{
     await reset();await transfer(1);await pool(env,'auto');assert.equal(posts,1);
@@ -929,7 +933,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   });
   await t.test('warm browser recovers a disabled pinned workflow before dispatch, once',async()=>{
     await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
-    await db.prepare('UPDATE browse_runtime SET active_until=? WHERE id=1').bind(now()+600).run();
+    await db.prepare('UPDATE browse_runtime SET active_until=?,manual_start_pending=1 WHERE id=1').bind(now()+600).run();
     disabled.add(1);
     await pool(env,'auto');await pool(env,'auto');
     assert.deepEqual(workflowEvents,['enable:1']);assert.equal(posts,1);
@@ -1132,7 +1136,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       const set=(mode:string)=>admin.request('/settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode,limit:1})},env);
       const resp=await set('server');assert.equal(resp.status,200,await resp.text());
       await listing(1);await db.prepare("UPDATE source_pages SET provider='FullPorn',category='feed:latest'").run();
-      await db.prepare('UPDATE browse_runtime SET active_until=?').bind(now()+90).run();
+      await db.prepare('UPDATE browse_runtime SET active_until=?,manual_start_pending=1').bind(now()+90).run();
       const first=await pool(env,'auto');assert.equal(first.submitted.length,1,JSON.stringify({state:first.state,total:first.total}));
       assert.equal((await pool(env,'auto')).submitted.length,0);
       for(let i=0;i<45;i++){

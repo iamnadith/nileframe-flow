@@ -93,8 +93,8 @@ export async function runOnServer(env:Env,key:string,local:Local,demand:{files:n
   const counts=await env.DB.prepare(`SELECT count(*) FILTER(WHERE purpose='browse')::int AS browsers,
       count(*) FILTER(WHERE purpose='transfer')::int AS transfers FROM worker_credentials WHERE account_id=? AND expires_at>?`)
     .bind(id,now()).first<{browsers:number;transfers:number}>();
-  const browse=manualBrowse||await env.DB.prepare(`SELECT 1 FROM browse_runtime WHERE active_until>? OR EXISTS(
-    SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?))`).bind(now(),now()).first();
+  const browse=manualBrowse||await env.DB.prepare(`SELECT 1 FROM browse_runtime WHERE manual_start_pending=1 OR EXISTS(
+    SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?))`).bind(now()).first();
   if(browse&&!counts?.browsers){
     const run=await launch(env,key,'browse',1);if(run)submitted.push(run);
   }

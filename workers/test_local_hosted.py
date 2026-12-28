@@ -28,7 +28,7 @@ class LocalSetup(unittest.TestCase):
                 binary = root / ('Scripts/python.exe' if module.os.name == 'nt' else 'bin/python')
                 binary.parent.mkdir(parents=True, exist_ok=True)
                 binary.touch()
-            with patch.object(module.venv, 'create', side_effect=create) as created, patch.object(module.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run:
+            with patch.object(module, 'prepare_windows_platform'), patch.object(module.venv, 'create', side_effect=create) as created, patch.object(module.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run:
                 binary = module.prepare_runtime(home)
                 self.assertTrue(binary.is_file())
                 self.assertEqual(created.call_count, 1)
@@ -38,17 +38,30 @@ class LocalSetup(unittest.TestCase):
                 marker.write_text('old dependencies')
                 module.prepare_runtime(home)
                 self.assertEqual(created.call_count, 2)
-                run.side_effect = [SimpleNamespace(returncode=1), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0)]
+                run.side_effect = [SimpleNamespace(returncode=1), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0)]
                 module.prepare_runtime(home)
                 self.assertEqual(created.call_count, 3)
                 self.assertEqual(marker.read_text(), module.RUNTIME_VERSION)
 
     def test_failed_install_does_not_mark_environment_ready(self):
         module = bootstrap()
-        with tempfile.TemporaryDirectory() as folder, patch.object(module.venv, 'create'), patch.object(module.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, ['pip'])):
+        with tempfile.TemporaryDirectory() as folder, patch.object(module, 'prepare_windows_platform'), patch.object(module.venv, 'create'), patch.object(module.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, ['pip'])):
             with self.assertRaises(subprocess.CalledProcessError):
                 module.prepare_runtime(Path(folder))
             self.assertFalse((Path(folder) / 'runtime-v1/installed').exists())
+
+    @unittest.skipUnless(__import__('os').name == 'nt', 'Windows runtime fallback')
+    def test_stalled_wmi_uses_native_fallback_only_in_private_runtime(self):
+        module=bootstrap()
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            with patch.object(module.subprocess,'run',side_effect=[subprocess.TimeoutExpired(['probe'],8),SimpleNamespace(returncode=0)]) as run:
+                module.prepare_windows_platform(root,root/'Scripts/python.exe')
+            self.assertEqual(run.call_count,2)
+            self.assertIn('import flow_windows_platform',(root/'Lib/site-packages/flow_windows_platform.pth').read_text())
+            fallback=(root/'Lib/site-packages/flow_windows_platform.py').read_text()
+            self.assertIn('raise OSError',fallback)
+            self.assertNotIn('_uname_cache',fallback)
 
     def test_downloaded_file_does_not_depend_on_loader_global_s_and_keeps_key_off_child_arguments(self):
         module = bootstrap()
