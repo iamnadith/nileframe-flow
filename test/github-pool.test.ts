@@ -932,6 +932,25 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       assert.equal(await db.prepare('SELECT count(*)::int n FROM dispatches').first('n'),0);
     }finally{globalThis.fetch=prior;}
   });
+  await t.test('a transient count mismatch recovers but a persistently partial inventory cannot dispatch',async()=>{
+    const prior=globalThis.fetch;
+    for(const persistent of [true,false]){
+      await reset();let checks=0;
+      globalThis.fetch=async(input,init)=>{
+        const url=new URL(String(input));
+        if(url.pathname.includes('sample-1/')&&url.searchParams.get('status')==='queued'){
+          checks++;
+          if(persistent||checks===1)return Response.json({total_count:1,workflow_runs:[]});
+        }
+        return prior(input,init);
+      };
+      try{
+        if(persistent)await assert.rejects(()=>pool(env,'browse','1'),/truncated/);
+        else await pool(env,'browse','1');
+        assert.equal(checks,2);assert.equal(posts,persistent?0:1);
+      }finally{globalThis.fetch=prior;}
+    }
+  });
   await t.test('activation tolerates stale GitHub verification without a second PUT',async()=>{
     await reset();disabled.add(1);const prior=globalThis.fetch;let stale=true;
     globalThis.fetch=async(input,init)=>{

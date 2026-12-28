@@ -83,7 +83,16 @@ export async function reconcileWorkerRuns(env:Env,account:Account,repositoryId:s
     // A very short run may finish before its dispatch response/list is observed.
     // Find its original receipt without expiring an unresolved POST reservation.
     const created=status==='completed'?'&created='+encodeURIComponent('>='+new Date(unconfirmed!*1000).toISOString()):'';
-    const list=await read<{workflow_runs:GitHubRun[];total_count?:number}>('/repos/'+repository+'/actions/workflows/flow-worker.yml/runs?per_page=100&page='+page+'&status='+status+created);
+    const path='/repos/'+repository+'/actions/workflows/flow-worker.yml/runs?per_page=100&page='+page+'&status='+status+created;
+    type RunPage={workflow_runs:GitHubRun[];total_count?:number};
+    let list=await read<RunPage>(path);
+    // A runner transitioning from queued to in_progress can briefly leave
+    // a stale count. Retry only a single-page snapshot before using any rows.
+    if(page===1&&Array.isArray(list.workflow_runs)&&list.workflow_runs.length<100&&
+      Number.isSafeInteger(list.total_count)&&list.total_count!==list.workflow_runs.length){
+      await new Promise(resolve=>setTimeout(resolve,800));
+      list=await read<RunPage>(path);
+    }
     if(!Array.isArray(list.workflow_runs))conflict('GitHub returned an incomplete worker inventory. Capacity remains reserved.');
     seen+=list.workflow_runs.length;
     const totalCount=Number.isSafeInteger(list.total_count)&&Number(list.total_count)>=0?Number(list.total_count):null;
