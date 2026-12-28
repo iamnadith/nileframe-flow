@@ -130,11 +130,14 @@ def prepare_windows_platform(root, python):
     if os.name != 'nt':
         return
     query = [str(python), '-I', '-c', 'import platform; platform.uname(); platform.processor()']
+    site = root / 'Lib/site-packages'
+    # Probe the real interpreter directly until the private fallback exists.
+    # Timing out a venv redirector alone can leave its real Python child stuck.
+    initial = query if (site / 'flow_windows_platform.pth').is_file() else [str(getattr(sys, '_base_executable', sys.executable)), *query[1:]]
     try:
-        subprocess.run(query, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+        subprocess.run(initial, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
     except subprocess.TimeoutExpired:
         print('Windows system information is not responding. Enabling the native Python fallback in this isolated runtime.', flush=True)
-        site = root / 'Lib/site-packages'
         site.mkdir(parents=True, exist_ok=True)
         (site / 'flow_windows_platform.py').write_text(WINDOWS_PLATFORM_FALLBACK, encoding='utf-8')
         # .pth executes before pip's isolated build sitecustomize, including
