@@ -19,4 +19,4 @@ COPY --from=web /usr/local/bin/node /usr/local/bin/node
 COPY --from=web --chown=flow:flow /app /app
 USER flow
 EXPOSE 3000
-CMD ["xvfb-run","-a","-s","-screen 0 1920x1080x24 -nolisten tcp","sh","-c","node --import tsx scripts/migrate.ts && exec node node_modules/next/dist/bin/next start --hostname 0.0.0.0"]
+CMD ["sh","-c","node --import tsx scripts/migrate.ts && exec node node_modules/next/dist/bin/next start --hostname 0.0.0.0"]
