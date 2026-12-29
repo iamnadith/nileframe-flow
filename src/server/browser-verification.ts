@@ -7,7 +7,7 @@ import type {ContextEnv,Env} from './types';
 export const verificationRoutes=new Hono<ContextEnv>();
 export const verificationWorkerRoutes=new Hono<ContextEnv>();
 const id=z.uuid();
-const frame=z.object({image:z.string().min(4).max(350000).regex(/^[A-Za-z0-9+/]+={0,2}$/),width:z.number().int().min(1).max(1920),height:z.number().int().min(1).max(1080),ack:z.number().int().min(0).default(0)});
+const frame=z.object({delivered:z.number().int().min(0).max(100000).default(0),widgetError:z.string().regex(/^[1-6]\d{5}$/).optional(),image:z.string().min(4).max(350000).regex(/^[A-Za-z0-9+/]+={0,2}$/),width:z.number().int().min(1).max(1920),height:z.number().int().min(1).max(1080),ack:z.number().int().min(0).default(0)});
 type Active={id:string;provider:string;width:number;height:number;frame_version:number;state:string;frame:string|null;viewed_at:number};
 export async function pendingBrowserVerification(env:Env,account:string,run:string|null){
   return env.DB.prepare("SELECT id,provider,updated_at FROM browser_verifications WHERE account_id=? AND run_id IS NOT DISTINCT FROM ? AND state='waiting' AND expires_at>? AND updated_at>? ORDER BY created_at DESC LIMIT 1")
@@ -26,11 +26,11 @@ verificationRoutes.get('/verification/:id',async c=>{
   const seen=z.coerce.number().int().nonnegative().max(2147483647).parse(c.req.query('since')??0);
   const row=await c.env.DB.prepare(`WITH viewed AS (
     UPDATE browser_verifications SET viewed_at=? WHERE id=? AND state='waiting' AND expires_at>? AND updated_at>?
-      RETURNING id,provider,width,height,frame_version,frame,state),
+      RETURNING id,provider,width,height,delivered_count,widget_error,frame_version,frame,state),
     receipt AS (INSERT INTO browser_verification_views(verification_id,frame_version,width,height,viewed_at)
       SELECT id,frame_version,width,height,? FROM viewed WHERE frame IS NOT NULL AND frame_version>0
       ON CONFLICT(verification_id,frame_version) DO UPDATE SET viewed_at=excluded.viewed_at)
-    SELECT id,provider,width,height,frame_version,CASE WHEN frame_version<>? THEN frame END AS frame,state FROM viewed`).bind(now(),id.parse(c.req.param('id')),now(),now()-45,now(),seen).first<Active>();
+    SELECT id,provider,width,height,delivered_count,widget_error,frame_version,CASE WHEN frame_version<>? THEN frame END AS frame,state FROM viewed`).bind(now(),id.parse(c.req.param('id')),now(),now()-45,now(),seen).first<Active>();
   if(!row){
     await expire(c);
     const ended=await c.env.DB.prepare('SELECT state FROM browser_verifications WHERE id=?').bind(id.parse(c.req.param('id'))).first<{state:string}>();
@@ -81,7 +81,7 @@ verificationWorkerRoutes.post('/verification/:id/events',async c=>{
       (SELECT id,kind,x,y,key,frame_version,created_at FROM browser_verification_inputs WHERE verification_id IN (SELECT id FROM owned) AND id>? ORDER BY id LIMIT 20) action),'[]'::jsonb) AS inputs FROM owned`)
     .bind(id.parse(c.req.param('id')),c.get('account'),c.get('workerRun'),now(),now()-45,ack,ack)
     .first<{viewed_at:number;frame_version:number;inputs:unknown[]}>();
-  return c.json(row?{active:true,viewedAt:row.viewed_at,frameVersion:row.frame_version,inputs:row.inputs}:{active:false,inputs:[]});
+  return c.json(row?{active:true,serverTime:now(),viewedAt:row.viewed_at,frameVersion:row.frame_version,inputs:row.inputs}:{active:false,inputs:[]});
 });
 verificationWorkerRoutes.post('/verification/:id/frame',async c=>{
   const input=frame.parse(await boundedJson(c.req.raw,400000));
@@ -89,14 +89,14 @@ verificationWorkerRoutes.post('/verification/:id/frame',async c=>{
   const session=id.parse(c.req.param('id'));
   const [updated]=await c.env.DB.batch([
     c.env.DB.prepare(`UPDATE browser_verifications SET frame_version=frame_version+CASE WHEN frame IS DISTINCT FROM ? OR width<>? OR height<>? THEN 1 ELSE 0 END,
-      frame=?,width=?,height=?,updated_at=? WHERE id=? AND account_id=? AND run_id IS NOT DISTINCT FROM ? AND state='waiting' AND expires_at>? RETURNING id,viewed_at,frame_version`)
-      .bind(input.image,input.width,input.height,input.image,input.width,input.height,now(),session,c.get('account'),c.get('workerRun'),now()),
+      frame=?,width=?,height=?,delivered_count=?,widget_error=?,updated_at=? WHERE id=? AND account_id=? AND run_id IS NOT DISTINCT FROM ? AND state='waiting' AND expires_at>? RETURNING id,viewed_at,frame_version`)
+      .bind(input.image,input.width,input.height,input.image,input.width,input.height,input.delivered,input.widgetError??null,now(),session,c.get('account'),c.get('workerRun'),now()),
     c.env.DB.prepare('DELETE FROM browser_verification_inputs WHERE verification_id=? AND id<=? AND EXISTS(SELECT 1 FROM browser_verifications WHERE id=? AND account_id=? AND run_id IS NOT DISTINCT FROM ?)').bind(session,input.ack,session,c.get('account'),c.get('workerRun')),
   ]);
   const row=updated.results[0] as {viewed_at:number;frame_version:number}|undefined;
   if(!row)return c.json({active:false,inputs:[]});
   const inputs=await c.env.DB.prepare('SELECT id,kind,x,y,key,frame_version,created_at FROM browser_verification_inputs WHERE verification_id=? AND id>? ORDER BY id LIMIT 20').bind(session,input.ack).all();
-  return c.json({active:true,viewedAt:row.viewed_at,frameVersion:row.frame_version,inputs:inputs.results});
+  return c.json({active:true,serverTime:now(),viewedAt:row.viewed_at,frameVersion:row.frame_version,inputs:inputs.results});
 });
 verificationWorkerRoutes.post('/verification/:id/close',async c=>{
   const {completed}=z.object({completed:z.boolean()}).parse(await boundedJson(c.req.raw));

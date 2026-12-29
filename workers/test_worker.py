@@ -2964,7 +2964,7 @@ class HostedSourceParityRegression(unittest.TestCase):
         def api(path,data):
             calls.append((path,data))
             if path.endswith('/open'):return {'id':'fixture'}
-            if path.endswith('/frame'):return {'active':True,'viewedAt':runner.time.time(),'frameVersion':1,'inputs':[{'id':1,'frame_version':1,'kind':'move','x':12,'y':20},{'id':2,'frame_version':1,'kind':'click','x':12,'y':34}]}
+            if path.endswith('/frame'):return {'active':True,'serverTime':1000,'viewedAt':999,'frameVersion':1,'inputs':[{'id':1,'frame_version':1,'kind':'move','x':12,'y':20},{'id':2,'frame_version':1,'kind':'click','created_at':999,'x':12,'y':34}]}
             return {'ok':True}
         worker.api.side_effect=api
         with patch.object(runner._VERIFICATION,'worker',worker,create=True):

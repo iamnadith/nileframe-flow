@@ -179,6 +179,9 @@ with sync_playwright() as p:
           }
         }
         assert.ok(active.frame_version>version);
+        const feedback=await body(await call('/verification/'+active.id+'?since='+active.frame_version,undefined,undefined,true));
+        assert.equal(feedback.session.delivered_count,attempt);
+        assert.equal(feedback.session.widget_error,'600010');
       }
       const code=await Promise.race([finished,delay(15000).then(()=>{throw Error('The worker did not resume. Fixture output: '+output+'; fixture errors: '+errors);})]);
       assert.equal(code,0,errors);assert.match(output,/"completed": true/);assert.match(output,/Fixture ready/);assert.match(output,/"observedMove": true/);

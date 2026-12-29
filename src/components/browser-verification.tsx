@@ -6,7 +6,7 @@ import {verificationPoint,type VerificationFrame} from '@/lib/browser-verificati
 import {Button} from './ui/button';
 import {Dialog,DialogContent,DialogDescription,DialogHeader,DialogTitle} from './ui/dialog';
 
-type Session={id:string;provider:string;frame:string|null;width:number;height:number;frame_version:number;state:string};
+type Session={delivered_count:number;widget_error:string|null;id:string;provider:string;frame:string|null;width:number;height:number;frame_version:number;state:string};
 type View={session:Session|null;state?:string};
 async function readView(path:string,signal:AbortSignal,previous?:View):Promise<View>{
   const prior=previous?.session;
@@ -68,6 +68,7 @@ export function BrowserVerification(){
         <DialogHeader><DialogTitle>Verify {session?.provider??'website'}</DialogTitle><DialogDescription>This is the worker’s live browser. Complete the website’s verification here; the waiting task will resume automatically.</DialogDescription></DialogHeader>
         {(sessions.data?.sessions.length??0)>1&&<div className="flex flex-wrap gap-2">{sessions.data!.sessions.map(item=><Button key={item.id} size="sm" variant={item.id===selected?'default':'outline'} onClick={()=>setSelected(item.id)}>{item.provider}</Button>)}</div>}
         {view.error&&<p role="alert" className="text-sm text-destructive">{view.error.message}</p>}
+        {session?.widget_error?<p role="alert" className="text-sm text-destructive">The website reported verification error {session.widget_error}. If it repeats, stop this attempt and try another worker.</p>:session?.delivered_count?<p role="status" className="text-sm text-muted-foreground">Worker delivered your input. Waiting for the website to finish verification.</p>:null}
         {session?.frame?<button type="button" aria-label="Live worker browser. Move your mouse and click the website verification control." className="block w-full overflow-hidden rounded border bg-white text-left focus-visible:outline focus-visible:outline-ring" onPointerMove={event=>{
           if(event.pointerType!=='mouse'&&event.pointerType!=='pen')return;
           const bounds=event.currentTarget.querySelector('img')!.getBoundingClientRect();

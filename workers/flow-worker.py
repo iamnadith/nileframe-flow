@@ -2782,7 +2782,7 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
     def challenged():
         return _custom_is_challenge(page.title(),page.content()[:100000],bool(page.locator(selector).count()))
     if not challenged():return False
-    session=None;completed=False;ack=0;started=time.monotonic()
+    session=None;completed=False;ack=0;delivered=0;started=time.monotonic()
     until=min(started+300,worker.deadline-30,deadline if deadline is not None else float('inf'))
     rejected=[]
     def observed(message):
@@ -2808,6 +2808,8 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
                     # Never display a normal source page after verification finishes.
                     if not challenged():continue
                     path='/verification/'+session+'/frame';data={'image':image,**viewport,'ack':ack}
+                    data['delivered']=delivered
+                    if rejected:data['widgetError']=rejected[-1]
                     next_frame=time.monotonic()+1.5
                 else:
                     path='/verification/'+session+'/events';data={'ack':ack}
@@ -2823,7 +2825,9 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
                     if rejected:raise ValueError('Cloudflare verification failed (code '+rejected[-1]+').')
                     return False
                 viewed=result.get('viewedAt',0)
-                if viewed and time.time()-viewed>60:return False
+                # Input and view receipts are stamped by Flow, not this machine.
+                server_time=result.get('serverTime') or time.time()
+                if viewed and server_time-viewed>60:return False
                 for action in result.get('inputs',[]):
                     number=int(action['id'])
                     if number<=ack:continue
@@ -2835,17 +2839,24 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
                     # A subsequent screenshot must not silently invalidate that
                     # accepted gesture before delivery. Bound its queue age instead.
                     stamp=action.get('created_at')
-                    try:age=time.time()-float(stamp) if stamp is not None else None
+                    try:age=server_time-float(stamp) if stamp is not None else None
                     except (ValueError,TypeError,OverflowError):age=float('inf')
                     recent=0<=age<=15 if age is not None else current-2<=version
                     if 1<=version<=current and recent:
                         if action.get('kind') in {'click','move'} and 0<=action.get('x',-1)<viewport['width'] and 0<=action.get('y',-1)<viewport['height']:
                             page.bring_to_front()
                             if action['kind']=='move':page.mouse.move(action['x'],action['y'])
-                            else:page.mouse.click(action['x'],action['y'])
+                            else:
+                                rejected.clear()
+                                page.mouse.click(action['x'],action['y'])
+                                delivered+=1
+                                next_frame=0
                         elif action.get('kind')=='key' and action.get('key') in {'Tab','Enter','Space','Escape'}:
                             page.bring_to_front()
                             page.keyboard.press(action['key'])
+                            if action['key'] in {'Enter','Space'}:
+                                delivered+=1
+                                next_frame=0
                     ack=number
                 page.wait_for_timeout(250 if poll_inputs and viewed else 1500)
             except Exception as error:
