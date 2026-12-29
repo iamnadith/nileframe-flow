@@ -1,3 +1,4 @@
+import {pollRevision,pollRows} from './polling';
 import type {Context} from 'hono';
 import {z} from 'zod';
 import type {ContextEnv} from './types';
@@ -21,10 +22,11 @@ export async function transferList(c:Context<ContextEnv>){
   if(input.status!=='all')filters.push(input.status==='pending'?pending:input.status==='attention'?attention:`(${group})='${input.status}'`);
   if(input.search){filters.push("strpos(lower(concat_ws(' ',j.title,j.reference_code,j.media_id,j.id,j.asset_id,j.upload_id,j.metadata::jsonb #>> '{patch,title}')),lower(?))>0");values.push(input.search);}
   const where=filters.join(' AND ');
+  const revision=pollRevision(c.req.query('revision'));
   const [counts,total,files]=await c.env.DB.batch([
     c.env.DB.prepare(`SELECT count(*)::int AS total,count(*) FILTER(WHERE ${pending})::int AS pending,count(*) FILTER(WHERE ${attention})::int AS attention,count(*) FILTER(WHERE (${group})='active')::int AS active,count(*) FILTER(WHERE (${group})='queued')::int AS queued,count(*) FILTER(WHERE (${group})='paused')::int AS paused,count(*) FILTER(WHERE (${group})='completed')::int AS completed,count(*) FILTER(WHERE (${group})='cancelled')::int AS cancelled FROM jobs j WHERE ${scope}`).bind(...scopeValues),
     c.env.DB.prepare(`SELECT count(*)::int AS total FROM jobs j WHERE ${where}`).bind(...values),
-    c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,CASE WHEN j.metadata_status IN ('approved','synced','partial','conflict') THEN nullif(j.metadata::jsonb #>> '{patch,title}','') ELSE NULL END AS metadata_title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.segments_done,j.segments_total,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,${metadataPublicStatusSql('t.status')} AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE ${where} ORDER BY j.created_at DESC,j.id LIMIT ? OFFSET ?`).bind(...values,input.pageSize,(input.page-1)*input.pageSize),
+    c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,CASE WHEN j.metadata_status IN ('approved','synced','partial','conflict') THEN nullif(j.metadata::jsonb #>> '{patch,title}','') ELSE NULL END AS metadata_title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.segments_done,j.segments_total,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,${metadataPublicStatusSql('t.status')} AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE ${where} ORDER BY j.created_at DESC,j.id LIMIT ? OFFSET ?`).bind(...values,input.pageSize,(input.page-1)*input.pageSize).poll(revision),
   ]);
-  return c.json({jobs:files.results,total:total.results[0]?.total??0,counts:counts.results[0],page:input.page,pageSize:input.pageSize});
+  return c.json({...pollRows(files.results,revision),total:total.results[0]?.total??0,counts:counts.results[0],page:input.page,pageSize:input.pageSize});
 }

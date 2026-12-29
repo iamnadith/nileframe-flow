@@ -53,4 +53,8 @@ test('saved language recovery requires current approved evidence and never fetch
   }
   for(const id of blocked)assert.equal(await db.prepare('SELECT metadata_version FROM jobs WHERE id=?').bind(id).first('metadata_version'),2);
   assert.equal(await recoverMetadataLanguageFlags(env,50),0,'Polling does not repeat the repair or create more work.');
+  const cursor=()=>db.prepare('SELECT language_checked_version FROM metadata_tasks WHERE job_id=?').bind(good).first('language_checked_version');
+  assert.equal(await cursor(),3);
+  await db.prepare("UPDATE metadata_tasks SET status='queued' WHERE job_id=?").bind(good).run();
+  assert.equal(await cursor(),null);
 });

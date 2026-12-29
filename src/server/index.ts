@@ -1,3 +1,4 @@
+import {pollRevision,pollRows} from './polling';
 import {transferDeletionRoutes} from './transfer-deletions';
 import {verificationRoutes,verificationWorkerRoutes} from './browser-verification';
 import {watcherConfigurationRoutes,watcherMutation} from './watcher-configurations';
@@ -173,11 +174,15 @@ app.get('/api/jobs',async c=>{
   const configurationSql=configurationId?'AND EXISTS(SELECT 1 FROM transfer_configuration_jobs membership WHERE membership.job_id=j.id AND membership.configuration_id=?)':'';
   const total=configurationId?await c.env.DB.prepare('SELECT count(*)::int n FROM jobs j WHERE j.panel_deleted_at=0 '+configurationSql).bind(configurationId).first<number>('n'):undefined;
   const cursor=Number(c.req.query('before')??Number.MAX_SAFE_INTEGER); if(!Number.isSafeInteger(cursor)) throw new HTTPException(400,{message:'Invalid cursor.'});
-  return c.json({...(configurationId?{total,page,pageSize:100}:{}),jobs:(await c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,CASE WHEN j.metadata_status IN ('approved','synced','partial','conflict') THEN nullif(j.metadata::jsonb #>> '{patch,title}','') ELSE NULL END AS metadata_title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.segments_done,j.segments_total,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,${metadataPublicStatusSql('t.status')} AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE j.panel_deleted_at=0 ${c.req.query('scope')==='metadata'?"AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed')":''} ${configurationSql} AND j.created_at<=? ORDER BY j.created_at DESC,j.id LIMIT 100 OFFSET ?`).bind(...(configurationId?[configurationId]:[]),cursor,configurationId?(page-1)*100:0).all()).results});
+  const revision=pollRevision(c.req.query('revision'));
+  return c.json({...(configurationId?{total,page,pageSize:100}:{}),...pollRows((await c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,CASE WHEN j.metadata_status IN ('approved','synced','partial','conflict') THEN nullif(j.metadata::jsonb #>> '{patch,title}','') ELSE NULL END AS metadata_title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.segments_done,j.segments_total,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,${metadataPublicStatusSql('t.status')} AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE j.panel_deleted_at=0 ${c.req.query('scope')==='metadata'?"AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed')":''} ${configurationSql} AND j.created_at<=? ORDER BY j.created_at DESC,j.id LIMIT 100 OFFSET ?`).bind(...(configurationId?[configurationId]:[]),cursor,configurationId?(page-1)*100:0).poll(revision).all()).results,revision)});
 });
 app.post('/api/jobs',async c=>{ const job=await createJob(c.env,jobInput.parse(await boundedJson(c.req.raw))); return c.json({job},201); });
 app.get('/api/jobs/:id',async c=>{
-  const job=await c.env.DB.prepare('SELECT * FROM jobs WHERE id=?').bind(c.req.param('id')).first();
+  const fields=c.req.query('view')==='trace'
+    ?'id,asset_id,upload_id,media_id,panel_id,reference_code,source_url,sha256,object_key,metadata_revision,title,status,stage,error,bytes,uploaded_bytes,total_bytes,segments_done,segments_total'
+    :'*';
+  const job=await c.env.DB.prepare(`SELECT ${fields} FROM jobs WHERE id=?`).bind(c.req.param('id')).first();
   if(!job){
     const archived=await c.env.DB.prepare('SELECT retired_at,audit FROM retired_media_audits WHERE job_id=?').bind(c.req.param('id')).first<{retired_at:number;audit:{job:Record<string,unknown>;events:Record<string,unknown>[]}}>();
     if(!archived)throw new HTTPException(404,{message:'Job not found.'});
@@ -341,7 +346,12 @@ app.post('/api/worker/jobs/:id/heartbeat',async c=>{
     .bind(now()+90,now(),job.id,job.generation,job.claim_hash,now()).run();
   if(!result.meta.changes) throw new HTTPException(409,{message:'The claim expired.'}); return c.json({status:job.status,leaseUntil:now()+90});
 });
-app.post('/api/worker/jobs/:id/checkpoint',async c=>{ await checkpoint(c.env,c.req.param('id'),c.get('account'),checkpointInput.parse(await boundedJson(c.req.raw))); return c.json({ok:true}); });
+app.post('/api/worker/jobs/:id/checkpoint',async c=>{
+  const input=checkpointInput.parse(await boundedJson(c.req.raw));
+  await checkpoint(c.env,c.req.param('id'),c.get('account'),input);
+  if(input.stage==='registered'||input.stage==='completed')c.header('X-Flow-Index-Media','1');
+  return c.json({ok:true});
+});
 app.post('/api/worker/jobs/:id/destination',async c=>{
   const input=claimInput.parse(await boundedJson(c.req.raw)); const job=await requireClaim(c.env,c.req.param('id'),c.get('account'),input.claimToken,input.generation);
   if(job.status!=='running') throw new HTTPException(409,{message:'The job has a stop request.'}); return c.json(await destination(c.env,job.panel_id));

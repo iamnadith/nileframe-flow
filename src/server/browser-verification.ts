@@ -23,13 +23,14 @@ verificationRoutes.get('/verification',async c=>{
   return c.json({sessions:(await c.env.DB.prepare("SELECT id,provider,created_at,expires_at FROM browser_verifications WHERE state='waiting' AND expires_at>? ORDER BY created_at LIMIT 10").bind(now()).all()).results});
 });
 verificationRoutes.get('/verification/:id',async c=>{
+  const seen=z.coerce.number().int().nonnegative().max(2147483647).parse(c.req.query('since')??0);
   const row=await c.env.DB.prepare(`WITH viewed AS (
     UPDATE browser_verifications SET viewed_at=? WHERE id=? AND state='waiting' AND expires_at>? AND updated_at>?
       RETURNING id,provider,width,height,frame_version,frame,state),
     receipt AS (INSERT INTO browser_verification_views(verification_id,frame_version,width,height,viewed_at)
       SELECT id,frame_version,width,height,? FROM viewed WHERE frame IS NOT NULL AND frame_version>0
       ON CONFLICT(verification_id,frame_version) DO UPDATE SET viewed_at=excluded.viewed_at)
-    SELECT * FROM viewed`).bind(now(),id.parse(c.req.param('id')),now(),now()-45,now()).first<Active>();
+    SELECT id,provider,width,height,frame_version,CASE WHEN frame_version<>? THEN frame END AS frame,state FROM viewed`).bind(now(),id.parse(c.req.param('id')),now(),now()-45,now(),seen).first<Active>();
   if(!row){
     await expire(c);
     const ended=await c.env.DB.prepare('SELECT state FROM browser_verifications WHERE id=?').bind(id.parse(c.req.param('id'))).first<{state:string}>();

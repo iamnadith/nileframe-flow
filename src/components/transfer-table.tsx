@@ -88,7 +88,7 @@ export function TransferTable({jobs,onTrace,onChange,title,extra}:{jobs:Job[];on
 }
 
 export function TraceView({id}:{id:string}){
-  const {data,error}=useResource<{archived?:boolean;deletedAt?:number;job:Job&{sha256:string|null;object_key:string|null;metadata_revision:number|null};events:{id:number;kind:string;data:string;created_at:number}[]}>('/jobs/'+id);
+  const {data,error}=useResource<{archived?:boolean;deletedAt?:number;job:Job&{sha256:string|null;object_key:string|null;metadata_revision:number|null};events:{id:number;kind:string;data:string;created_at:number}[]}>('/jobs/'+id+'?view=trace');
   if(error)return <Alert variant="destructive"><AlertDescription>{error.message}</AlertDescription></Alert>;if(!data)return <Skeleton className="h-64"/>;
   async function copy(value:unknown){try{await navigator.clipboard.writeText(String(value));toast.success('Copied');}catch{toast.error('Copy unavailable. Select and copy the value.');}}
   return <div className="flex min-w-0 flex-col gap-4">

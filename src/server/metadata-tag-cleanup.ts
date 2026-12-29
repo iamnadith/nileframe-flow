@@ -40,10 +40,10 @@ export async function reconcileTechnicalTags(env:Env,limit=5){
     WHERE j.panel_deleted_at=0 AND j.media_id IS NOT NULL AND j.metadata_version>0
       AND j.metadata_status IN ('approved','synced','partial') AND j.status NOT IN ('cancelled','cancel_requested','paused','pause_requested')
       AND NOT EXISTS(SELECT 1 FROM metadata_tasks t WHERE t.job_id=j.id AND t.status IN ('running','queued','scoped_running','scoped_queued','review','scoped_review'))
+      AND j.tags_checked_version IS DISTINCT FROM j.metadata_version
     ORDER BY j.metadata_tag_checked_at,j.id LIMIT ?`).bind(size).all<{id:string;reference_code:string;metadata:string;metadata_version:number}>()).results;
   let changed=0;
   for(const row of rows){
-    await env.DB.prepare('UPDATE jobs SET metadata_tag_checked_at=? WHERE id=?').bind(now(),row.id).run();
     const cleaned=cleanSourceMetadataTags(row.metadata,row.reference_code);
     if(!cleaned)continue;
     const requestId=crypto.randomUUID(),metadata=JSON.stringify({...cleaned,requestId});
@@ -65,5 +65,9 @@ export async function reconcileTechnicalTags(env:Env,limit=5){
     ]);
     if(updated.meta.changes){changed++;await indexMetadata(env,row.id).catch(()=>console.warn('Metadata library indexing deferred'));}
   }
+  if(rows.length)await env.DB.prepare(`UPDATE jobs j SET metadata_tag_checked_at=?,tags_checked_version=v.version
+    FROM jsonb_to_recordset(?::text::jsonb) AS v(id text,version bigint)
+    WHERE j.id=v.id AND j.metadata_version=v.version AND j.tags_checked_version IS DISTINCT FROM v.version`)
+    .bind(now(),JSON.stringify(rows.map(row=>({id:row.id,version:row.metadata_version})))).run();
   return {reviewed:rows.length,changed};
 }

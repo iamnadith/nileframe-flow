@@ -7,6 +7,15 @@ import {Button} from './ui/button';
 import {Dialog,DialogContent,DialogDescription,DialogHeader,DialogTitle} from './ui/dialog';
 
 type Session={id:string;provider:string;frame:string|null;width:number;height:number;frame_version:number;state:string};
+type View={session:Session|null;state?:string};
+async function readView(path:string,signal:AbortSignal,previous?:View):Promise<View>{
+  const prior=previous?.session;
+  const next=await api<View>(prior?.frame?path+'?since='+prior.frame_version:path,undefined,'GET',signal);
+  const row=next.session;
+  if(row&&prior?.frame&&row.id===prior.id&&row.frame_version===prior.frame_version&&!row.frame)
+    return {...next,session:{...row,frame:prior.frame}};
+  return next;
+}
 export function openBrowserVerification(id:string){
   window.dispatchEvent(new CustomEvent('flow-verify-website',{detail:id}));
 }
@@ -18,7 +27,7 @@ export function BrowserVerification(){
     window.addEventListener('flow-verify-website',open);
     return()=>window.removeEventListener('flow-verify-website',open);
   },[]);
-  const view=useResource<{session:Session|null;state?:string}>('/verification/'+(selected??'none'),!!selected,1500);
+  const view=useResource<View>('/verification/'+(selected??'none'),!!selected,1500,readView);
   const session=view.data?.session?.id===selected?view.data.session:null;
   const current=useRef<VerificationFrame|null>(null),pixels=useRef<string|null>(null),scope=useRef<{id:string|null;controller:AbortController}|null>(null),chain=useRef(Promise.resolve());
   const move=useRef<{target:VerificationFrame;x:number;y:number}|null>(null),moveTimer=useRef<ReturnType<typeof setTimeout>|null>(null),moving=useRef(false);

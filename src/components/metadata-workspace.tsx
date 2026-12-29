@@ -15,7 +15,7 @@ import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from './ui/tab
 import {metadataState,metadataLabel as state,metadataLabels as labels} from '@/lib/metadata-state';
 
 export function MetadataWorkspace({jobs:initialJobs,onTrace,onChange:notify}:{jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void}){
- const media=useResource<{jobs:Job[]}>('/jobs?scope=metadata');
+ const media=useResource<{jobs:Job[]}>('/jobs?scope=metadata',true,60000);
  const jobs=(media.data?.jobs??initialJobs).filter(job=>!!job.media_id&&['registered','processing','completed'].includes(job.stage));
  const onChange=()=>{media.refresh();notify();};
  const [query,setQuery]=useState(''),[filter,setFilter]=useState('all'),[selected,setSelected]=useState<string[]>([]),[busy,setBusy]=useState(false);

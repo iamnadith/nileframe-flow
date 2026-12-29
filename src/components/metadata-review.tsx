@@ -41,7 +41,7 @@ export function MetadataReview({job,onChange}:{job:Job;onChange:()=>void}){
   </Dialog>;
 }
 function Editor({job,done,onChange}:{job:Job;done:()=>void;onChange:()=>void}){
-  const {data,error,refresh}=useResource<Review>('/jobs/'+job.id+'/metadata');
+  const {data,error,refresh}=useResource<Review>('/jobs/'+job.id+'/metadata',true,60000);
   if(!data?.job)return <p role="status">{error?.message||'Reading metadata...'}</p>;
   return <LoadedEditor key={data.job.reference_code} job={job} data={data} done={done} refresh={()=>{refresh();onChange();}}/>;
 }

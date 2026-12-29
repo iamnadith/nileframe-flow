@@ -1,3 +1,4 @@
+import {periodicCheck} from '../src/server/background-checks';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {startWorkerScheduler} from '../src/server/worker-scheduler';
@@ -59,4 +60,19 @@ test('initialized backend queues existing missing metadata at startup without a 
     assert.equal(await db.prepare('SELECT status FROM metadata_tasks WHERE job_id=?').bind(id).first('status'),'queued');
     assert.equal(await db.prepare('SELECT count(*)::int n FROM sessions').first('n'),0);assert.equal(network,0);
   }finally{globalThis.fetch=fetch;stop?.();await settle();}
+});
+
+test('periodic reads share one pool check across bundles and retry failed checks',async()=>{
+  const {env}=fixture(),other=fixture().env;
+  let runs=0;
+  const check=async()=>{runs++;};
+  const first=periodicCheck('processing',check),second=periodicCheck('processing',check);
+  await Promise.all([first(env),second({...env})]);
+  await second(env);
+  assert.equal(runs,1);
+  await second(other);
+  assert.equal(runs,2);
+  await assert.rejects(periodicCheck('access',async()=>{throw Error('retry');})(env));
+  await periodicCheck('access',check)(env);
+  assert.equal(runs,3);
 });

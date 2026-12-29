@@ -8,8 +8,11 @@ export async function reconcileProcessing(env:Env){
   const jobs=(await env.DB.prepare(`UPDATE jobs SET processing_checked_at=? WHERE id IN (
     SELECT id FROM jobs WHERE panel_deleted_at=0 AND (status IN ('queued','completed','paused') OR status='failed' AND error IN ('request_failed','metadata_sync_pending','The retry limit was reached.','The worker lease expired.'))
     AND stage IN ('registered','processing','completed')
-    AND media_id IS NOT NULL AND processing_checked_at<=? ORDER BY processing_checked_at,id
-    LIMIT 8 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(now(),now()-30).all<Job&{processing_checked_at:number;error:string|null}>()).results;
+    AND media_id IS NOT NULL AND processing_checked_at<=?
+    AND (status<>'completed' OR stage<>'completed' OR processing_checked_at<=?)
+    ORDER BY (status='completed' AND stage='completed'),processing_checked_at,id
+    LIMIT 8 FOR UPDATE SKIP LOCKED) RETURNING id,asset_id,upload_id,media_id,panel_id,object_key,sha256,status,stage,error,
+    generation,metadata_version,metadata_synced_version,processing_checked_at,reference_code`).bind(now(),now()-30,now()-3600).all<Job&{processing_checked_at:number;error:string|null}>()).results;
   await Promise.all(jobs.map(async job=>{
     try{
       const panel=await destination(env,job.panel_id);

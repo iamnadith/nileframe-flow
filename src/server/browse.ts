@@ -200,7 +200,7 @@ browseRoutes.post('/browse/details',async c=>{
   return c.json({page:pageResponse(row!)});
 });
 browseRoutes.get('/browse/pages/:id',async c=>{
-  const row=await c.env.DB.prepare('SELECT * FROM source_pages WHERE id=?').bind(c.req.param('id')).first<Page>();
+  const row=await c.env.DB.prepare("SELECT id,provider,category,search_query,page_number,page_offset,status,CASE WHEN status IN ('queued','running') THEN '[]' ELSE items END AS items,has_next,next_offset,error,updated_at FROM source_pages WHERE id=?").bind(c.req.param('id')).first<Page>();
   if(!row)throw new HTTPException(404,{message:'Source page not found.'});
   return c.json({page:pageResponse(row)});
 });
@@ -327,7 +327,7 @@ browseWorkerRoutes.post('/browse/:id/result',async c=>{
     name:z.string().trim().min(1).max(120),url:z.string().url().max(2048)})).max(500).optional(),hasNext:z.boolean(),
     nextOffset:z.number().int().min(1).max(100000).nullable().default(null),error:z.string().max(200).optional()}).parse(await boundedJson(c.req.raw,256000));
   const hash=await digest(result.claimToken);
-  const page=await c.env.DB.prepare("SELECT * FROM source_pages WHERE id=? AND status='running' AND account_id=? AND claim_hash=? AND lease_until>?")
+  const page=await c.env.DB.prepare("SELECT id,provider,category,search_query,page_offset,page_number FROM source_pages WHERE id=? AND status='running' AND account_id=? AND claim_hash=? AND lease_until>?")
     .bind(c.req.param('id'),c.get('account'),hash,now()).first<Page>();
   if(!page)throw new HTTPException(409,{message:'This source-page claim expired.'});
   if(result.nextOffset!==null&&result.nextOffset<=page.page_offset)throw new HTTPException(400,{message:'Invalid source page continuation.'});

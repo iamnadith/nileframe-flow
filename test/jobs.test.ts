@@ -1121,6 +1121,20 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await db.prepare("UPDATE jobs SET stage='processing',status='running',media_id='queue-fixture-media',error='processing_failed' WHERE id=?").bind(unassigned[0]).run();
     const firstPage=await expect(await call('/jobs?view=transfers&search=Queue%20pagination%20fixture&page=1'),200);
     const nextPage=await expect(await call('/jobs?view=transfers&search=Queue%20pagination%20fixture&page=2'),200);
+    for(const path of ['/jobs?view=transfers&search=Queue%20pagination%20fixture&page=1','/jobs?scope=metadata']){
+      const snapshot=await expect(await call(path+'&revision='),200);
+      assert.match(snapshot.revision,/^[a-f0-9]{64}$/);
+      assert.deepEqual(snapshot.jobs,(await expect(await call(path),200)).jobs);
+      const same=await expect(await call(path+'&revision='+snapshot.revision),200);
+      assert.equal(same.jobs,null);
+    }
+    const editor='/jobs/'+unassigned[0]+'/metadata?revision=';
+    const saved=await expect(await call(editor),200);
+    assert.ok(saved.job);
+    assert.equal((await expect(await call(editor+saved.revision),200)).unchanged,true);
+    await db.prepare("UPDATE jobs SET metadata_version=metadata_version+1 WHERE id=?").bind(unassigned[0]).run();
+    const changed=await expect(await call(editor+saved.revision),200);
+    assert.equal(changed.job.metadata_version,saved.job.metadata_version+1);
     assert.equal(firstPage.total,27);assert.equal(firstPage.pageSize,25);assert.equal(firstPage.jobs.length,25);assert.equal(nextPage.jobs.length,2);
     assert.equal(new Set([...firstPage.jobs,...nextPage.jobs].map((item:any)=>item.id)).size,27);
     assert.ok(firstPage.counts.total>=28,'Global counts include configured and general Browse/manual transfers.');

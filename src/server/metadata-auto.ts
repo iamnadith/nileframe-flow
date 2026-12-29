@@ -17,7 +17,8 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
     AND j.status NOT IN ('cancelled','cancel_requested')
     AND ((t.provider_scope IS DISTINCT FROM 'avdanyu' AND t.provider_scope IS DISTINCT FROM 'release-cohort') OR (t.require_review=0 AND j.status='completed' AND j.metadata_status IN ('synced','partial') AND j.metadata_version=j.metadata_synced_version AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed') AND j.metadata::jsonb->>'automatic'='true' AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)))
     AND EXISTS(SELECT 1 FROM metadata_candidates c WHERE c.job_id=j.id AND c.status='review' AND c.created_at>=t.created_at)
-    ORDER BY t.auto_checked_at,t.created_at DESC,t.id LIMIT ?`).bind(count).all<{
+    AND (t.review_checked_version IS DISTINCT FROM j.metadata_version OR t.auto_checked_at<=?)
+    ORDER BY t.auto_checked_at,t.created_at DESC,t.id LIMIT ?`).bind(now()-86400,count).all<{
       task_id:string;task_created_at:number;provider_scope:string|null;job_id:string;source_url:string;reference_code:string;metadata:string;metadata_version:number;avdanyu_lookup_hash:string|null;cohort_snapshot:string|null;cohort_lookup_hash:string|null;asset_id:string;upload_id:string;media_id:string|null;generation:number;
     }>()).results;
   let approved=0;
@@ -100,5 +101,10 @@ export async function reconcileAutomaticMetadata(env:Env,limit=5):Promise<{revie
     ]);
     if(changed.meta.changes){approved++;await indexMetadata(env,task.job_id).catch(()=>console.warn('Metadata library indexing deferred'));}
   }
+  if(tasks.length)await env.DB.prepare(`UPDATE metadata_tasks t SET review_checked_version=v.version
+    FROM jsonb_to_recordset(?::text::jsonb) AS v(id text,created bigint,version bigint)
+    WHERE t.id=v.id AND t.status IN ('review','scoped_review') AND t.created_at=v.created
+      AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=t.job_id AND j.metadata_version=v.version)`)
+    .bind(JSON.stringify(tasks.map(t=>({id:t.task_id,created:t.task_created_at,version:t.metadata_version})))).run();
   return {reviewed:tasks.length,approved};
 }

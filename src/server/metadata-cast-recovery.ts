@@ -16,14 +16,17 @@ export async function recoverMetadataCastCredits(env:Env,limit=5){
     WHERE t.status IN ('approved','scoped_approved') AND t.claim_hash IS NULL AND coalesce(t.lease_until,0)=0
       AND j.status='completed' AND j.panel_deleted_at=0 AND j.media_id IS NOT NULL
       AND j.metadata_status IN ('synced','partial') AND j.metadata_version=j.metadata_synced_version
-    ORDER BY t.auto_checked_at,t.created_at,t.id LIMIT ?`).bind(count).all<{
+      AND t.cast_checked_version IS DISTINCT FROM j.metadata_version
+    ORDER BY t.created_at,t.id LIMIT ?`).bind(count).all<{
       task_id:string;task_status:string;task_created_at:number;id:string;reference_code:string;metadata:string;metadata_version:number;
     }>()).results;
   let repaired=0;
   for(const task of tasks){
-    await env.DB.prepare('UPDATE metadata_tasks SET auto_checked_at=? WHERE id=? AND status=? AND created_at=?').bind(now(),task.task_id,task.task_status,task.task_created_at).run();
     let saved;try{saved=JSON.parse(task.metadata);}catch{continue;}
     if(saved?.automatic!==true||!saved.projectData||typeof saved.projectData!=='object'||Array.isArray(saved.projectData)||!saved.patch||!saved.provenance)continue;
+    if(Object.values(saved.provenance).some(value=>value&&typeof value==='object'&&'provider' in value&&String(value.provider).trim().toLowerCase()==='manual'))continue;
+    const fixed=deferUnlinkedSupplementalCast(saved.projectData,task.reference_code);
+    if(!fixed)continue;
     const rows=(await env.DB.prepare(`SELECT id,provider,reference_code,data,provenance,created_at,status FROM metadata_candidates
       WHERE job_id=? AND created_at>=? AND created_at=(SELECT max(created_at) FROM metadata_candidates WHERE job_id=? AND created_at>=?)
       ORDER BY id LIMIT 2`).bind(task.id,task.task_created_at,task.id,task.task_created_at).all<{
@@ -34,9 +37,6 @@ export async function recoverMetadataCastCredits(env:Env,limit=5){
     let candidate;try{candidate=metadataCandidate.safeParse({...JSON.parse(row.data),provider:row.provider,referenceCode:row.reference_code,provenance:JSON.parse(row.provenance)});}catch{continue;}
     if(!candidate.success||!verifiedCandidate(englishSupplement(candidate.data),task.reference_code)||normalizeReferenceCode(row.reference_code)!==normalizeReferenceCode(task.reference_code)||
       normalizeReferenceCode(String(saved.patch.referenceCode??''))!==normalizeReferenceCode(task.reference_code))continue;
-    if(Object.values(saved.provenance).some(value=>value&&typeof value==='object'&&'provider' in value&&String(value.provider).trim().toLowerCase()==='manual'))continue;
-    const fixed=deferUnlinkedSupplementalCast(saved.projectData,task.reference_code);
-    if(!fixed)continue;
     const prior:unknown[]=Array.isArray(saved.projectData.cast)?saved.projectData.cast:[];
     const nextCast=Array.isArray(fixed.cast)?fixed.cast:[];
     const deferred=prior.filter(person=>!nextCast.includes(person));
@@ -62,5 +62,10 @@ export async function recoverMetadataCastCredits(env:Env,limit=5){
     repaired+=results[3].meta.changes;
     if(results[3].meta.changes)await indexMetadata(env,task.id).catch(()=>console.warn('Metadata library indexing deferred'));
   }
+  if(tasks.length)await env.DB.prepare(`UPDATE metadata_tasks t SET cast_checked_version=v.version
+    FROM jsonb_to_recordset(?::text::jsonb) AS v(id text,status text,created bigint,version bigint)
+    WHERE t.id=v.id AND t.status=v.status AND t.created_at=v.created AND t.cast_checked_version IS DISTINCT FROM v.version
+      AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=t.job_id AND j.metadata_version=v.version AND j.status='completed')`)
+    .bind(JSON.stringify(tasks.map(t=>({id:t.task_id,status:t.task_status,created:t.task_created_at,version:t.metadata_version})))).run();
   return repaired;
 }

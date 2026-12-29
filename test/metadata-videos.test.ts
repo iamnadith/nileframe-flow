@@ -22,6 +22,13 @@ test('video catalog keeps exact assets with combined filters and bounded paginat
  const app=new Hono<ContextEnv>().route('/api',metadataVideoRoutes);app.onError((error,c)=>error instanceof HTTPException?error.getResponse():c.json({error:error.message},error instanceof ZodError?400:500));
  const get=async(query='')=>{const response=await app.request('http://fixture/api/library/videos'+query,{}, {DB:counted} as Env);assert.equal(response.status,200,await response.clone().text());return response.json();};
  await t.test('unindexed and reference-free assets remain visible without grouping shared reference codes',async()=>{statements=0;const result=await get();assert.equal(result.total,3);assert.equal(statements,1);assert.equal(result.videos.filter((v:{referenceCode:string})=>v.referenceCode==='ABC-001').length,2);assert.ok(result.videos.some((v:{jobId:string})=>v.jobId==='c'));});
+ await t.test('unchanged pages return only a revision and new filters return results',async()=>{
+   const initial=await get('?revision=');
+   const same=await get('?revision='+initial.revision);
+   assert.deepEqual(same,{revision:initial.revision,unchanged:true});
+   const changed=await get('?limit=1&revision='+initial.revision);
+   assert.equal(changed.videos.length,1);
+ });
  await t.test('all facets and combined exact filters refer to the same asset',async()=>{const result=await get('?q=Actual&tag=Drama&performer=Actor&studio=Studio&year=2024&panel=p1&status=completed');assert.equal(result.total,1);assert.equal(result.videos[0].assetId,'asset-a');assert.equal(result.videos[0].releaseYear,2024);assert.deepEqual(result.facets.years,['2024']);assert.deepEqual(result.facets.tags,['Comedy','Drama']);});
  await t.test('pagination sorting and literal wildcard searches are bounded and deterministic',async()=>{const first=await get('?sort=title_asc&limit=1'),next=await get('?sort=title_asc&limit=1&page=2');assert.equal(first.videos.length,1);assert.notEqual(first.videos[0].jobId,next.videos[0].jobId);assert.equal((await get('?q=%25')).total,0);assert.equal((await get('?q=%27%20OR%201%3D1')).total,0);});
  await t.test('automatic technical tags are excluded before filtering and counting while canonical genres are reused',async()=>{

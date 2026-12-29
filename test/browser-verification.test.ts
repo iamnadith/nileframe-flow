@@ -86,6 +86,9 @@ test('remote verification is authenticated, isolated, bounded and clears browser
   await t.test('pointer input polls are owner-fenced and leave room for clicks without uploading another image',async()=>{
     const view=await body(await call('/verification/'+opened.id,undefined,undefined,true));
     const version=view.session.frame_version;
+    const unchanged=await body(await call('/verification/'+opened.id+'?since='+version,undefined,undefined,true));
+    assert.equal(unchanged.session.frame,null);
+    assert.equal(unchanged.session.frame_version,version);
     await body(await call('/verification/'+opened.id+'/input',{kind:'move',frameVersion:version,x:1280,y:10},undefined,true),409);
     for(let n=0;n<12;n++)await body(await call('/verification/'+opened.id+'/input',{kind:'move',frameVersion:version,x:20+n,y:30},undefined,true));
     await body(await call('/verification/'+opened.id+'/input',{kind:'move',frameVersion:version,x:100,y:30},undefined,true),409);

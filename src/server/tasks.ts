@@ -1,3 +1,4 @@
+import {pollRevision} from './polling';
 import {sourceCatalog} from '../lib/source-catalog';
 import {configurationSourceSite} from '../lib/transfer-configuration';
 import {candidateMatchesMapping} from './metadata-job-mapping';
@@ -46,9 +47,19 @@ metadataRoutes.post('/jobs/:id/metadata/enrich',async c=>{
   if(!queued[0].meta.changes)return c.json({queued:true,alreadyQueued:true});
   await appendEvent(c.env,job.id,'metadata_lookup_requested',{referenceCode:job.reference_code},crypto.randomUUID());return c.json({queued:true});
 });
-metadataRoutes.get('/jobs/:id/metadata',async c=>c.json({candidates:(await c.env.DB.prepare('SELECT * FROM metadata_candidates WHERE job_id=? ORDER BY created_at DESC LIMIT 20').bind(c.req.param('id')).all()).results,
-  job:await c.env.DB.prepare('SELECT reference_code,metadata,metadata_status,metadata_receipt,metadata_version,metadata_synced_version FROM jobs WHERE id=?').bind(c.req.param('id')).first(),
-  task:await c.env.DB.prepare(`SELECT ${metadataPublicStatusSql('status')} AS status,error,require_review FROM metadata_tasks WHERE job_id=?`).bind(c.req.param('id')).first()}));
+metadataRoutes.get('/jobs/:id/metadata',async c=>{
+  const id=c.req.param('id'),revision=pollRevision(c.req.query('revision'));
+  const rows=await c.env.DB.prepare(`SELECT
+    (SELECT coalesce(json_agg(candidate),'[]'::json) FROM
+      (SELECT * FROM metadata_candidates WHERE job_id=? ORDER BY created_at DESC,id LIMIT 20) candidate) AS candidates,
+    (SELECT row_to_json(job) FROM
+      (SELECT reference_code,metadata,metadata_status,metadata_receipt,metadata_version,metadata_synced_version FROM jobs WHERE id=?) job) AS job,
+    (SELECT row_to_json(task) FROM
+      (SELECT ${metadataPublicStatusSql('status')} AS status,error,require_review FROM metadata_tasks WHERE job_id=?) task) AS task`)
+    .bind(id,id,id).poll(revision).first<{revision:string;payload:Record<string,unknown>[]|null}>();
+  if(revision===undefined)return c.json(rows);
+  return c.json({revision:rows!.revision,...(rows!.payload?.[0]??{unchanged:true})});
+});
 metadataRoutes.post('/jobs/:id/metadata/approve',async c=>{
   const input=z.object({candidateId:z.uuid().optional(),expectedVersion:z.number().int().nonnegative().optional(),patch:editorialPatch,provenance:provenance.default({}),projectData:z.record(z.string(),z.unknown()).default({})}).parse(await boundedJson(c.req.raw,1_000_000));
   const job=await c.env.DB.prepare('SELECT id,reference_code,metadata_version FROM jobs WHERE id=?').bind(c.req.param('id')).first<{id:string;reference_code:string;metadata_version:number}>();
@@ -215,7 +226,7 @@ function canonicalMetadata(value:unknown):string{
 }
 workerTasks.post('/jobs/:id/sync-metadata',async c=>{
   const input=z.object({claimToken:z.string().length(43),generation:z.number().int().positive()}).strict().parse(await boundedJson(c.req.raw));
-  const job=await requireClaim(c.env,c.req.param('id'),c.get('account'),input.claimToken,input.generation);
+  const job=await requireClaim(c.env,c.req.param('id'),c.get('account'),input.claimToken,input.generation,true);
   if(!job.media_id||job.status!=='running'||job.metadata_revision===null)throw new HTTPException(409,{message:'Registration must be confirmed first.'});
   if(await c.env.DB.prepare('SELECT id FROM metadata_tasks WHERE job_id=? AND require_review=1').bind(job.id).first())return c.json({synced:false,reviewRequired:true});
   if(job.metadata_synced_version===job.metadata_version)return c.json({synced:true});
@@ -236,7 +247,7 @@ workerTasks.post('/jobs/:id/sync-metadata',async c=>{
   if(warnings.length)projectData.groupMappingWarnings=warnings;else delete projectData.groupMappingWarnings;
   const authored={patch,provenance:outboundProvenance,projectData,...(groups.groupCatalogRevision!==undefined?{groupCatalogRevision:groups.groupCatalogRevision}:{})};
   async function currentMetadata(){
-    const current=await requireClaim(c.env,job.id,c.get('account'),input.claimToken,input.generation);
+    const current=await requireClaim(c.env,job.id,c.get('account'),input.claimToken,input.generation,true);
     if(current.status!=='running')throw new HTTPException(409,{message:'This job has a stop request.'});
     if(current.metadata_version!==job.metadata_version||current.reference_code!==job.reference_code)
       throw new HTTPException(503,{message:'Newer metadata is available. Retry this asset with its current approved version.'});

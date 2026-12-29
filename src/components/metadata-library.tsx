@@ -81,7 +81,7 @@ function ReleaseTable({movies,open}:{movies:Movie[];open:(detail:Detail)=>void})
 }
 function LibraryDetail({detail,open,onTrace}:{detail:Detail;open:(detail:Detail)=>void;onTrace:(jobId:string)=>void}){
   const path=detail.type==='entity'?'/library/entities/'+encodeURIComponent(detail.id):'/library/movies/'+encodeURIComponent(detail.id);
-  const {data,error,refresh}=useResource<Details>(path,true,15000);
+  const {data,error,refresh}=useResource<Details>(path,true,60000);
   if(!data&&!error)return <Loading/>;
   return <div className="flex min-w-0 flex-col gap-5">
     {error&&<Alert variant="destructive"><AlertTitle>Could not refresh this record</AlertTitle><AlertDescription>{error.message}<Button variant="outline" size="sm" onClick={refresh}>Retry</Button></AlertDescription></Alert>}

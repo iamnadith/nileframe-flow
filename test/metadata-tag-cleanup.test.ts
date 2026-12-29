@@ -43,6 +43,10 @@ test('technical cleanup is bounded, exact-media fenced, repeat-safe and lookup-f
     assert.equal(after.status,'queued');assert.equal(after.metadata_version,3);assert.deepEqual(JSON.parse(after.metadata).patch.tags,['Drama','Unknown good tag']);
     assert.equal(await db.prepare('SELECT count(*)::int n FROM metadata_tasks').first('n'),0);
     assert.equal((await reconcileTechnicalTags(env,50)).changed,0);assert.equal((await read(id)).metadata_version,3);
+    assert.equal((await reconcileTechnicalTags(env,50)).reviewed,0);
+    await db.prepare('UPDATE jobs SET metadata_version=metadata_version+1 WHERE id=?').bind(id).run();
+    assert.equal((await reconcileTechnicalTags(env,50)).reviewed,1);
+    assert.equal((await reconcileTechnicalTags(env,50)).reviewed,0);
   });
   await t.test('manual tags, active lookup, paused and deleted records remain untouched',async()=>{
     const manual=await fixture({...source,provenance:{tags:{...proof,provider:'manual'}}}),missingProof=await fixture({...source,provenance:{}}),running=await fixture(source,'running'),paused=await fixture(),deleted=await fixture();

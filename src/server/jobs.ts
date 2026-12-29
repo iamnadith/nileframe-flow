@@ -128,8 +128,9 @@ export async function claimJob(env: Env, account: string, worker: string,sourceP
   await appendEvent(env,job.id,'claimed',{generation:job.generation,worker},`claim:${job.id}:${job.generation}`);
   return {...publicJob(job),claimToken:claim};
 }
-export async function requireClaim(env: Env,id: string,account: string,claim: string,generation: number) {
-  const job=await env.DB.prepare(`SELECT * FROM jobs WHERE id=? AND account_id=? AND claim_hash=? AND generation=? AND lease_until>?
+const claimFields='id,asset_id,upload_id,panel_id,status,stage,generation,claim_hash,media_id,object_key,sha256,bytes,uploaded_bytes,total_bytes,attempts,max_attempts,metadata_version';
+export async function requireClaim(env: Env,id: string,account: string,claim: string,generation: number,full=false) {
+  const job=await env.DB.prepare(`SELECT ${full?'*':claimFields} FROM jobs WHERE id=? AND account_id=? AND claim_hash=? AND generation=? AND lease_until>?
     AND status IN ('running','cancel_requested','pause_requested')`).bind(id,account,await digest(claim),generation,now()).first<Job>();
   if(!job) throw new HTTPException(409,{message:'The worker claim expired or was replaced. Stop this operation.'});
   return job;
@@ -157,7 +158,7 @@ export async function checkpoint(env: Env,id: string,account: string,input: z.in
     if(!progress.meta.changes)throw new HTTPException(409,{message:'Download claim changed.'});
     return;
   }
-  const saved=await env.DB.prepare('SELECT upload_input FROM jobs WHERE id=?').bind(id).first<{upload_input:string|null}>();
+  const saved=input.uploadInput?await env.DB.prepare('SELECT upload_input FROM jobs WHERE id=?').bind(id).first<{upload_input:string|null}>():null;
   if(input.uploadInput&&(input.uploadInput.id!==job.upload_id||(saved?.upload_input&&JSON.stringify(JSON.parse(saved.upload_input))!==JSON.stringify(input.uploadInput))))throw new HTTPException(409,{message:'The immutable upload request does not match this asset.'});
   if(stages.indexOf(input.stage)>=stages.indexOf('registered') && !(input.mediaId||job.media_id)) throw new HTTPException(409,{message:'Registration requires an authoritative media receipt.'});
   const registered=stages.indexOf(input.stage)>=stages.indexOf('registered');

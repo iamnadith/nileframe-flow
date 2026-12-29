@@ -1,7 +1,5 @@
 import type {Env} from './types';
-import {wakeWorkerPool} from './worker-wakeup';
-import {reconcilePanelAccess} from './panel-access-recovery';
-import {reconcileProcessing} from './processing';
+import {backgroundChecks} from './background-checks';
 
 type Timer=ReturnType<typeof setInterval>;
 type Dependencies={wake:(env:Env)=>Promise<unknown>;access:(env:Env)=>Promise<unknown>;processing:(env:Env)=>Promise<unknown>;interval:(callback:()=>void,ms:number)=>Timer;clear:(timer:Timer)=>void;warn:(message:string)=>void};
@@ -12,7 +10,7 @@ const owner=globalThis as typeof globalThis&{__nileframeFlowWorkerScheduler?:Sta
 // PostgreSQL leases still fence separate hosts and every GitHub admission.
 export function startWorkerScheduler(getEnv:()=>Env|null,overrides:Partial<Dependencies>={}):()=>void{
   if(owner.__nileframeFlowWorkerScheduler)return owner.__nileframeFlowWorkerScheduler.stop;
-  const dependencies:Dependencies={wake:wakeWorkerPool,access:reconcilePanelAccess,processing:reconcileProcessing,interval:setInterval,clear:clearInterval,warn:message=>console.warn(message),...overrides};
+  const dependencies:Dependencies={...backgroundChecks,interval:setInterval,clear:clearInterval,warn:message=>console.warn(message),...overrides};
   const state:State={running:false,stopped:false,timer:null,stop:()=>{}};
   const release=()=>{if(owner.__nileframeFlowWorkerScheduler===state)delete owner.__nileframeFlowWorkerScheduler;};
   state.stop=()=>{state.stopped=true;if(state.timer)dependencies.clear(state.timer);state.timer=null;if(!state.running)release();};

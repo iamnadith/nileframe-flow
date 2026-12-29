@@ -39,6 +39,17 @@ function connectionFailure(error:unknown){
 class Statement {
   constructor(private executor:Execute, private query:string, private values:Value[]=[]){}
   bind(...values:Value[]){return new Statement(this.executor,this.query,values);}
+  // Only for bounded, ordered SELECTs. PostgreSQL compares the exact response
+  // in the same snapshot, so an unchanged page costs one short row on the wire.
+  poll(revision?:string){
+    if(revision===undefined)return this;
+    if(!/^(?:[a-f0-9]{64})?$/.test(revision))throw new Error('Invalid polling revision');
+    return new Statement(this.executor,`WITH payload AS MATERIALIZED (
+      SELECT coalesce(json_agg(page),'[]'::json) AS rows FROM (${this.query}) page
+    ), versioned AS MATERIALIZED (
+      SELECT rows,encode(sha256(convert_to(rows::text,'UTF8')),'hex') AS revision FROM payload
+    ) SELECT revision,CASE WHEN revision<>? THEN rows END AS payload FROM versioned`,[...this.values,revision]);
+  }
   async execute<T=Record<string,unknown>>(transaction?:Client) {
     // Only static SQL templates use ? markers. Values always travel separately.
     let count=0;
@@ -68,6 +79,22 @@ export function database(url:string,max=1,options:{queryTimeoutMs?:number;transa
       };
       return types.getTypeParser(oid,format);
     }}});
+  // Count incoming PostgreSQL protocol bytes once per connection, including
+  // transaction overhead. Never retain messages, SQL, parameters or result data.
+  if(process.env.FLOW_DB_TRAFFIC_LOG==='1'){
+    let started=Date.now(),received=0;
+    pool.on('connect',client=>{
+      const socket=(client as unknown as {connection?:{stream?:NodeJS.ReadableStream}}).connection?.stream;
+      socket?.on('data',(chunk:Buffer)=>{
+        received+=chunk.length;
+        const at=Date.now();
+        if(at-started>=900000){
+          console.info('Flow PostgreSQL traffic',{receivedBytes:received,elapsedSeconds:Math.round((at-started)/1000)});
+          received=0;started=at;
+        }
+      });
+    });
+  }
   pool.on('error',error=>console.warn('Idle Flow database connection closed',{code:(error as {code?:string}).code??error.name}));
   const queryTimeout=options.queryTimeoutMs??8000,transactionTimeout=options.transactionTimeoutMs??20000;
   let closed=false;

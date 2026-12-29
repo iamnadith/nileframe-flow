@@ -38,15 +38,27 @@ export async function api<T=Record<string,unknown>>(path:string,data?:unknown,me
   if(!output||!response.ok)throw new ApiError(typeof output?.error==='string'?output.error:'Unexpected response from '+path.split('?')[0]+' (HTTP '+response.status+').',response.status);
   return output;
 }
-export function useResource<T>(path:string,enabled=true,interval=7000) {
+type PollSnapshot={revision?:string;unchanged?:boolean;jobs?:unknown[]|null};
+async function readSnapshot<T>(path:string,signal:AbortSignal,previous?:T):Promise<T>{
+  const prior=previous as PollSnapshot|undefined;
+  const result=await api<T&PollSnapshot>(path+(path.includes('?')?'&':'?')+'revision='+(prior?.revision??''),undefined,'GET',signal);
+  if(prior?.revision&&result.revision===prior.revision){
+    if(result.unchanged)return previous!;
+    if(result.jobs===null)return {...result,jobs:prior.jobs};
+  }
+  return result;
+}
+export function useResource<T>(path:string,enabled=true,interval=15000,reader?:(path:string,signal:AbortSignal,previous?:T)=>Promise<T>) {
   const [snapshot,setSnapshot]=useState<{path:string;data?:T;error?:ApiError}>({path}),[revision,setRevision]=useState(0);
   const refresh=useCallback(()=>setRevision(value=>value+1),[]);
   useEffect(()=>{window.addEventListener('flow-refresh',refresh);return()=>window.removeEventListener('flow-refresh',refresh);},[refresh]);
   useEffect(()=>{
     if(!enabled) return;
     const controller=new AbortController();let timer:ReturnType<typeof setTimeout>;
+    const load=reader??(/^\/(?:jobs(?:\?|\/[^/?]+\/metadata$)|library\/videos\?)/.test(path)?readSnapshot<T>:undefined);
+    let previous:T|undefined;
     async function read(){
-      try { const next=await api<T>(path,undefined,'GET',controller.signal);if(controller.signal.aborted)return;setSnapshot({path,data:next}); }
+      try { const next=load?await load(path,controller.signal,previous):await api<T>(path,undefined,'GET',controller.signal);if(controller.signal.aborted)return;previous=next;setSnapshot({path,data:next}); }
       catch(error){if(!controller.signal.aborted)setSnapshot(previous=>({path,data:previous.path===path?previous.data:undefined,error:error instanceof ApiError?error:new ApiError('Cannot reach the Flow API.',0)}));}
       if(!controller.signal.aborted&&Number.isFinite(interval)&&interval>0) timer=setTimeout(tick,interval);
     }
@@ -54,7 +66,7 @@ export function useResource<T>(path:string,enabled=true,interval=7000) {
       if(document.visibilityState==='visible')void read();else timer=setTimeout(tick,interval);
     }
     void read();return()=>{controller.abort();clearTimeout(timer);};
-  },[path,enabled,revision,interval]);
+  },[path,enabled,revision,interval,reader]);
   // Identity changes hide the previous resource during render, before effects
   // run. Refreshes of the same identity retain their last successful data.
   return {data:snapshot.path===path?snapshot.data:undefined,error:snapshot.path===path?snapshot.error:undefined,refresh};

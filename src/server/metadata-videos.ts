@@ -1,4 +1,5 @@
-﻿import {Hono} from 'hono';
+﻿import {pollRevision} from './polling';
+import {Hono} from 'hono';
 import {z} from 'zod';
 import type {ContextEnv} from './types';
 import {nonContentTagKeys,tagKey} from '../lib/metadata-tags';
@@ -49,6 +50,9 @@ metadataVideoRoutes.get('/library/videos',async c=>{
       'years',coalesce((SELECT jsonb_agg(value) FROM(SELECT DISTINCT release_year::text AS value FROM catalog WHERE release_year IS NOT NULL ORDER BY value DESC LIMIT 100) f),'[]'::jsonb),
       'panels',coalesce((SELECT jsonb_agg(jsonb_build_object('id',panel_id,'name',panel_name)) FROM(SELECT DISTINCT panel_id,panel_name FROM catalog ORDER BY panel_name,panel_id LIMIT 500) f),'[]'::jsonb),
       'statuses',coalesce((SELECT jsonb_agg(status) FROM(SELECT DISTINCT status FROM catalog ORDER BY status LIMIT 30) f),'[]'::jsonb))) AS result`;
-  const result=await c.env.DB.prepare(sql).bind(...values,filter.limit,(filter.page-1)*filter.limit,filter.page,filter.limit).first('result');
-  return c.json(result);
+  const revision=pollRevision(c.req.query('revision'));
+  const query=c.env.DB.prepare(sql).bind(...values,filter.limit,(filter.page-1)*filter.limit,filter.page,filter.limit);
+  if(revision===undefined)return c.json(await query.first('result'));
+  const snapshot=await query.poll(revision).first<{revision:string;payload:{result:Record<string,unknown>}[]|null}>();
+  return c.json({revision:snapshot!.revision,...(snapshot!.payload?.[0].result??{unchanged:true})});
 });
