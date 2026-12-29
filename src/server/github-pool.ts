@@ -218,6 +218,16 @@ async function inspect(env:Env,a:Account,key:string){
     transfers:owners.filter(owner=>owner.kind==='dispatch'&&owner.purpose==='transfer'&&
       !(owner.state==='uncertain'&&!owner.run_id&&owner.created_at!==undefined&&owner.created_at<=now()-6*3600)).length};
 }
+async function activateVerifiedWorkflow(env:Env,key:string,a:Account,currentScopedCapable:boolean){
+  await setWorkerWorkflowState(env,a,a.repository!,true,async()=>{
+    const head=await github<{object:{sha:string}}>(env,a,'/repos/'+a.repository+'/git/ref/heads/'+a.branch);
+    if(head.object.sha!==a.workflow_sha||!currentScopedCapable||!await env.DB.prepare(`SELECT id FROM accounts
+      WHERE id=? AND enabled=1 AND state='ready' AND capacity_protocol=1 AND repository_id=? AND workflow_sha=?
+      AND runner_slots=? AND max_workers=? AND branch=? AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)`)
+      .bind(a.id,a.repository_id!,a.workflow_sha,a.runner_slots??5,a.max_workers,a.branch,key,now()+16).first())
+      conflict('Worker enrollment changed before activation. Refresh the pool.');
+  });
+}
 async function submit(env:Env,a:Account,key:string,purpose:Purpose,slot:number){
   const id=crypto.randomUUID();
   const reservation=await env.DB.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at,purpose,repository_id,slot,capacity_protocol,admission_sha,runner_slots)
@@ -282,6 +292,7 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
       WHERE a.state='removed' AND d.state<>'completed' AND d.kind='dispatch' AND d.purpose='transfer'`)
       .first<number>('n')??0;
     const members=[];
+    const workflowReady=new Set<string>();
     for(let account of accounts){
       try{
         const upstreamSyncDue=account.enabled&&account.state==='ready'&&await workerRepositoryNeedsSync(env,account);
@@ -294,6 +305,12 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
         }
         if(!account.repository_id)continue;
         const member=await inspect(env,account,key);
+        if(account.enabled&&account.state==='ready'&&member.currentScopedCapable){
+          // GitHub disables workflows on new forks and after inactivity. Repair
+          // the exact verified worker automatically, even while the queue is idle.
+          await activateVerifiedWorkflow(env,key,account,member.currentScopedCapable);
+          workflowReady.add(account.id);
+        }
         if(upgrading&&member.currentScopedCapable)await resumeInterruptedRefreshes(env,account.id);
         members.push(member);
         total+=member.used;
@@ -341,7 +358,6 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
     const submitted=[];
     let scopedRecoveryPending=scopedRecovery>0;
     const rejected=new Set<string>();
-    const workflowReady=new Set<string>();
     requests:for(const purpose of requested){
       let rejectedError:unknown;
       for(;;){
@@ -356,14 +372,7 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
           // leaves a ready account with a disabled workflow. Repair only
           // the current verified enrollment, before reserving any slots.
           if(!workflowReady.has(a.id)){
-            await setWorkerWorkflowState(env,a,a.repository!,true,async()=>{
-              const head=await github<{object:{sha:string}}>(env,a,'/repos/'+a.repository+'/git/ref/heads/'+a.branch);
-              if(head.object.sha!==a.workflow_sha||!next.currentScopedCapable||!await env.DB.prepare(`SELECT id FROM accounts
-                WHERE id=? AND enabled=1 AND state='ready' AND capacity_protocol=1 AND repository_id=? AND workflow_sha=?
-                AND runner_slots=? AND max_workers=? AND branch=? AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)`)
-                .bind(a.id,a.repository_id!,a.workflow_sha,a.runner_slots??5,a.max_workers,a.branch,key,now()+16).first())
-                conflict('Worker enrollment changed before activation. Refresh the pool.');
-            });
+            await activateVerifiedWorkflow(env,key,a,next.currentScopedCapable);
             workflowReady.add(a.id);
           }
           submitted.push(await submit(env,next.account,key,purpose,slot));

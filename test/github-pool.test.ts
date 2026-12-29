@@ -41,6 +41,9 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     slot:number;event:string;path:string;head_sha:string;run_attempt:number;repository_id?:number};
   const runs:FixtureRun[]=[],workflowEvents:string[]=[],repositoryLifecycle:string[]=[];
   const repositoryNames:Record<number,string>={1:'worker',2:'worker'},disabled=new Set<number>();
+  const workflowDisabledState=new Map<number,string>();
+  const actionsPermissionsEnabled=new Map<number,boolean>();
+  let allowedActions='selected';
   let cancellations=0,delayedCancellation=false,previousMarkerMismatch=false,extraWorkflows:string[]=[],forkNeedsSync=false;
   const legacyRoots=new Set<number>();let wrongCanonical=false,editedLegacy=false;
   let posts=0,rejectDispatch=false,rejectAccountDispatch=0,uncertainDispatch=false,mismatchedLookup=false,failedLookup=false,runLookups=0,failedAccount=0,failedStatus=401,provisions=0;
@@ -81,10 +84,16 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       return Response.json({sha:'tree'});
     }
     if(path[2]==='/merge-upstream'){repositoryLifecycle.push('full-repository-sync:'+repositoryId);forkNeedsSync=false;return Response.json({});}
-    if(path[2]==='/actions/permissions')return Response.json({enabled:true});
-    if(path[2]==='/actions/workflows/flow-worker.yml')return Response.json({state:disabled.has(repositoryId)?'disabled_manually':'active'});
-    if(path[2]==='/actions/workflows/flow-worker.yml/enable'){workflowEvents.push('enable:'+repositoryId);disabled.delete(repositoryId);return new Response(null,{status:204});}
-    if(path[2]==='/actions/workflows/flow-worker.yml/disable'){workflowEvents.push('disable:'+repositoryId);disabled.add(repositoryId);return new Response(null,{status:204});}
+    if(path[2]==='/actions/permissions'){
+      if(options?.method==='PUT'){
+        const body=JSON.parse(String(options.body));assert.equal(body.allowed_actions,allowedActions);
+        actionsPermissionsEnabled.set(repositoryId,body.enabled);workflowEvents.push('actions-enable:'+repositoryId);
+      }
+      return Response.json({enabled:actionsPermissionsEnabled.get(repositoryId)??true,allowed_actions:allowedActions});
+    }
+    if(path[2]==='/actions/workflows/flow-worker.yml')return Response.json({state:disabled.has(repositoryId)?workflowDisabledState.get(repositoryId)??'disabled_manually':'active'});
+    if(path[2]==='/actions/workflows/flow-worker.yml/enable'){workflowEvents.push('enable:'+repositoryId);disabled.delete(repositoryId);workflowDisabledState.delete(repositoryId);return new Response(null,{status:204});}
+    if(path[2]==='/actions/workflows/flow-worker.yml/disable'){workflowEvents.push('disable:'+repositoryId);disabled.add(repositoryId);workflowDisabledState.set(repositoryId,'disabled_manually');return new Response(null,{status:204});}
     if(path[2]==='/actions/workflows/flow-worker.yml/runs'){
       const matching=runs.filter(run=>(run.repository_id??run.account)===repositoryId&&!run.hidden&&(!url.searchParams.has('event')||run.event===url.searchParams.get('event'))
         &&(!url.searchParams.has('status')||run.status===url.searchParams.get('status')));
@@ -119,7 +128,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Sample','https://panel.example.test','installation','admin')").run();
   async function reset(){
     legacyRoots.clear();legacyRoots.add(1);legacyRoots.add(2);legacyRoots.add(3);wrongCanonical=false;editedLegacy=false;
-    disabled.clear();repositoryNames[1]='worker';repositoryNames[2]='worker';cancellations=0;delayedCancellation=false;previousMarkerMismatch=false;extraWorkflows=[];forkNeedsSync=false;
+    disabled.clear();workflowDisabledState.clear();actionsPermissionsEnabled.clear();allowedActions='selected';repositoryNames[1]='worker';repositoryNames[2]='worker';cancellations=0;delayedCancellation=false;previousMarkerMismatch=false;extraWorkflows=[];forkNeedsSync=false;
     runs.splice(0);workflowEvents.splice(0);repositoryLifecycle.splice(0);posts=0;rejectDispatch=false;rejectAccountDispatch=0;uncertainDispatch=false;mismatchedLookup=false;failedLookup=false;runLookups=0;failedAccount=0;failedStatus=401;provisions=0;beforeSource=undefined;
     await db.prepare('DELETE FROM source_pages').run();await db.prepare('DELETE FROM metadata_tasks').run();
     await db.prepare('DELETE FROM dispatches').run();await db.prepare('DELETE FROM jobs').run();await db.prepare('DELETE FROM worker_workflows').run();
@@ -1074,6 +1083,20 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at) VALUES('1','3','main','previous-source',?)").bind(now()).run();
     await transfer(1);await pool(env,'auto');assert.equal(posts,0);assert.ok(disabled.has(1));assert.ok(!disabled.has(3));assert.equal(cancellations,0);
     assert.equal(await db.prepare("SELECT capacity_protocol FROM accounts WHERE id='1'").first('capacity_protocol'),0);
+  });
+  await t.test('background reconciliation restores a fork-disabled workflow without queued work',async()=>{
+    await reset();disabled.add(1);workflowDisabledState.set(1,'disabled_fork');actionsPermissionsEnabled.set(1,false);
+    await pool(env,'auto');
+    assert.deepEqual(workflowEvents,['actions-enable:1','enable:1']);
+    assert.equal(actionsPermissionsEnabled.get(1),true);
+    assert.equal(posts,0,'automatic repair must not dispatch work');
+  });
+  await t.test('automatic repair does not re-enable an account disabled in Flow',async()=>{
+    await reset();disabled.add(1);workflowDisabledState.set(1,'disabled_fork');actionsPermissionsEnabled.set(1,false);
+    await db.prepare("UPDATE accounts SET enabled=0 WHERE id='1'").run();
+    await pool(env,'auto');
+    assert.deepEqual(workflowEvents,[]);
+    assert.equal(actionsPermissionsEnabled.get(1),false);
   });
   await t.test('Local hosted registration is single-use and respects the external switch',async()=>{
     await reset();
