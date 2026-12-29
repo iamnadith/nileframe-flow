@@ -4246,6 +4246,13 @@ def _native_listing(provider,browser,url,*,cancel_check=None,deadline=None):
         return browser.fetch_page(url,cancel_check=cancel_check,deadline=deadline) if provider=='Huangguo' else browser.fetch_page(url)
     except MirrorsBlockedError:
         if getattr(_VERIFICATION,'worker',None) is None or not custom_playwright_available():raise
+    class BrowserFetchFailed(BaseException):
+        # Native mirror loops catch Exception and retry. An interactive browser
+        # result/cancellation belongs to this one session and must not be replayed.
+        def __init__(self,error):self.error=error
+    def rendered(address):
+        try:return _native_verified_response(provider,address,cancel_check=cancel_check,deadline=deadline)
+        except Exception as error:raise BrowserFetchFailed(error) from None
     if provider=='Huangguo':
         # Reuse the pinned native episode parsers in a private subclass; only
         # their public HTML dependency changes after a confirmed challenge.
@@ -4253,23 +4260,25 @@ def _native_listing(provider,browser,url,*,cancel_check=None,deadline=None):
         from bs4 import BeautifulSoup
         module=importlib.import_module(browser.__module__)
         scope=dict(vars(module))
-        scope['_page_soup']=lambda address:BeautifulSoup(_native_verified_response(provider,address,cancel_check=cancel_check,deadline=deadline).content,'html.parser')
+        scope['_page_soup']=lambda address:BeautifulSoup(rendered(address).content,'html.parser')
         attributes={}
         for name in ('_fetch_page','_fetch_episodes_uncached'):
             original=getattr(browser,name).__func__
             method=types.FunctionType(original.__code__,scope,original.__name__,original.__defaults__,original.__closure__)
             attributes[name]=classmethod(method)
         adapted=type('Verified'+browser.__name__,(browser,),attributes)
-        return adapted.fetch_page(url,cancel_check=cancel_check,deadline=deadline)
+        try:return adapted.fetch_page(url,cancel_check=cancel_check,deadline=deadline)
+        except BrowserFetchFailed as failure:raise failure.error from None
     original=browser._get_scraper()
     class VerifiedSession:
         headers=dict(original.headers)
         def __getattr__(self,name):return getattr(original,name)
         def get(self,address,**_kwargs):
-            return _native_verified_response(provider,address,cancel_check=cancel_check,deadline=deadline)
+            return rendered(address)
     session=VerifiedSession()
     adapted=type('Verified'+browser.__name__,(browser,),{'_get_scraper':classmethod(lambda _cls:session)})
-    return adapted.fetch_page(url)
+    try:return adapted.fetch_page(url)
+    except BrowserFetchFailed as failure:raise failure.error from None
 
 
 def browse_listing(task, *, cancel_check=None, deadline=None):

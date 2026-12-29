@@ -50,11 +50,13 @@ test('workspace reset authenticates, refuses concurrent work and clears only its
     }
   });
   await t.test('workspace clear preserves login, connections, accounts and mappings',async()=>{
+    await sql`UPDATE browse_runtime SET manual_start_pending=1`;
     const original=env.SETUP_KEY;env.SETUP_KEY='';
     try{assert.equal((await call('/settings/reset',request('factory'))).status,409);}finally{env.SETUP_KEY=original;}
     assert.equal(Number((await sql`SELECT count(*) AS n FROM jobs`)[0].n),1);
     await sql`DELETE FROM flow_login_limit`;
     const response=await call('/settings/reset',request());assert.equal(response.status,200,await response.text());
+    assert.equal(Number((await sql`SELECT manual_start_pending FROM browse_runtime`)[0].manual_start_pending),0);
     for(const table of ['jobs','events','watchers','metadata_tasks','library_movies','worker_credentials','dispatches'])assert.equal(Number((await sql.unsafe('SELECT count(*) AS n FROM '+table))[0].n),0,table);
     for(const table of ['flow_operator','sessions','connections','panels','accounts','settings','panel_group_mappings'])assert.equal(Number((await sql.unsafe('SELECT count(*) AS n FROM '+table))[0].n),1,table);
   });

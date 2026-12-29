@@ -2760,6 +2760,21 @@ class HostedSourceParityRegression(unittest.TestCase):
         self.assertEqual(session.headers,{'User-Agent':'Original session'})
         rendered.assert_called_once()
 
+    def test_native_mirror_retries_cannot_swallow_browser_cancel_or_credential_failure(self):
+        from unittest.mock import MagicMock
+        from uav_downloader.sites.supjav import SupJavBrowser
+        from uav_downloader.sites.base import MirrorsBlockedError
+        original=SupJavBrowser.fetch_page.__func__
+        def fetching(cls,url):
+            if cls is SupJavBrowser:raise MirrorsBlockedError(url)
+            return original(cls,url)
+        session=MagicMock();session.headers={}
+        for error in (runner.StopWork(),runner.RemoteError(401,'revoked'),ValueError('Provider access challenge; automatic browsing is disabled')):
+            with patch.object(SupJavBrowser,'fetch_page',classmethod(fetching)),patch.object(SupJavBrowser,'_get_scraper',return_value=session),patch.object(runner,'custom_playwright_available',return_value=True),patch.object(runner._VERIFICATION,'worker',object(),create=True),patch.object(runner,'_native_verified_response',side_effect=error) as rendered:
+                with self.assertRaises(type(error)):
+                    runner._native_listing('SupJav',SupJavBrowser,'https://supjav.com/')
+                rendered.assert_called_once()
+
     def test_blocked_huangguo_listing_keeps_native_series_expansion_in_the_browser_fallback(self):
         import requests
         with patch('platform._wmi_query',side_effect=OSError('WMI unavailable'),create=True):

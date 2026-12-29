@@ -3,6 +3,7 @@ import base64
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,17 @@ def bootstrap():
 
 
 class LocalSetup(unittest.TestCase):
+    def test_private_address_preference_preserves_ipv6_and_is_opt_in(self):
+        module=bootstrap()
+        answers=[(23,1,6,'',('::1',443,0,0)),(2,1,6,'',('127.0.0.1',443))]
+        original=lambda *args,**kwargs:list(answers)
+        for enabled in ('0','1'):
+            fake=SimpleNamespace(AF_INET=2,getaddrinfo=original)
+            with patch.dict(module.os.environ,{'FLOW_IPV4_FIRST':enabled}),patch.dict(sys.modules,{'socket':fake}):
+                exec(module.NETWORK_PREFERENCE,{})
+            resolved=fake.getaddrinfo('fixture',443)
+            self.assertCountEqual(resolved,answers)
+            self.assertEqual(resolved[0][0],2 if enabled=='1' else 23)
     def test_repairs_missing_stale_and_damaged_environments_then_reuses_healthy_one(self):
         module = bootstrap()
         with tempfile.TemporaryDirectory() as folder:

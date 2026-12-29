@@ -30,6 +30,15 @@ if os.name == 'nt':
         raise OSError('WMI query unavailable in this Flow runtime')
     platform._wmi_query = _flow_unavailable_wmi
 '''
+NETWORK_PREFERENCE = '''# Address order only, inside the isolated Flow Python runtime.
+import os
+if os.environ.get('FLOW_IPV4_FIRST') == '1':
+    import socket
+    _flow_original_resolver = socket.getaddrinfo
+    def _flow_resolve(*args, **kwargs):
+        return sorted(_flow_original_resolver(*args, **kwargs), key=lambda item: item[0] != socket.AF_INET)
+    socket.getaddrinfo = _flow_resolve
+'''
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -161,6 +170,10 @@ def prepare_runtime(home):
     if not ready:
         print('Creating isolated Flow Python runtime...', flush=True)
         venv.create(root, with_pip=False)
+    site = root / ('Lib/site-packages' if os.name == 'nt' else 'lib/python%d.%d/site-packages' % sys.version_info[:2])
+    site.mkdir(parents=True, exist_ok=True)
+    (site / 'flow_network_preference.py').write_text(NETWORK_PREFERENCE, encoding='utf-8')
+    (site / 'flow_network_preference.pth').write_text('import flow_network_preference\n', encoding='utf-8')
     prepare_windows_platform(root, python)
     if ready:
         try:
@@ -186,7 +199,7 @@ def install(origin, key):
     home = Path(os.environ.get('FLOW_LOCAL_HOME') or Path.home() / '.nileframe-flow').resolve()
     temporary = home / 'temp'
     temporary.mkdir(parents=True, exist_ok=True)
-    os.environ.update(TEMP=str(temporary), TMP=str(temporary), PIP_CACHE_DIR=str(home / 'pip'))
+    os.environ.update(TEMP=str(temporary), TMP=str(temporary), PIP_CACHE_DIR=str(home / 'pip'), FLOW_IPV4_FIRST='1')
     tempfile.tempdir = str(temporary)
     python = prepare_runtime(home)
     print('Checking FFmpeg, Chrome and Flow access...', flush=True)
@@ -211,5 +224,11 @@ if __name__ == '__main__':
             install(sys.argv[1], sys.argv[2])
     except urllib.error.HTTPError as error:
         raise SystemExit('Flow returned HTTP %s. Check Local hosted and generate a fresh command.' % error.code)
+    except urllib.error.URLError:
+        raise SystemExit('Local hosted could not connect to Flow. Check the network/VPN connection and generate a fresh command.')
     except subprocess.TimeoutExpired:
         raise SystemExit('Flow setup timed out. Check the last setup step and generate a fresh command to retry; cached downloads are kept.')
+    except Exception as error:
+        # The downloader installs a GUI crash hook. A foreground worker must
+        # stop visibly in its console instead of waiting on a hidden dialog.
+        raise SystemExit('Local hosted stopped during setup (%s). Check the last setup step above.' % type(error).__name__)

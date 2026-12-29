@@ -125,6 +125,10 @@ test('finite release-cohort repair is snapshot-fenced in disposable PostgreSQL',
   await sql.unsafe(await readFile(new URL('../migrations/0037_release_cohort_repair.sql',import.meta.url),'utf8')).simple();
   assert.equal(await db.prepare("SELECT attempts FROM metadata_tasks WHERE id='legacy'").first('attempts'),2);
   await assert.rejects(db.prepare("UPDATE metadata_tasks SET provider_scope='release-cohort',status='queued' WHERE id='legacy'").run(),/scope_state_check/);
+  // Keep the migration-37 upgrade assertions above, then exercise today's API
+  // against today's schema rather than stopping the fixture before mappings.
+  for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')&&name>'0037_release_cohort_repair.sql').sort())
+    await sql.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
   const job=async(id:string)=>(await db.prepare('SELECT * FROM jobs WHERE id=?').bind(id).first<{metadata:string;metadata_version:number;cohort_repair_audit:string|null;media_id:string;asset_id:string}>())!;
   const claim=async()=>{const response=await call('/metadata/claim');assert.equal(response.status,200,await response.clone().text());return (await response.json()).task;};
   const result=(task:{id:string;claimToken:string},values:unknown[]=[],errors:unknown[]=[],currentEnv=env)=>call('/metadata/'+task.id+'/result',{claimToken:task.claimToken,candidates:values,errors},'release-cohort',currentEnv);

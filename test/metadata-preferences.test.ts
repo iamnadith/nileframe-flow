@@ -19,9 +19,16 @@ test('metadata collection defaults to automatic verified sync and preserves exac
  const env={DB:db,ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test'} as Env;
  await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.example.test','fixture','Fixture','',0)").run();
  await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Fixture','https://panel.example.test',?,'admin')").bind(crypto.randomUUID()).run();
+ const mappingId=crypto.randomUUID();
+ const definition={name:'Preferences fixture',panelId:'panel',system:'jav',providers:['jav321'],mappings:[{source:'title',target:'title'}],groupCatalogRevision:null};
+ await db.prepare('INSERT INTO metadata_mapping_profiles(id,panel_id,name,definition,created_at,updated_at) VALUES(?,?,?,?::jsonb,0,0)').bind(mappingId,'panel',definition.name,JSON.stringify(definition)).run();
+ t.mock.method(globalThis,'fetch',async(input:RequestInfo|URL)=>{
+  assert.equal(String(input),'https://panel.example.test/api/v1/integrations/capabilities');
+  return Response.json({metadataFields:['title']});
+ });
  const api=new Hono<ContextEnv>();api.route('/',metadataPreferenceRoutes);
  const call=(method='GET',body?:unknown)=>api.request(env.PUBLIC_ORIGIN+'/metadata/preferences',{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined},env);
- const input=(slug:string)=>({sourceUrl:'https://jable.tv/videos/'+slug+'/',title:'Fixture',referenceCode:'SAMPLE-001',panelId:'panel',quality:'highest' as const});
+ const input=(slug:string)=>({sourceUrl:'https://jable.tv/videos/'+slug+'/',title:'Fixture',referenceCode:'SAMPLE-001',panelId:'panel',metadataMappingId:mappingId,quality:'highest' as const});
  const tasks=(id:string)=>db.prepare('SELECT * FROM metadata_tasks WHERE job_id=?').bind(id).first<Record<string,unknown>>();
  await t.test('new transfers queue automatically and an explicit opt-out stops future collection',async()=>{
   assert.deepEqual(await (await call()).json(),{autoFetchNew:true});
@@ -83,7 +90,11 @@ test('metadata collection defaults to automatic verified sync and preserves exac
    existing.push({id:job.id,status});
   }
   await migration.unsafe('ALTER TABLE metadata_tasks DROP COLUMN auto_checked_at').simple(); // Simulate the pre-upgrade schema.
+  const currentReset=(await migration`SELECT pg_get_functiondef('flow_reset_workspace(text,text,text)'::regprocedure) AS definition`)[0].definition as string;
   const script=await readFile(new URL('../migrations/0031_automatic_metadata.sql',import.meta.url),'utf8');await migration.unsafe(script).simple();
+  // The historical migration also replaces reset(). Restore the current
+  // definition so this upgrade fixture cannot downgrade the later reset test.
+  await migration.unsafe(currentReset).simple();
   assert.deepEqual(await (await call()).json(),{autoFetchNew:true});assert.equal((await tasks(missing.id))?.status,'queued');
   for(const job of existing){
    const task=await tasks(job.id);assert.equal(task?.status,job.status==='not_requested'?'queued':job.status);assert.equal(task?.attempts,2);
