@@ -4,6 +4,7 @@ import { ArrowDownToLine, Database, GitFork as Github, Link2, LoaderCircle, Play
 import { ApiError, api, type Job, type Panel, type Watcher, useResource } from '@/lib/api';
 import { toast } from 'sonner';
 import { uploadFile } from '@/lib/upload';
+import {waitForSourcePage} from '@/lib/source-page-poll';
 import Link from 'next/link';
 import {MetadataMappingSelect,WatcherMetadataMapping} from './metadata-mappings';
 import {CategorySelect} from './category-select';
@@ -102,13 +103,7 @@ export function WatchersView({watchers,panels,onChange}:{watchers:Watcher[];pane
     try{
       let page=await api<{page:{id:string;provider:string;category:string;status:'queued'|'running'|'ready'|'failed';categories?:{id:string;name:string;url:string}[];error:string|null}}>(
         '/browse/categories',{provider,refresh:false},'POST',controller.signal).then(result=>result.page);
-      if(page.provider!==provider||page.category!=='__categories__')throw new Error('The category response did not match this source.');
-      for(let attempt=0;attempt<80&&active()&&(page.status==='queued'||page.status==='running');attempt++){
-        await new Promise(resolve=>setTimeout(resolve,1500));
-        if(!active())return;
-        page=(await api<{page:typeof page}>('/browse/pages/'+encodeURIComponent(page.id),undefined,'GET',controller.signal)).page;
-        if(page.provider!==provider||page.category!=='__categories__')throw new Error('The category response did not match this source.');
-      }
+      page=await waitForSourcePage(page,controller.signal,candidate=>{if(candidate.provider!==provider||candidate.category!=='__categories__')throw new Error('The category response did not match this source.');});
       if(!active())return;
       if(page.status!=='ready'||!page.categories?.length)throw new Error(page.error||'No categories were returned. Retry the category lookup.');
       setDynamicCategories(previous=>({...previous,[provider]:page.categories??[]}));

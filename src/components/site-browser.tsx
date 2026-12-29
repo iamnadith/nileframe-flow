@@ -7,6 +7,7 @@ import {ArrowDownToLine,ArrowLeft,ArrowRight,ArrowUpRight,CheckCheck,ChevronDown
 import {toast} from 'sonner';
 import {api,useResource,type Job,type Panel} from '@/lib/api';
 import {sourceCatalog} from '@/lib/source-catalog';
+import {waitForSourcePage} from '@/lib/source-page-poll';
 import {mappingCoversSite} from '@/lib/metadata-platforms';
 import {configurationPresetId} from '@/lib/transfer-configuration';
 import {cn} from '@/lib/utils';
@@ -249,14 +250,7 @@ export function SiteBrowser({configuration,panels,onQueued,onWorkers}:{configura
     try{
       const result=await api<{page:SourcePage}>('/browse/categories',{provider,refresh},'POST',activeController.signal);
       let page=result.page;
-      if(page.provider!==provider||page.category!=='__categories__')throw new Error('The category response did not match the selected site.');
-      for(let attempt=0;attempt<80&&active()&&(page.status==='queued'||page.status==='running');attempt++){
-        setCategoryStates(previous=>({...previous,[provider]:{status:'loading'}}));
-        await new Promise(resolve=>setTimeout(resolve,1500));
-        if(!active())return;
-        page=(await api<{page:SourcePage}>('/browse/pages/'+encodeURIComponent(page.id),undefined,'GET',activeController.signal)).page;
-        if(page.provider!==provider||page.category!=='__categories__')throw new Error('The category response did not match the selected site.');
-      }
+      page=await waitForSourcePage(page,activeController.signal,candidate=>{if(candidate.provider!==provider||candidate.category!=='__categories__')throw new Error('The category response did not match the selected site.');});
       if(!active())return;
       if(page.status!=='ready'||!page.categories?.length)throw new Error(page.error||'The site did not return categories. Retry the category list.');
       setDynamicCategories(previous=>({...previous,[provider]:page.categories??[]}));
@@ -274,14 +268,7 @@ export function SiteBrowser({configuration,panels,onQueued,onWorkers}:{configura
     try{
       let page=(await api<{page:SourcePage}>('/browse/quality',{pageId:value.pageId,videoId:value.videoId},'POST',activeController.signal)).page;
       const valid=(candidate:SourcePage)=>candidate.provider===value.provider&&candidate.category==='__quality__'&&candidate.items.length===1&&candidate.items[0].id===value.videoId&&candidate.items[0].url===value.url;
-      if(!valid(page))throw new Error('The quality response did not match the selected video.');
-      for(let attempt=0;attempt<80&&active()&&(page.status==='queued'||page.status==='running');attempt++){
-        setQualityCache(previous=>({...previous,[key]:{taskId:page.id,status:page.status as 'queued'|'running',options:[]}}));
-        await new Promise(resolve=>setTimeout(resolve,1500));
-        if(!active())return;
-        page=(await api<{page:SourcePage}>('/browse/pages/'+encodeURIComponent(page.id),undefined,'GET',activeController.signal)).page;
-        if(!valid(page))throw new Error('The quality response did not match the selected video.');
-      }
+      page=await waitForSourcePage(page,activeController.signal,candidate=>{if(!valid(candidate))throw new Error('The quality response did not match the selected video.');},pending=>setQualityCache(previous=>({...previous,[key]:{taskId:pending.id,status:pending.status as 'queued'|'running',options:[]}})));
       if(!active())return;
       if(page.status!=='ready')throw new Error(page.error||'The source quality check failed. Retry it.');
       const result=page.items[0].quality;
@@ -300,14 +287,7 @@ export function SiteBrowser({configuration,panels,onQueued,onWorkers}:{configura
     try{
       let page=(await api<{page:SourcePage}>('/browse/details',{pageId:value.pageId,videoId:value.videoId,refresh},'POST',request.signal)).page;
       const valid=(candidate:SourcePage)=>candidate.provider===value.provider&&candidate.category==='__details__'&&candidate.items.length===1&&candidate.items[0].id===value.videoId&&candidate.items[0].url===value.url;
-      if(!valid(page))throw new Error('The details did not match the selected source video.');
-      for(let attempt=0;attempt<80&&active()&&(page.status==='queued'||page.status==='running');attempt++){
-        setDetailsCache(previous=>({...previous,[key]:{...previous[key],status:page.status as 'queued'|'running'}}));
-        await new Promise(resolve=>setTimeout(resolve,1500));
-        if(!active())return;
-        page=(await api<{page:SourcePage}>('/browse/pages/'+encodeURIComponent(page.id),undefined,'GET',request.signal)).page;
-        if(!valid(page))throw new Error('The details did not match the selected source video.');
-      }
+      page=await waitForSourcePage(page,request.signal,candidate=>{if(!valid(candidate))throw new Error('The details did not match the selected source video.');},pending=>setDetailsCache(previous=>({...previous,[key]:{...previous[key],status:pending.status as 'queued'|'running'}})));
       if(!active())return;
       if(page.status!=='ready')throw new Error(page.error||'The source details could not be loaded. Retry this video.');
       const video=page.items[0];

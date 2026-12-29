@@ -146,8 +146,8 @@ browseRoutes.post('/browse/categories',async c=>{
     VALUES(?,?,?,'__categories__','',1,0,?,?) ON CONFLICT(cache_key) DO UPDATE SET status='queued',claim_hash=NULL,account_id=NULL,
     lease_until=NULL,attempts=0,error=NULL,updated_at=excluded.updated_at
     WHERE source_pages.status<>'queued' AND (source_pages.status<>'running' OR coalesce(source_pages.lease_until,0)<=?)
-    AND (source_pages.status<>'ready' OR coalesce(source_pages.fetched_at,0)<=?)`)
-    .bind(crypto.randomUUID(),cacheKey,value.provider,now(),now(),now(),now()-86400).run();
+    AND (?=1 OR source_pages.status<>'ready' OR coalesce(source_pages.fetched_at,0)<=?)`)
+    .bind(crypto.randomUUID(),cacheKey,value.provider,now(),now(),now(),Number(value.refresh),now()-86400).run();
   const row=await c.env.DB.prepare('SELECT * FROM source_pages WHERE cache_key=?').bind(cacheKey).first<Page>();
   return c.json({page:pageResponse(row!)});
 });

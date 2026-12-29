@@ -119,3 +119,29 @@ The final complete TypeScript run passes all532 tests across57 test files, with 
 The browser-side status reader also stopped permanently on a single transient network failure. A bounded recovery now retries only a fast interrupted GET of /browse/pages/:id once, using the same cancellation/timeout signal. It never repeats POST submissions, dispatches, transfer writes, HTTP errors, unrelated reads or slow timeouts. Four regression tests pass, covering recovery, retry bounds, cancellation during backoff and HTTP failures. TypeScript, scoped lint and a fresh production build pass after this change (`.runtime/browse-poll-production-build.log`).
 
 The hosted follow-up confirms Huangguo100 ready through GitHub run52424026429. SupJav in52423570228 returned a challenge after a single unattended manual-session cancellation; the previous mirror replay is fixed. The release update caused a graceful source-version handoff between these runs, rather than two admitted browsing workers. Guarded cleanup again restored Local hosted only. Hanime1 exposed an additional fallback initialization defect: obtaining headers reopened the already-blocked native HTTP session before rendering. The rendered adapter now avoids creating that second session; primary native HTTP behavior and parsing remain intact. All392 Python tests pass, including a regression where session initialization itself raises the challenge error. Hosted verification of that final correction remains pending.
+
+
+## Registered local worker and complete hosted catalog matrix - 2026-12-29
+
+The final Hanime1 GitHub retest52424836836 reached a real manual verification, proving the blocked-session initialization defect is repaired. Cancelling its unattended test returned an explicit access-challenge result without replaying mirrors. Each guarded hosted audit restored Local hosted only; all test GitHub runs completed and no GitHub browsing reservation remained when the local console connected.
+
+A fresh visible Local hosted console registered through the live HTTPS pairing flow using the actual E: isolated runtime. The live browsing state reports Running and a recent heartbeat. All ten refreshed listings were claimed by that exact new local account/run, rather than accepted from cached ready rows. Results:
+
+| Source | Registered local worker | GitHub worker audit |
+| --- | --- | --- |
+| HQPorner |45 videos ready|Explicit source block; no checkbox offered|
+| JOSPorn |26 videos ready|HTTP503|
+| JoysPorn |18 videos ready|Human verification required|
+| RexPorn |24 videos ready|Human verification required|
+| FullPorn |24 videos ready|24 videos ready|
+| JableTV |24 videos ready|24 videos ready|
+| MissAV |12 videos ready|12 videos ready|
+| SupJav |Real checkbox displayed; expired awaiting human input|Human verification required|
+| Hanime1 |59 videos ready|Human verification required after corrected fallback|
+| Huangguo |100 videos ready|100 videos ready|
+
+The exact reported JoysPorn request bbd28c05-a7da-440b-8a60-9382c3c28481 is now ready with18 videos from the new local worker. HQPorner and JOSPorn returned45 and26 through live claim/result HTTPS respectively. The SupJav frame was visually inspected to contain its actual Cloudflare checkbox. The user was offered that live interaction; no assistant click or CAPTCHA solution was attempted. The unattended session expired naturally and the worker continued to Hanime1/Huangguo. No successful real third-party manual clearance is claimed. The visible local console stays connected for the user; the original Local hosted only setting is preserved.
+
+The final UI audit found two additional defects. Explicit category refresh ignored the refresh flag while a ready cache was fresh; it now refreshes without stealing an active claim, covered by the48-case API/read regression run. Category/quality/detail interfaces also stopped after120 seconds although manual verification permits300 seconds. They now share cancellable read polling that waits for the worker's terminal result, preserves identity checks and never replays submissions. A fake-clock regression stays pending beyond five minutes, then accepts completion; cancellation and response-identity rejection also pass. The complete536-test run after the category fix passed; three new polling regressions pass separately, and the final combined run follows its actual result. TypeScript, scoped lint and the final production build pass (`.runtime/final-human-wait-build.log`).
+
+External hosted access remains an open gate: four GitHub source listings succeeded and six returned genuine challenges, a terminal block or HTTP503. Local source-stream startup passed for the five requested sites as recorded above; no new full hosted file/upload/registration receipt or recovery of the pre-existing exhausted transfers is claimed. The broad historical delivery goal is not complete.

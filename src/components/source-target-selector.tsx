@@ -1,6 +1,7 @@
 'use client';
 import {useEffect,useRef,useState} from 'react';
 import {api} from '@/lib/api';
+import {waitForSourcePage} from '@/lib/source-page-poll';
 import {sourceCatalog,type SourceTarget} from '@/lib/source-catalog';
 import {MetadataMappingSelect} from './metadata-mappings';
 import {Button} from './ui/button';
@@ -28,12 +29,7 @@ function WatcherCategories({selection,update,onWorkers,context}:{context:'watche
     request.current?.abort();const controller=new AbortController();request.current=controller;setLoading(true);setError('');
     try{
       let page=(await api<{page:CategoryPage}>('/browse/categories',{provider:site.id,refresh},'POST',controller.signal)).page;
-      for(let attempt=0;attempt<80;attempt++){
-        if(page.provider!==site.id||page.category!=='__categories__')throw new Error('The category response did not match this platform.');
-        if(page.status!=='queued'&&page.status!=='running')break;
-        await new Promise<void>((resolve,reject)=>{const timer=setTimeout(resolve,1500);controller.signal.addEventListener('abort',()=>{clearTimeout(timer);reject(new Error('Cancelled'));},{once:true});});
-        page=(await api<{page:CategoryPage}>('/browse/pages/'+encodeURIComponent(page.id),undefined,'GET',controller.signal)).page;
-      }
+      page=await waitForSourcePage(page,controller.signal,candidate=>{if(candidate.provider!==site.id||candidate.category!=='__categories__')throw new Error('The category response did not match this platform.');});
       if(page.provider!==site.id||page.category!=='__categories__'||page.status!=='ready'||!page.categories?.length)throw new Error(page.error??'Categories are not ready. Retry after the worker finishes.');
       if(!controller.signal.aborted)setDynamic(page.categories);
     }catch(error){if(!controller.signal.aborted)setError((error as Error).message);}finally{if(!controller.signal.aborted)setLoading(false);}

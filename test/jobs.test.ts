@@ -659,6 +659,15 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/worker/browse/'+categories.id+'/result',{claimToken:categoryTask.claimToken,items:[],categories:[
       {id:'category:sample',name:'Sample category',url:'https://joysporn.com/cat/sample/'},
     ],hasNext:false,nextOffset:null},browseToken),200);
+    assert.equal((await expect(await call('/browse/categories',{provider:'JoysPorn'}),200)).page.status,'ready');
+    const refreshedCategories=(await expect(await call('/browse/categories',{provider:'JoysPorn',refresh:true}),200)).page;
+    assert.equal(refreshedCategories.id,categories.id);assert.equal(refreshedCategories.status,'queued');
+    const refreshedCategoryTask=(await expect(await call('/worker/browse/claim',{},browseToken),200)).task;
+    assert.equal(refreshedCategoryTask.id,categories.id);
+    assert.equal((await expect(await call('/browse/categories',{provider:'JoysPorn',refresh:true}),200)).page.status,'running');
+    await expect(await call('/worker/browse/'+categories.id+'/result',{claimToken:refreshedCategoryTask.claimToken,items:[],categories:[
+      {id:'category:sample',name:'Sample category',url:'https://joysporn.com/cat/sample/'},
+    ],hasNext:false,nextOffset:null},browseToken),200);
     const categoryPage=(await expect(await call('/browse/pages',{provider:'JoysPorn',category:'category:sample',page:1,offset:0,query:''}),200)).page;
     const categoryWatcher=await expect(await call('/watchers',{name:'Joys sample category',provider:'JoysPorn',category:'category:sample',panelId:'panel',metadataMappingId,intervalMinutes:360}),201);
     assert.equal(categoryWatcher.enabled,false);
