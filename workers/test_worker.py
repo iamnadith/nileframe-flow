@@ -2760,6 +2760,17 @@ class HostedSourceParityRegression(unittest.TestCase):
         self.assertEqual(session.headers,{'User-Agent':'Original session'})
         rendered.assert_called_once()
 
+    def test_challenged_native_session_initialization_does_not_block_browser_fallback(self):
+        from uav_downloader.sites.hanime1 import Hanime1Browser
+        from uav_downloader.sites.base import MirrorsBlockedError
+        def fetching(cls,url):
+            if cls is Hanime1Browser:return cls._get_scraper()
+            return [{'title':cls._get_scraper().get(url).text}]
+        response=type('Rendered',(),{'text':'Verified native document'})()
+        with patch.object(Hanime1Browser,'fetch_page',classmethod(fetching)),patch.object(Hanime1Browser,'_get_scraper',side_effect=MirrorsBlockedError('fixture')) as native,patch.object(runner,'custom_playwright_available',return_value=True),patch.object(runner._VERIFICATION,'worker',object(),create=True),patch.object(runner,'_native_verified_response',return_value=response) as rendered:
+            self.assertEqual(runner._native_listing('Hanime1',Hanime1Browser,'https://hanime1.me/'),[{'title':'Verified native document'}])
+            native.assert_called_once();rendered.assert_called_once()
+
     def test_native_mirror_retries_cannot_swallow_browser_cancel_or_credential_failure(self):
         from unittest.mock import MagicMock
         from uav_downloader.sites.supjav import SupJavBrowser

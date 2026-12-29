@@ -4269,10 +4269,10 @@ def _native_listing(provider,browser,url,*,cancel_check=None,deadline=None):
         adapted=type('Verified'+browser.__name__,(browser,),attributes)
         try:return adapted.fetch_page(url,cancel_check=cancel_check,deadline=deadline)
         except BrowserFetchFailed as failure:raise failure.error from None
-    original=browser._get_scraper()
     class VerifiedSession:
-        headers=dict(original.headers)
-        def __getattr__(self,name):return getattr(original,name)
+        # The native session constructor can itself be the challenged request.
+        # Rendered reads need no second HTTP session or copied credentials.
+        headers={}
         def get(self,address,**_kwargs):
             return rendered(address)
     session=VerifiedSession()
