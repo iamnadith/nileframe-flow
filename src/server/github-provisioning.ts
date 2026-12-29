@@ -56,6 +56,7 @@ jobs:
       FLOW_MAX_SECONDS: '21000'
       FLOW_WORKER_PURPOSE: \${{ inputs.purpose || 'transfer' }}
       FLOW_BROWSE_IDLE_SECONDS: '3600'
+      FLOW_BROWSER_VIRTUAL_DISPLAY: '1'
       PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,10 +83,14 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check 'playwright==1.66.1'
           python -m playwright install --with-deps chrome
+          if ! command -v xvfb-run >/dev/null || ! command -v xauth >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xvfb xauth
+          fi
           echo 'FLOW_CUSTOM_PLAYWRIGHT_ENABLED=1' >> "$GITHUB_ENV"
       - name: Run finite worker
         if: steps.probe.outputs.has_work == 'true'
-        run: python ${workerScriptPath} > /dev/null
+        run: xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" python ${workerScriptPath} > /dev/null
 `;
 }
 // Include the actual workflow scheduling protocol, not only the Python worker.

@@ -2916,6 +2916,7 @@ class HostedSourceParityRegression(unittest.TestCase):
             self.assertTrue(runner._manual_source_verification(page,'RexPorn','h1'))
         page.mouse.move.assert_called_once_with(12,20)
         page.mouse.click.assert_called_once_with(12,34)
+        self.assertEqual(page.bring_to_front.call_count,2)
         page.goto.assert_not_called();page.reload.assert_not_called()
         self.assertEqual(calls[-1],('/verification/fixture/close',{'completed':True}))
 
@@ -2929,6 +2930,7 @@ class HostedSourceParityRegression(unittest.TestCase):
         with patch.object(runner._VERIFICATION,'worker',worker,create=True):
             self.assertFalse(runner._manual_source_verification(page,'JoysPorn','h1'))
         page.mouse.click.assert_not_called()
+        page.bring_to_front.assert_not_called()
         self.assertEqual(worker.api.call_args.args,('/verification/fixture/close',{'completed':False}))
 
     def test_hq_browser_state_survives_idle_close_without_being_given_to_other_sites(self):
@@ -3091,6 +3093,23 @@ class HostedSourceParityRegression(unittest.TestCase):
                     if owned:runner._stop_source_driver(owned)
                     process.wait(timeout=5)
                 except (ProcessLookupError,subprocess.TimeoutExpired):pass
+
+    def test_remote_headed_browser_requires_private_display_and_local_windows_stays_hidden(self):
+        with TemporaryDirectory() as root:
+            authority=Path(root)/'authority';authority.write_bytes(b'fixture')
+            environment={'FLOW_BROWSER_VIRTUAL_DISPLAY':'1','DISPLAY':':99','XAUTHORITY':str(authority)}
+            with patch.dict(runner.os.environ,environment),patch.object(runner.sys,'platform','win32'):
+                self.assertTrue(runner._source_browser_launch_options(1000)['headless'])
+            with patch.dict(runner.os.environ,environment),patch.object(runner.sys,'platform','linux'):
+                self.assertFalse(runner._source_browser_launch_options(1000)['headless'])
+                runner.os.environ['DISPLAY']=''
+                with self.assertRaises(ValueError):runner._source_browser_launch_options(1000)
+                runner.os.environ['DISPLAY']='remote.example:99'
+                with self.assertRaises(ValueError):runner._source_browser_launch_options(1000)
+                runner.os.environ['DISPLAY']=':99';runner.os.environ['XAUTHORITY']=str(authority)+'-missing'
+                with self.assertRaises(ValueError):runner._source_browser_launch_options(1000)
+            with patch.dict(runner.os.environ,{'FLOW_BROWSER_VIRTUAL_DISPLAY':'0'}),patch.object(runner.sys,'platform','linux'):
+                self.assertTrue(runner._source_browser_launch_options(1000)['headless'])
 
     def test_browser_session_is_reused_and_resets_on_site_switch_and_idle(self):
         import types,sys

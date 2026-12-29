@@ -2692,9 +2692,11 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
                 current=int(result.get('frameVersion',0))
                 if current-2<=version<=current:
                     if action.get('kind') in {'click','move'} and 0<=action.get('x',-1)<viewport['width'] and 0<=action.get('y',-1)<viewport['height']:
+                        page.bring_to_front()
                         if action['kind']=='move':page.mouse.move(action['x'],action['y'])
                         else:page.mouse.click(action['x'],action['y'])
                     elif action.get('kind')=='key' and action.get('key') in {'Tab','Enter','Space','Escape'}:
+                        page.bring_to_front()
                         page.keyboard.press(action['key'])
                 ack=number
             page.wait_for_timeout(250 if poll_inputs and viewed else 1500)
@@ -2763,6 +2765,18 @@ def close_source_browser(*, idle_only=False):
         except Exception:pass
 
 
+def _source_browser_launch_options(timeout):
+    virtual=sys.platform.startswith('linux') and os.environ.get('FLOW_BROWSER_VIRTUAL_DISPLAY')=='1'
+    if virtual:
+        display=os.environ.get('DISPLAY','')
+        authority=os.environ.get('XAUTHORITY','')
+        if not re.fullmatch(r':[0-9]+(?:\.[0-9]+)?',display) or not authority or not Path(authority).is_file():
+            raise ValueError('Private source browser display is unavailable')
+    # Windows/local sessions stay headless. Headed mode is restricted to the
+    # explicitly configured, authenticated virtual display on remote Linux.
+    return {'headless':not virtual,'channel':'chrome','timeout':timeout,'args':['--disk-cache-size=4194304']}
+
+
 @contextmanager
 def _source_browser(provider,timeout):
     # One ordinary browser/tab per worker thread, retained between source calls.
@@ -2774,7 +2788,9 @@ def _source_browser(provider,timeout):
     if state is None:
         manager=sync_playwright();playwright=manager.__enter__()
         try:
-            browser=playwright.chromium.launch(headless=True,channel='chrome',timeout=timeout,args=['--disk-cache-size=4194304'])
+            options=_source_browser_launch_options(timeout)
+            browser=playwright.chromium.launch(**options)
+            print('Flow source browser provider='+provider+' mode='+('headless' if options['headless'] else 'private-virtual-display'),file=sys.stderr,flush=True)
             profile=getattr(_SOURCE_BROWSER,'profiles',{}).get(provider)
             options={'storage_state':profile[1]} if profile and time.monotonic()-profile[0]<300 else {}
             context=browser.new_context(accept_downloads=False,**options);page=context.new_page()
@@ -4050,6 +4066,7 @@ def custom_download_failure(error):
     known = {
         'Provider default download is not enabled on this runner': 'source_browser_missing',
         'The standard Playwright browser runtime is not installed': 'source_browser_missing',
+        'Private source browser display is unavailable': 'source_browser_missing',
         'The standard curl media runtime is not installed': 'source_browser_missing',
         'Provider detail page was not available': 'source_page_unavailable',
         'Provider access challenge; automatic download is disabled': 'source_access_challenge',
