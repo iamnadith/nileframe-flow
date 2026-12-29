@@ -1,5 +1,4 @@
-import {execFile,spawn} from 'node:child_process';
-import {promisify} from 'node:util';
+import {spawn,type ChildProcess} from 'node:child_process';
 import {resolve,isAbsolute} from 'node:path';
 import {createHash} from 'node:crypto';
 import {Hono} from 'hono';
@@ -21,11 +20,30 @@ function python(){
   const binary=process.env.FLOW_SERVER_PYTHON;
   return binary&&isAbsolute(binary)&&!process.env.VERCEL?binary:null;
 }
-function childEnvironment(){
+export function serverWorkerInvocation(binary:string,check=false,platform:NodeJS.Platform=process.platform,virtual=process.env.FLOW_BROWSER_VIRTUAL_DISPLAY==='1'){
+  const args=['-I',script,checksum,...(check?['--check']:[])];
+  const privateDisplay=platform==='linux'&&virtual;
+  return {command:privateDisplay?'/usr/bin/xvfb-run':binary,args:privateDisplay?['-a','-s','-screen 0 1920x1080x24 -nolisten tcp',binary,...args]:args,privateDisplay};
+}
+function childEnvironment(privateDisplay=false){
   const result:NodeJS.ProcessEnv={NODE_ENV:process.env.NODE_ENV,PYTHONUTF8:'1',PYTHONDONTWRITEBYTECODE:'1'};
   for(const name of ['PATH','HOME','TEMP','TMP','TMPDIR','SystemRoot','USERPROFILE','LOCALAPPDATA','PROGRAMFILES','PROGRAMFILES(X86)','LANG','SSL_CERT_FILE'])
     if(process.env[name])result[name]=process.env[name];
+  if(privateDisplay)result.FLOW_BROWSER_VIRTUAL_DISPLAY='1';
   return result;
+}
+function stopProcess(child:ChildProcess,privateDisplay:boolean){
+  if(child.exitCode!==null||child.signalCode!==null)return;
+  if(privateDisplay&&child.pid){try{process.kill(-child.pid,'SIGTERM');return;}catch{}}
+  child.kill();
+}
+export async function checkServerRuntime(invocation:ReturnType<typeof serverWorkerInvocation>,timeout=30000){
+  await new Promise<void>((resolve,reject)=>{
+    const child=spawn(invocation.command,invocation.args,{env:childEnvironment(invocation.privateDisplay),stdio:'ignore',windowsHide:true,detached:invocation.privateDisplay});
+    const timer=setTimeout(()=>{stopProcess(child,invocation.privateDisplay);reject(new Error('Server runtime check timed out'));},timeout);
+    child.once('error',error=>{clearTimeout(timer);reject(error);});
+    child.once('close',code=>{clearTimeout(timer);if(code===0)resolve();else reject(new Error('Server runtime check failed'));});
+  });
 }
 export const serverWorkerRoutes=new Hono<ContextEnv>();
 serverWorkerRoutes.get('/',async c=>{
@@ -40,8 +58,11 @@ serverWorkerRoutes.post('/',async c=>{
   if(mode==='server'){
     const binary=python();
     if(!binary)throw new HTTPException(409,{message:'Deploy Flow with the server worker runtime first.'});
-    try{await promisify(execFile)(binary,['-I',script,checksum,'--check'],{env:childEnvironment(),timeout:30000,windowsHide:true});}
-    catch{throw new HTTPException(409,{message:'Server check failed. Verify Python 3.12, worker dependencies, Chrome and FFmpeg before enabling.'});}
+    const invocation=serverWorkerInvocation(binary,true);
+    try{await checkServerRuntime(invocation);}
+    catch{
+      throw new HTTPException(409,{message:'Server check failed. Verify Python 3.12, worker dependencies, Chrome and FFmpeg before enabling.'});
+    }
   }
   await c.env.DB.batch([c.env.DB.prepare(`INSERT INTO accounts(id,login,token,enabled,max_workers,state,updated_at)
     VALUES(?,'This server','',?,?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,
@@ -68,20 +89,26 @@ async function launch(env:Env,key:string,purpose:'browse'|'transfer',limit:numbe
       AND (SELECT count(*) FROM worker_credentials WHERE account_id=a.id AND purpose=? AND expires_at>?)<?
       RETURNING hash`).bind(hash,now()+90,run,purpose,id,key,now()+5,purpose,now(),limit).first();
   if(!inserted)return null;
-  const child=spawn(binary,['-I',script,checksum],{env:childEnvironment(),stdio:['pipe','ignore','ignore'],windowsHide:true,timeout:21500000});
+  const invocation=serverWorkerInvocation(binary);
+  const child=spawn(invocation.command,invocation.args,{env:childEnvironment(invocation.privateDisplay),stdio:['pipe','ignore','ignore'],windowsHide:true,detached:invocation.privateDisplay});
+  // Node's spawn timeout kills only xvfb-run. Terminate this worker's own
+  // process group so a timed-out wrapper cannot leave Python/Chrome behind.
+  const lifetime=setTimeout(()=>stopProcess(child,invocation.privateDisplay),21500000);
+  lifetime.unref();
   const renew=setInterval(()=>{
     void env.DB.prepare('UPDATE worker_credentials SET expires_at=? WHERE hash=? AND account_id=? AND expires_at>? RETURNING hash')
-      .bind(now()+90,hash,id,now()).first().then(row=>{if(!row)child.kill();}).catch(()=>console.warn('Server worker renewal deferred.'));
+      .bind(now()+90,hash,id,now()).first().then(row=>{if(!row)stopProcess(child,invocation.privateDisplay);}).catch(()=>console.warn('Server worker renewal deferred.'));
   },20000);
   renew.unref();
   child.on('error',()=>console.warn('Server worker startup failed.'));
   child.stdin.on('error',()=>{});
   child.once('close',(code)=>{
+    clearTimeout(lifetime);
     clearInterval(renew);
     void env.DB.batch([
       env.DB.prepare('DELETE FROM worker_credentials WHERE hash=? AND account_id=?').bind(hash,id),
       env.DB.prepare("UPDATE accounts SET last_error=?,checked_at=? WHERE id=? AND enabled=1").bind(
-        code===0?null:'Server worker exited with an error. Check the server runtime and transfer trace.',now(),id),
+        code===0?null:'Server worker exited'+(code===null?'':' (code '+code+')')+'. Check the server runtime and transfer trace.',now(),id),
     ]).catch(()=>console.warn('Server worker lease cleanup deferred.'));
   });
   child.stdin.end(JSON.stringify({origin:env.PUBLIC_ORIGIN,token,purpose,run,

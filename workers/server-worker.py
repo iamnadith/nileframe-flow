@@ -19,7 +19,10 @@ def main():
         if sys.version_info < (3, 12) or not all(shutil.which(tool) for tool in ('ffmpeg', 'ffprobe')):
             raise SystemExit('Runtime incomplete')
         with sync_playwright() as api:
-            browser = api.chromium.launch(channel='chrome', headless=True)
+            spec = importlib.util.spec_from_file_location('flow_worker_check', path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            browser = api.chromium.launch(**module._source_browser_launch_options(10000))
             browser.close()
         return 0
 
