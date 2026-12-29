@@ -2710,11 +2710,18 @@ def _custom_is_challenge(title, html, has_content=False):
             and 'sorry, you have been blocked' in re.sub(r'<[^>]+>',' ',document).casefold()):
         raise ValueError('Provider blocked this worker; no interactive verification is available')
     title = str(title or '').casefold()
+    # Challenge documents can have a localized title and a heading matching
+    # the detail selector. A generic embedded widget on a normal page is
+    # insufficient evidence to stream that page to the verification viewer.
+    if re.search(r"""<form\b[^>]*\bid\s*=\s*["']challenge-form["'][^>]*>""",document,re.I) and re.search(
+            r"""(?:/cdn-cgi/challenge-platform/|\bcf-chl-|<iframe\b[^>]*\bsrc\s*=\s*["']https://challenges\.cloudflare\.com/)""",document,re.I):
+        return True
     if 'just a moment' in title or 'attention required' in title:
         return True
     return not has_content and bool(re.search(r'cf-chl-|challenge-platform|checking your browser', str(html), re.I))
 
 
+_PERSISTENT_SITES = frozenset({'HQPorner','JAVGuru'})
 _SOURCE_BROWSER = threading.local()
 _VERIFICATION = threading.local()
 
@@ -2780,19 +2787,20 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
     rejected=[]
     def observed(message):
         code=_cloudflare_verification_code(getattr(message,'text',''))
-        if code and code.startswith(('300','600')):rejected.append(code)
+        if code and code.startswith(('300','600')):rejected[:]=[code]
     page.on('console',observed)
     try:
         opened=worker.api('/verification/open',{'provider':provider})
         session=opened['id'];poll_inputs=opened.get('inputPolling') is True;next_frame=0
         while time.monotonic()<until:
             try:
-                if rejected:raise ValueError('Cloudflare verification failed (code '+rejected[-1]+').')
                 if worker.stop.is_set() or _custom_cancelled(cancel_check,deadline):raise StopWork()
                 challenge=challenged()
                 if not challenge:
                     if page.locator(selector).count():completed=True;return True
                     page.wait_for_timeout(250);continue
+                # A retryable widget error can be followed by another manual
+                # attempt in the same tab. Keep accepting operator input.
                 viewport=page.viewport_size or {'width':1280,'height':720}
                 if not poll_inputs or time.monotonic()>=next_frame:
                     image=base64.b64encode(page.screenshot(type='jpeg',quality=45,scale='css',timeout=5000)).decode()
@@ -2811,7 +2819,9 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
                         if isinstance(error,RemoteError) and error.status not in {408,500,502,503,504}:raise
                         if attempt==2 or _custom_cancelled(cancel_check,deadline):raise
                         page.wait_for_timeout(500)
-                if not result.get('active'):return False
+                if not result.get('active'):
+                    if rejected:raise ValueError('Cloudflare verification failed (code '+rejected[-1]+').')
+                    return False
                 viewed=result.get('viewedAt',0)
                 if viewed and time.time()-viewed>60:return False
                 for action in result.get('inputs',[]):
@@ -2842,6 +2852,7 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
                 if not _browser_navigation_interrupted(error):raise
                 if worker.stop.is_set() or _custom_cancelled(cancel_check,deadline):raise StopWork()
                 page.wait_for_timeout(250)
+        if rejected:raise ValueError('Cloudflare verification failed (code '+rejected[-1]+').')
         return False
     finally:
         try:page.remove_listener('console',observed)
@@ -2890,14 +2901,15 @@ def close_source_browser(*, idle_only=False):
     # It is never logged, persisted to disk or copied into the HTTP client.
     try:
         try:
-            profile=None if state['provider']=='JAVGuru' else state['context'].storage_state()
+            profile=None if state['provider'] in _PERSISTENT_SITES else state['context'].storage_state()
             if profile is not None and len(json.dumps(profile).encode())<=256000:
                 if not hasattr(_SOURCE_BROWSER,'profiles'):_SOURCE_BROWSER.profiles={}
                 profiles=_SOURCE_BROWSER.profiles
                 if len(profiles)>=16 and state['provider'] not in profiles:profiles.pop(next(iter(profiles)))
                 profiles[state['provider']]=(time.monotonic(),profile)
         except Exception:pass
-        try:(state['context'] if state['provider']=='JAVGuru' else state['browser']).close()
+        if state['provider']=='HQPorner':_SOURCE_BROWSER.hq_closed=time.monotonic()
+        try:(state['context'] if state['provider'] in _PERSISTENT_SITES else state['browser']).close()
         except Exception:pass
         try:state['manager'].__exit__(None,None,None)
         except Exception:pass
@@ -2933,13 +2945,17 @@ def _source_browser(provider,timeout):
         manager=sync_playwright();playwright=manager.__enter__()
         try:
             options=_source_browser_launch_options(timeout)
-            if provider=='JAVGuru':
+            if provider in _PERSISTENT_SITES:
                 # A private Chrome profile survives browser idle shutdown, but
                 # never crosses worker sessions or uses a desktop profile.
-                folder=getattr(_SOURCE_BROWSER,'guru_folder',None)
+                if not hasattr(_SOURCE_BROWSER,'folders'):_SOURCE_BROWSER.folders={}
+                folder=_SOURCE_BROWSER.folders.get(provider)
+                if folder and provider=='HQPorner' and time.monotonic()-getattr(_SOURCE_BROWSER,'hq_closed',0)>=3600:
+                    folder.cleanup()
+                    folder=None
                 if folder is None:
-                    folder=tempfile.TemporaryDirectory(prefix='flow-guru-',ignore_cleanup_errors=True)
-                    _SOURCE_BROWSER.guru_folder=folder
+                    folder=tempfile.TemporaryDirectory(prefix='flow-'+provider.lower()+'-',ignore_cleanup_errors=True)
+                    _SOURCE_BROWSER.folders[provider]=folder
                 context=playwright.chromium.launch_persistent_context(folder.name,accept_downloads=False,**options)
                 browser=context.browser
                 page=context.pages[0] if context.pages else context.new_page()
@@ -3341,7 +3357,8 @@ def _hq_wait_for_document(page,response,address,selector,*,provider='HQPorner',c
             challenge=_custom_is_challenge(_browser_page_read(page,'title',cancel_check=cancel_check,deadline=deadline),html,False)
             if not challenge and not 200<=response.status<300:
                 raise urllib.error.HTTPError(address,response.status,'Provider page request failed',{},None) from None
-            if time.monotonic()-started>=60 or not challenge and time.monotonic()-started>=25:
+            elapsed=time.monotonic()-started
+            if (challenge and provider=='HQPorner' and elapsed>=12) or elapsed>=60 or not challenge and elapsed>=25:
                 if challenge and _manual_source_verification(page,provider,selector,cancel_check=cancel_check,deadline=deadline):return
                 _hq_check_document(BeautifulSoup(html,'html.parser'))
                 raise ValueError('Provider page did not render its source navigation') from None
@@ -5647,10 +5664,9 @@ def main():
 
 def _finish_source_session():
     close_source_browser()
-    folder=getattr(_SOURCE_BROWSER,'guru_folder',None)
-    if folder is not None:
-        _SOURCE_BROWSER.guru_folder=None
-        folder.cleanup()
+    folders=getattr(_SOURCE_BROWSER,'folders',{})
+    _SOURCE_BROWSER.folders={}
+    for folder in folders.values():folder.cleanup()
 
 
 def entrypoint():

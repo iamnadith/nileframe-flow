@@ -123,11 +123,11 @@ test('remote verification is authenticated, isolated, bounded and clears browser
     const server=createServer(async(req,res)=>{
       if(req.url==='/fixture'){
         res.setHeader('Content-Type','text/html');
-        res.end(`<title>Just a moment...</title><script>window.fixtureMoves=[];addEventListener('message',e=>{if(e.data?.type==='move')window.fixtureMoves.push(e.data);if(e.data==='fixture-ready'){document.title='Fixture ready';document.body.innerHTML='<h1>Fixture ready</h1>';}})</script><iframe sandbox="allow-scripts" src="/fixture/control" style="position:absolute;left:0;top:0;width:640px;height:360px;border:0"></iframe>`);return;
+        res.end(`<title>Verification fixture</title><h1>Local verification</h1><form id="challenge-form" class="cf-chl-fixture"><script>window.fixtureMoves=[];addEventListener('message',e=>{if(e.data?.type==='move')window.fixtureMoves.push(e.data);if(e.data==='fixture-ready'){document.title='Fixture ready';document.body.innerHTML='<h1>Fixture ready</h1>';}})</script><iframe sandbox="allow-scripts" src="/fixture/control" style="position:absolute;left:0;top:0;width:640px;height:360px;border:0"></iframe></form>`);return;
       }
       if(req.url==='/fixture/control'){
         res.setHeader('Content-Type','text/html');
-        res.end(`<button style="position:absolute;left:20px;top:20px;width:160px;height:60px" onclick="parent.postMessage('fixture-ready','*')">Finish local test</button><script>addEventListener('mousemove',e=>parent.postMessage({type:'move',x:e.clientX,y:e.clientY},'*'))</script>`);return;
+        res.end(`<input type="checkbox" aria-label="Finish local test" style="position:absolute;left:20px;top:20px;width:80px;height:60px;margin:0" onchange="attempt(this)"><script>let attempts=0;function attempt(box){if(++attempts<3){box.checked=false;document.body.style.background=attempts===1?'#eee':'#ddd';console.log('[Cloudflare Turnstile] Error: 600010.');return;}parent.postMessage('fixture-ready','*')}addEventListener('mousemove',e=>parent.postMessage({type:'move',x:e.clientX,y:e.clientY},'*'))</script>`);return;
       }
       const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(chunk);
       const response=await app.request(env.PUBLIC_ORIGIN+req.url,{method:req.method,headers:req.headers as Record<string,string>,body:chunks.length?Buffer.concat(chunks):undefined},env);
@@ -144,7 +144,7 @@ with sync_playwright() as p:
  try:
   page=b.new_page(viewport={'width':640,'height':360})
   page.goto(config['origin']+'/fixture',wait_until='domcontentloaded',timeout=10000)
-  page.frame_locator('iframe').locator('button').wait_for(state='visible',timeout=10000)
+  page.frame_locator('iframe').locator('input[type=checkbox]').wait_for(state='visible',timeout=10000)
   worker=w.Worker(config['origin'],config['token'],'.runtime',allow_loopback=True,max_seconds=90)
   w._VERIFICATION.worker=worker
   result=w._manual_source_verification(page,'LocalFixture','h1',deadline=time.monotonic()+60)
@@ -165,7 +165,18 @@ with sync_playwright() as p:
       }
       assert.ok(active,'The actual worker must publish a browser frame. '+errors+output);
       await body(await call('/verification/'+active.id+'/input',{kind:'move',frameVersion:active.frame_version,x:25,y:50},undefined,true));
-      await body(await call('/verification/'+active.id+'/input',{kind:'click',frameVersion:active.frame_version,x:60,y:45},undefined,true));
+      for(let attempt=1;attempt<=3;attempt++){
+        const version=active.frame_version;
+        await body(await call('/verification/'+active.id+'/input',{kind:'click',frameVersion:version,x:60,y:45},undefined,true));
+        if(attempt===3)break;
+        for(let wait=0;wait<50&&active.frame_version===version;wait++){
+          await delay(150);
+          const updated=await body(await call('/verification/'+active.id+'?since='+version,undefined,undefined,true));
+          assert.ok(updated.session,'The worker must keep the same verification session after a retryable error');
+          if(updated.session.frame)active=updated.session;
+        }
+        assert.ok(active.frame_version>version);
+      }
       const code=await Promise.race([finished,delay(15000).then(()=>{throw Error('The worker did not resume. Fixture output: '+output+'; fixture errors: '+errors);})]);
       assert.equal(code,0,errors);assert.match(output,/"completed": true/);assert.match(output,/Fixture ready/);assert.match(output,/"observedMove": true/);
       assert.equal(await db.prepare('SELECT frame FROM browser_verifications WHERE id=?').bind(active.id).first('frame'),null);

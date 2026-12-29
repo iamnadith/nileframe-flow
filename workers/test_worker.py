@@ -2702,6 +2702,18 @@ class HQSourceAdapterContract(unittest.TestCase):
         page.goto.assert_not_called();page.reload.assert_not_called();page.click.assert_not_called()
         page.locator.return_value.first.click.assert_not_called()
 
+    def test_hq_offers_manual_session_after_automatic_wait(self):
+        from unittest.mock import MagicMock
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+        page=MagicMock()
+        page.title.return_value='Just a moment...'
+        page.content.return_value='Checking your browser'
+        page.locator.return_value.first.wait_for.side_effect=BrowserTimeout('fixture')
+        with patch.object(runner.time,'monotonic',side_effect=[0,0,12]),patch.object(runner,'_manual_source_verification',return_value=True) as manual:
+            runner._hq_wait_for_document(page,MagicMock(status=403),'https://hqporner.com/','h3 a')
+            manual.assert_called_once_with(page,'HQPorner','h3 a',cancel_check=None,deadline=None)
+        page.click.assert_not_called()
+
     def test_hq_verification_wait_cancels_between_short_waits(self):
         from unittest.mock import MagicMock
         from playwright.sync_api import TimeoutError as BrowserTimeout
@@ -2771,6 +2783,24 @@ class HQSourceAdapterContract(unittest.TestCase):
         self.assertEqual(len(rows),1);self.assertTrue(rows[0]['url'].endswith('Sample_4K.html'))
         self.assertEqual(rows[0]['duration'],'12:34');self.assertIsNone(rows[0]['publishedAt'])
         self.assertEqual(rows[0]['referenceCode'],'')
+
+    def test_hq_catalog_to_transfer_with_fixture_documents(self):
+        import threading
+        listing=self.soup('<div class="6u"><a href="/hdporn/1-fixture.html"><img src="https://fastporndelivery.hqporner.com/one.jpg"></a><h3 class="meta-data-title"><a href="/hdporn/1-fixture.html">Fixture</a></h3></div>')
+        detail=self.soup('<h1>Fixture</h1><div id="playerWrapper"><iframe src="//mydaddy.cc/video/fixture/"></iframe></div>')
+        url='https://s70.bigcdn.cc/one/720.mp4'
+        embed=self.soup('<a href="'+url+'">720p</a>')
+        data=b'fixture'*20000
+        response=io.BytesIO(data)
+        response.headers={'Content-Type':'video/mp4','Content-Length':str(len(data))}
+        response.geturl=lambda:url
+        progress=[]
+        with TemporaryDirectory() as folder,patch.object(runner,'_hq_html',side_effect=[listing,detail,embed]),patch.object(runner,'_hq_open',return_value=response) as media:
+            row=runner.browse_listing({'provider':'HQPorner'})['items'][0]
+            output=runner.download_custom_media_source('HQPorner',row['url'],'highest',folder,threading.Event(),lambda done,*args:progress.append(done))
+            self.assertEqual(media.call_args.args[0],url)
+            self.assertEqual(output.read_bytes(),data)
+            self.assertEqual(progress[-1],len(data))
 
     def test_quality_uses_only_public_embed_download_links_and_trusted_hosts(self):
         page=self.soup('<script>var video={url:"/blocks/altplayer.php?i=//mydaddy.cc/video/fixture/"};</script>')
@@ -2972,21 +3002,26 @@ class HostedSourceParityRegression(unittest.TestCase):
         from unittest.mock import MagicMock
         manager=MagicMock();playwright=manager.__enter__.return_value
         browser=playwright.chromium.launch.return_value;browser.is_connected.return_value=True
-        context=browser.new_context.return_value
-        profile={'cookies':[],'origins':[]};context.storage_state.return_value=profile
+        persistent=playwright.chromium.launch_persistent_context
         module=types.SimpleNamespace(sync_playwright=lambda:manager)
+        self.addCleanup(runner._finish_source_session)
         with patch.dict(sys.modules,{'playwright.sync_api':module}):
+            with runner._source_browser('HQPorner',1000) as state:pass
+            state['last_used']-=31
+            folder=persistent.call_args.args[0]
+            runner.close_source_browser(idle_only=True)
+            persistent.return_value.close.assert_called_once()
+            runner._SOURCE_BROWSER.hq_closed-=600
             with runner._source_browser('HQPorner',1000):pass
-            runner.close_source_browser()
-            runner._SOURCE_BROWSER.profiles['HQPorner']=(runner.time.monotonic()-600,profile)
-            with runner._source_browser('HQPorner',1000):pass
-            self.assertEqual(browser.new_context.call_args.kwargs['storage_state'],profile)
+            self.assertEqual(persistent.call_args.args[0],folder)
             with runner._source_browser('JoysPorn',1000):pass
             self.assertNotIn('storage_state',browser.new_context.call_args.kwargs)
-            runner.close_source_browser()
-            runner._SOURCE_BROWSER.profiles['HQPorner']=(runner.time.monotonic()-3601,profile)
+            with runner._source_browser('JAVGuru',1000):pass
+            self.assertNotEqual(persistent.call_args.args[0],folder)
+            runner._SOURCE_BROWSER.hq_closed-=3601
             with runner._source_browser('HQPorner',1000):pass
-            self.assertNotIn('storage_state',browser.new_context.call_args.kwargs)
+            self.assertNotEqual(persistent.call_args.args[0],folder)
+            self.assertFalse(Path(folder).exists())
 
     def test_rendered_sources_never_fall_back_to_plain_http_when_runtime_is_missing(self):
         for provider in ['JOSPorn','JoysPorn','RexPorn','FullPorn']:
