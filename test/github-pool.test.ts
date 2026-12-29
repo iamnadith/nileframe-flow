@@ -209,8 +209,9 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     failedAccount=3;failedStatus=404;
     const offline=await browseRunnerState(env);assert.equal(offline.state,'offline');assert.equal(offline.canStart,true);assert.equal(offline.runUrl,undefined);
     await db.prepare('UPDATE browse_runtime SET last_activity=?,active_until=? WHERE id=1').bind(now(),now()+3600).run();
-    assert.equal((await browseRunnerState(env)).state,'queued');
-    await listing(1);await transfer(1);await pool(env,'auto');
+    assert.equal((await browseRunnerState(env)).state,'offline','A warm activity window alone is not a pending dispatch');
+    await listing(1);assert.equal((await browseRunnerState(env)).state,'queued');
+    await transfer(1);await pool(env,'auto');
     assert.equal(posts,2);assert.equal(runs.filter(r=>r.purpose==='browse').length,1);assert.equal(runs.filter(r=>r.purpose==='transfer').length,1);
     assert.deepEqual(await db.prepare('SELECT state,run_id,repository_id FROM dispatches WHERE id=?').bind(old).first(),held);
     assert.equal((await browseRunnerState(env)).state,'starting');

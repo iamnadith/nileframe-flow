@@ -24,7 +24,9 @@ export async function browseRunnerState(env:Env){
         local.last_error||(state==='offline'?'Browse a page to start a server worker.':'Starting the browser on this server.')};
   }
   const [runtime,account,dispatch]=await Promise.all([
-    env.DB.prepare('SELECT last_activity,active_until FROM browse_runtime WHERE id=1').first<{last_activity:number;active_until:number}>(),
+    env.DB.prepare(`SELECT last_activity,active_until,(manual_start_pending=1 OR EXISTS(
+      SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?))) AS requested
+      FROM browse_runtime WHERE id=1`).bind(now()).first<{last_activity:number;active_until:number;requested:boolean}>(),
     env.DB.prepare("SELECT id,last_error FROM accounts WHERE enabled=1 AND state='ready' AND repository_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1").first<{id:string;last_error:string|null}>(),
     env.DB.prepare(`SELECT d.id,d.account_id,d.run_id,a.repository,d.created_at,(${browseReleaseSql}) AS current_run,
       coalesce((SELECT max(w.last_seen) FROM worker_credentials w WHERE w.run_id=d.run_id AND w.account_id=d.account_id AND w.purpose='browse' AND w.expires_at>?),0) AS last_seen
@@ -32,7 +34,7 @@ export async function browseRunnerState(env:Env){
       ORDER BY d.created_at DESC LIMIT 1`)
       .bind(desiredWorkerVersion(env),now()).first<{id:string;account_id:string;current_run:boolean;run_id:string|null;repository:string|null;last_seen:number;created_at:number}>(),
   ]);
-  const waiting=!!account&&(runtime?.active_until??0)>now();
+  const waiting=!!account&&!!runtime?.requested;
   const replacing=!!dispatch&&!dispatch.current_run;
   const verification=dispatch&&!replacing?await pendingBrowserVerification(env,dispatch.account_id,dispatch.run_id):null;
   const state=verification?'verification':!replacing&&dispatch?.last_seen&&dispatch.last_seen>now()-45?'running':account?.last_error?'blocked':replacing?'starting':
