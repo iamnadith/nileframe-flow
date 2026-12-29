@@ -2477,6 +2477,95 @@ class HQSourceAdapterContract(unittest.TestCase):
     def tearDown(self):
         runner._HQ_TRANSPORT.routes={}
 
+    def test_stream_timeout_base_exception_retries_and_discards_cached_http(self):
+        from curl_cffi.requests.exceptions import RequestException
+        from unittest.mock import MagicMock
+        page=self.soup('<h1>Recovered</h1>');session=MagicMock()
+        with patch.object(runner._SOURCE_HTTP,'state',{'session':session},create=True),patch.object(runner,'_hq_read_html',side_effect=[RequestException('private',28),page]) as read,patch.object(runner.time,'sleep'):
+            self.assertIs(runner._hq_http_html('https://hqporner.com/'),page)
+            self.assertIsNone(runner._SOURCE_HTTP.state);session.close.assert_called_once();self.assertEqual(read.call_count,2)
+
+    def test_base_stream_network_errors_reach_ordinary_browser_fallback(self):
+        from curl_cffi.requests.exceptions import RequestException
+        page=self.soup('<h1>Recovered</h1>')
+        for code in (28,92):
+            runner._HQ_TRANSPORT.routes={}
+            with patch.object(runner,'_hq_http_html',side_effect=RequestException('private',code)),patch.object(runner,'_hq_rendered_html',return_value=page) as browser,patch.object(runner,'custom_playwright_available',return_value=True):
+                self.assertIs(runner._hq_html('https://hqporner.com/'),page);browser.assert_called_once()
+
+    def test_transient_http_then_blocked_browser_rechecks_fresh_http_once(self):
+        from curl_cffi.requests.exceptions import RequestException
+        page=self.soup('<h1>Recovered by HTTP</h1>')
+        blocked=ValueError('Provider blocked this worker; no interactive verification is available')
+        with patch.object(runner,'_hq_http_html',side_effect=[RequestException('private',28),page]) as http,patch.object(runner,'_hq_rendered_html',side_effect=blocked),patch.object(runner,'custom_playwright_available',return_value=True):
+            self.assertIs(runner._hq_html('https://hqporner.com/'),page);self.assertEqual(http.call_count,2)
+            self.assertNotIn('hqporner.com',runner._HQ_TRANSPORT.routes)
+        runner._HQ_TRANSPORT.routes={}
+        with patch.object(runner,'_hq_http_html',side_effect=urllib.error.HTTPError('https://hqporner.com/',403,'private',{},None)) as http,patch.object(runner,'_hq_rendered_html',side_effect=blocked),patch.object(runner,'custom_playwright_available',return_value=True):
+            with self.assertRaises(ValueError):runner._hq_html('https://hqporner.com/')
+            http.assert_called_once()
+
+    def test_invalid_curl_configuration_is_not_retried_or_sent_to_browser(self):
+        from curl_cffi.requests.exceptions import RequestException
+        for code in (0,43):
+            with patch.object(runner,'_hq_read_html',side_effect=RequestException('private',code)) as read,patch.object(runner,'_hq_rendered_html') as browser,patch.object(runner,'custom_playwright_available',return_value=True),patch.object(runner.time,'sleep'):
+                with self.assertRaises(RequestException):runner._hq_html('https://hqporner.com/')
+                read.assert_called_once();browser.assert_not_called()
+
+    def test_http_recheck_does_not_outlive_real_cancellation(self):
+        from curl_cffi.requests.exceptions import RequestException
+        cancelled=[False]
+        def blocked(*_args,**_kwargs):
+            cancelled[0]=True;raise ValueError('Provider blocked this worker; no interactive verification is available')
+        with patch.object(runner,'_hq_http_html',side_effect=RequestException('private',28)) as http,patch.object(runner,'_hq_rendered_html',side_effect=blocked),patch.object(runner,'custom_playwright_available',return_value=True):
+            with self.assertRaises(runner.StopWork):runner._hq_html('https://hqporner.com/',cancel_check=lambda:cancelled[0])
+            http.assert_called_once()
+
+    def test_browser_control_errors_are_never_hidden_by_http_recheck(self):
+        from curl_cffi.requests.exceptions import RequestException
+        for error in (runner.RemoteError(401,'private'),runner.RemoteError(429,'private')):
+            runner._HQ_TRANSPORT.routes={}
+            with patch.object(runner,'_hq_http_html',side_effect=RequestException('private',28)) as http,patch.object(runner,'_hq_rendered_html',side_effect=error),patch.object(runner,'custom_playwright_available',return_value=True):
+                with self.assertRaises(runner.RemoteError) as caught:runner._hq_html('https://hqporner.com/')
+                self.assertIs(caught.exception,error);http.assert_called_once()
+
+    def test_stream_failure_preserves_original_error_and_reopens_session(self):
+        from curl_cffi.requests.exceptions import RequestException
+        from unittest.mock import MagicMock
+        first,second=MagicMock(),MagicMock()
+        timeout=RequestException('private signed URL',28)
+        def body():
+            yield b'<h1>Partial'
+            raise timeout
+        for session in (first,second):
+            session.get.return_value.status_code=200;session.get.return_value.url='https://hqporner.com/'
+        first.get.return_value.iter_content.return_value=body()
+        first.get.return_value.close.side_effect=RuntimeError('private cleanup')
+        first.close.side_effect=RuntimeError('private cleanup')
+        second.get.return_value.iter_content.return_value=iter([b'<h1>Recovered</h1>'])
+        with patch.object(runner._SOURCE_HTTP,'state',None,create=True),patch('curl_cffi.requests.Session',side_effect=[first,second]) as factory:
+            with self.assertRaises(RequestException) as caught:runner._hq_read_html('https://hqporner.com/')
+            self.assertIs(caught.exception,timeout);self.assertIsNone(runner._SOURCE_HTTP.state)
+            self.assertEqual(runner._hq_read_html('https://hqporner.com/').h1.text,'Recovered');self.assertEqual(factory.call_count,2)
+            runner.close_source_http()
+
+    def test_http_denial_is_not_replaced_by_a_cleanup_timeout(self):
+        from curl_cffi.requests.exceptions import RequestException
+        from unittest.mock import MagicMock
+        session=MagicMock();session.get.return_value.status_code=403
+        session.get.return_value.close.side_effect=RequestException('private',28)
+        with patch.object(runner._SOURCE_HTTP,'state',None,create=True),patch('curl_cffi.requests.Session',return_value=session):
+            with self.assertRaises(urllib.error.HTTPError) as caught:runner._hq_open('https://hqporner.com/')
+            self.assertEqual(caught.exception.code,403);self.assertIsNone(runner._SOURCE_HTTP.state)
+
+    def test_curl_timeout_diagnostics_include_only_numeric_code(self):
+        from curl_cffi.requests.exceptions import RequestException
+        error=RequestException('https://private.test/?signed=SECRET',28)
+        self.assertEqual(runner.custom_download_failure(error),'source_timeout')
+        self.assertEqual(runner.source_browse_failure(error),'The source website did not respond before the request deadline.')
+        with redirect_stderr(io.StringIO()) as logs:runner.report_failure(error,phase='fetching a source listing')
+        self.assertIn('curl 28',logs.getvalue());self.assertNotIn('SECRET',logs.getvalue())
+
     def test_dual_transport_keeps_fast_http_when_it_works(self):
         page=self.soup('<h3 class="meta-data-title"><a href="/hdporn/1-test.html">Test</a></h3>')
         with patch.object(runner,'_hq_http_html',return_value=page) as http,patch.object(runner,'_hq_rendered_html') as browser,patch.object(runner,'custom_playwright_available',return_value=True):

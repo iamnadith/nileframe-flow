@@ -2414,6 +2414,8 @@ def metadata_summary(code, candidates, receipt):
 def report_failure(error, *, phase=None):
     """Only static phases and trusted canned details are safe in public Actions logs."""
     detail = type(error).__name__
+    curl_code=_curl_request_code(error)
+    if curl_code is not None:detail+=' (curl '+str(curl_code)+')'
     if isinstance(error, (RemoteError, urllib.error.HTTPError)):
         status = error.status if isinstance(error, RemoteError) else error.code
         detail = 'HTTP ' + str(status) if isinstance(status, int) else 'HTTP request failed'
@@ -2845,6 +2847,17 @@ def _hq_embed_url(value):
     return value
 
 
+def _curl_request_code(error):
+    # Streaming failures use the base RequestException, even for timeouts.
+    if not any(base.__module__.startswith('curl_cffi.') for base in type(error).__mro__):return None
+    code=getattr(error,'code',None)
+    return int(code) if isinstance(code,int) and 0<=code<=100 else None
+
+
+def _curl_transient_failure(error):
+    return _curl_request_code(error) in {5,6,7,8,16,18,23,26,28,52,55,56,61,81,89,92,95,96}
+
+
 class _SourceResponse:
     def __init__(self,session,response,*,close_session=True):
         self.session,self.response=session,response
@@ -2852,7 +2865,12 @@ class _SourceResponse:
         self.headers=response.headers
         self.parts=iter(response.iter_content(chunk_size=1024*1024))
     def __enter__(self): return self
-    def __exit__(self,*_args): self.close()
+    def __exit__(self,kind,error,trace):
+        if kind is None:return self.close()
+        # Preserve the read/cancellation error if cleanup also fails.
+        try:self.close()
+        except Exception:pass
+        if not self.close_session:_discard_source_http(self.session)
     def geturl(self): return self.response.url
     def read1(self,_size): return next(self.parts,b'')
     def read(self,size=-1): return self.read1(size)
@@ -2865,11 +2883,18 @@ class _SourceResponse:
 _SOURCE_HTTP = threading.local()
 
 
+def _discard_source_http(session):
+    state=getattr(_SOURCE_HTTP,'state',None)
+    if state and state['session'] is session:_SOURCE_HTTP.state=None
+    if session is not None:
+        try:session.close()
+        except Exception:pass
+
+
 def close_source_http(*,idle_only=False):
     state=getattr(_SOURCE_HTTP,'state',None)
     if not state or idle_only and time.monotonic()-state['last_used']<30:return
-    _SOURCE_HTTP.state=None
-    state['session'].close()
+    _discard_source_http(state['session'])
 
 
 def _hq_open(address,*,kind='listing',referer='https://hqporner.com/',timeout=12):
@@ -2997,8 +3022,10 @@ def _curl_source_open(address,*,validate,referer,timeout,headers=None,reuse_sess
             return _SourceResponse(session,response,close_session=not reuse_session)
         raise ValueError('Too many provider redirects')
     except Exception:
-        if response is not None:response.close()
-        if not reuse_session and session is not None:session.close()
+        if response is not None:
+            try:response.close()
+            except Exception:pass
+        _discard_source_http(session)
         raise
 
 
@@ -3031,10 +3058,10 @@ def _hq_html(address,*,kind='listing',cancel_check=None,deadline=None):
     host=urllib.parse.urlsplit(address).hostname
     browser_ready=custom_playwright_available()
     prefer_browser=browser_ready and routes.get(host,0)>time.monotonic()
-    def http():
+    def http(seconds=12):
         # Leave time for Chrome instead of spending the entire claim on HTTP
         # retries when both transports are installed.
-        limit=min(deadline or float('inf'),time.monotonic()+12) if browser_ready else deadline
+        limit=min(deadline or float('inf'),time.monotonic()+seconds) if browser_ready else deadline
         try:return _hq_check_document(_hq_http_html(address,kind=kind,cancel_check=cancel_check,deadline=limit))
         except StopWork:
             if _custom_cancelled(cancel_check,deadline):raise
@@ -3043,7 +3070,7 @@ def _hq_html(address,*,kind='listing',cancel_check=None,deadline=None):
         return _hq_rendered_html(address,kind=kind,cancel_check=cancel_check,deadline=deadline)
     if prefer_browser:
         try:return browser()
-        except StopWork:raise
+        except (StopWork,RemoteError):raise
         except Exception as browser_error:
             if isinstance(browser_error,urllib.error.HTTPError) and browser_error.code in {404,410,429}:raise
             # A broken browser session should not strand a now-working HTTP path.
@@ -3063,10 +3090,20 @@ def _hq_html(address,*,kind='listing',cancel_check=None,deadline=None):
             'Provider access challenge; automatic browsing is disabled',
             'Provider blocked this worker; no interactive verification is available'}
         unavailable=(not isinstance(error,urllib.error.HTTPError)
-                     and isinstance(error,(CurlConnectionError,CurlTimeout,TimeoutError,ConnectionError,urllib.error.URLError)))
+                     and (isinstance(error,(CurlConnectionError,CurlTimeout,TimeoutError,ConnectionError,urllib.error.URLError)) or _curl_transient_failure(error)))
         if not browser_ready or not (denied or challenge or unavailable):raise
         if _custom_cancelled(cancel_check,deadline):raise StopWork()
-    soup=browser()
+    try:soup=browser()
+    except (StopWork,RemoteError):raise
+    except Exception:
+        # A temporary HTTP timeout followed by a browser denial does not prove
+        # HTTP is blocked. Recheck once with a fresh session and a fuller budget.
+        if _custom_cancelled(cancel_check,deadline):raise StopWork() from None
+        if not unavailable:raise
+        close_source_http()
+        soup=http(30)
+        routes.pop(host,None)
+        return soup
     # Reconsider HTTP after five minutes; never copy browser cookies into it.
     routes[host]=time.monotonic()+300
     return soup
@@ -3137,13 +3174,15 @@ def _hq_wait_for_document(page,response,address,selector,*,provider='HQPorner',c
 
 
 def _hq_http_html(address,*,kind='listing',cancel_check=None,deadline=None):
-    from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError, Timeout as CurlTimeout
+    from curl_cffi.requests.exceptions import RequestException, ConnectionError as CurlConnectionError, Timeout as CurlTimeout
     # Retry only transient GET failures. Access denials and validation errors
     # must go back to the caller without repeatedly hitting the source.
     for attempt in range(4):
         try:
             return _hq_read_html(address,kind=kind,cancel_check=cancel_check,deadline=deadline)
-        except (urllib.error.HTTPError, CurlConnectionError, CurlTimeout, TimeoutError, ConnectionError) as error:
+        except (urllib.error.HTTPError, RequestException, TimeoutError, ConnectionError) as error:
+            if isinstance(error,RequestException):close_source_http()
+            if isinstance(error,RequestException) and not (isinstance(error,(CurlConnectionError,CurlTimeout)) or _curl_transient_failure(error)):raise
             if isinstance(error,urllib.error.HTTPError) and error.code not in {408,425,500,502,503,504}:
                 raise
             delay=2**attempt
@@ -4005,6 +4044,9 @@ def resolve_custom_media_source(provider, page_url, quality, *, cancel_check=Non
 
 
 def custom_download_failure(error):
+    curl_code=_curl_request_code(error)
+    if curl_code==28:return 'source_timeout'
+    if _curl_transient_failure(error):return 'source_connection_failed'
     known = {
         'Provider default download is not enabled on this runner': 'source_browser_missing',
         'The standard Playwright browser runtime is not installed': 'source_browser_missing',
