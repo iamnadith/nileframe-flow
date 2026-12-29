@@ -45,6 +45,11 @@ export async function jobMetadataMapping(env:Env,input:{panelId:string;configura
     if(selected&&selected!==watcher.metadata_mapping_id)throw new HTTPException(409,{message:'The watcher metadata mapping changed.'});
     selected=watcher.metadata_mapping_id??undefined;
   }
+  const site=input.sourceUrl===''?'local':input.sourceUrl?configurationSourceSite(input.sourceUrl):undefined;
+  if(site&&!input.configurationId&&(!selected||watcherId)){
+    const assigned=await env.DB.prepare('SELECT profile_id FROM metadata_site_defaults WHERE panel_id=? AND site=?').bind(input.panelId,site).first<{profile_id:string}>();
+    if(assigned)selected=assigned.profile_id;
+  }
   if(!selected)throw new HTTPException(409,{message:'mapping_required: Choose a metadata mapping preset for this destination.'});
   const snapshot=await metadataMappingSnapshot(env,input.panelId,selected);
   if(input.sourceUrl!==undefined)assertMappingSource(snapshot,input.sourceUrl);
@@ -53,15 +58,17 @@ export async function jobMetadataMapping(env:Env,input:{panelId:string;configura
 
 export const metadataJobMappingRoutes=new Hono<ContextEnv>();
 metadataJobMappingRoutes.get('/jobs/:id/metadata-mapping',async c=>{
-  const job=await c.env.DB.prepare('SELECT panel_id,metadata_version,metadata_mapping_revision,metadata_mapping_snapshot AS snapshot FROM jobs WHERE id=? AND panel_deleted_at=0').bind(c.req.param('id')).first();
+  const job=await c.env.DB.prepare('SELECT panel_id,source_url,metadata_version,metadata_mapping_revision,metadata_mapping_snapshot AS snapshot FROM jobs WHERE id=? AND panel_deleted_at=0').bind(c.req.param('id')).first<{source_url:string;panel_id:string;metadata_version:number;metadata_mapping_revision:number;snapshot:unknown}>();
   if(!job)throw new HTTPException(404,{message:'Media not found.'});
-  return c.json(job);
+  const {source_url,...details}=job;
+  return c.json({...details,site:configurationSourceSite(source_url)??'local'});
 });
 metadataJobMappingRoutes.put('/jobs/:id/metadata-mapping',async c=>{
   const input=z.object({metadataMappingId:z.uuid(),expectedVersion:z.number().int().nonnegative(),expectedMappingRevision:z.number().int().nonnegative()}).strict().parse(await boundedJson(c.req.raw));
-  const job=await c.env.DB.prepare('SELECT panel_id FROM jobs WHERE id=? AND panel_deleted_at=0').bind(c.req.param('id')).first<{panel_id:string}>();
+  const job=await c.env.DB.prepare('SELECT panel_id,source_url FROM jobs WHERE id=? AND panel_deleted_at=0').bind(c.req.param('id')).first<{panel_id:string;source_url:string}>();
   if(!job)throw new HTTPException(404,{message:'Media not found.'});
   const snapshot=await metadataMappingSnapshot(c.env,job.panel_id,input.metadataMappingId);
+  assertMappingSource(snapshot,job.source_url);
   // A snapshot change is explicit editorial intent. Running claims may finish
   // only against their original version; no file identity or progress changes.
   const result=await c.env.DB.batch([

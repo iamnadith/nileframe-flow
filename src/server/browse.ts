@@ -72,6 +72,7 @@ function pageResponse(row:Page){
     error:row.error,updatedAt:row.updated_at};
 }
 const detailProject=z.object({
+  director:z.string().max(255).optional(),series:z.string().max(255).optional(),releaseDate:z.string().max(255).optional(),originalTitle:z.string().max(4096).optional(),
   sourceIdentity:z.object({provider:z.string().max(100),sourceUrl:z.string().url().max(2048)}),
   duration:z.string().max(64).optional(),durationMinutes:z.number().finite().nonnegative().max(10000000).optional(),
   publishedAt:z.number().int().nonnegative().max(253402300799).optional(),sourcePublicationLabel:z.string().max(160).optional(),
@@ -205,13 +206,14 @@ browseRoutes.get('/browse/pages/:id',async c=>{
   return c.json({page:pageResponse(row)});
 });
 browseRoutes.post('/browse/transfers',async c=>{
-  const selection=z.object({configurationId:z.uuid().optional(),configurationRevision:z.number().int().positive().optional(),metadataMappingId:z.uuid().optional(),panelId:jobInput.shape.panelId,quality:jobInput.shape.quality,
+  const selection=z.object({siteMappings:z.record(z.string(),z.uuid()).optional(),configurationId:z.uuid().optional(),configurationRevision:z.number().int().positive().optional(),metadataMappingId:z.uuid().optional(),panelId:jobInput.shape.panelId,quality:jobInput.shape.quality,
     items:z.array(z.object({pageId:z.uuid(),videoId:z.string().regex(/^[a-f0-9]{64}$/),quality:qualityInput.optional()})).min(1).max(50)}).parse(await boundedJson(c.req.raw));
   await requireTransferConfiguration(c.env,selection.configurationId);
   const configuration=selection.configurationId?await c.env.DB.prepare('SELECT revision FROM transfer_configurations WHERE id=?').bind(selection.configurationId).first<{revision:number}>():null;
   const configurationRevision=selection.configurationRevision??configuration?.revision;
   if(selection.configurationId&&(!configuration||configuration.revision!==configurationRevision))throw new HTTPException(409,{message:'This transfer configuration changed. Reload it before queuing.'});
-  const mapping=selection.configurationId?null:await jobMetadataMapping(c.env,selection);
+  if(selection.siteMappings&&(selection.configurationId||selection.metadataMappingId))throw new HTTPException(400,{message:'Choose one mapping mode.'});
+  const mapping=selection.configurationId||selection.siteMappings?null:await jobMetadataMapping(c.env,selection);
   const mappings=new Map<string,MetadataMappingSnapshot>();
   const pages=(await c.env.DB.prepare('SELECT * FROM source_pages WHERE id=ANY(string_to_array(?,\',\')) AND fetched_at IS NOT NULL')
     .bind([...new Set(selection.items.map(item=>item.pageId))].join(',')).all<Page>()).results;
@@ -233,7 +235,7 @@ browseRoutes.post('/browse/transfers',async c=>{
       if(!confirmed)throw new HTTPException(409,{message:'Check this video\u2019s available qualities before requesting a specific resolution.'});
     }
     const key=configurationSourceSite(found.url)??found.url;
-    if(!mapping&&!mappings.has(key))mappings.set(key,await jobMetadataMapping(c.env,{...selection,configurationRevision,sourceUrl:found.url}));
+    if(!mapping&&!mappings.has(key))mappings.set(key,await jobMetadataMapping(c.env,{...selection,metadataMappingId:selection.siteMappings?.[page.provider]??selection.metadataMappingId,configurationRevision,sourceUrl:found.url}));
     const selectedMapping=mapping??mappings.get(key)!;
     assertMappingSource(selectedMapping,found.url);
     videos.set(found.id,{video:found,quality,provider:page.provider,mapping:selectedMapping});

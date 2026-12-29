@@ -4335,7 +4335,12 @@ def _page_fields(provider,page_url,soup):
         if published is not None and 0<=published<=time.time()+86400:
             project['publishedAt']=published
             project['publicationDatePrecision']='day' if date_label.casefold() in {'today','yesterday'} or 'ago' in date_label.casefold() else 'source'
-    project['fieldProvenance']={field:dict(proof) for field in ['duration','durationMinutes','publishedAt','sourcePublicationLabel'] if field in project}
+    if provider=='JAVGuru':
+        for row in soup.select('.inside-article .infoleft li'):
+            label,_,value=row.get_text(' ',strip=True).partition(':')
+            key={'director':'director','series':'series','release date':'releaseDate'}.get(label.strip().lower())
+            if key and value.strip():project[key]=bounded_text(value.strip(),255)
+    project['fieldProvenance']={field:dict(proof) for field in ['duration','durationMinutes','publishedAt','sourcePublicationLabel','director','series','releaseDate','originalTitle'] if field in project}
     project['missingFields']=[key for key in ['semanticDescription','performers','tags','studio'] if key not in patch]
     return {'provider':name,'referenceCode':'','patch':patch,
             'provenance':{field:dict(proof) for field in patch},'projectData':project}

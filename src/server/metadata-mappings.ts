@@ -1,3 +1,5 @@
+import {sourceCatalog} from '../lib/source-catalog';
+import {mappingCoversSite} from '../lib/metadata-platforms';
 import {Hono} from 'hono';
 import {HTTPException} from 'hono/http-exception';
 import {z} from 'zod';
@@ -30,6 +32,7 @@ export const metadataMappingDefinition=z.object({
   if(value.system==='source'&&value.providers.length)ctx.addIssue({code:'custom',message:'Source-page metadata does not use JAV providers.',path:['providers']});
   if(new Set(value.providers).size!==value.providers.length)ctx.addIssue({code:'custom',message:'Duplicate providers.',path:['providers']});
   if(new Set(value.mappings.map(row=>(row.platform??'legacy')+':'+row.target)).size!==value.mappings.length)ctx.addIssue({code:'custom',message:'Map each destination once per platform.',path:['mappings']});
+  if(!value.platforms&&(value.platformMode||value.contentType||value.mappings.some(row=>row.platform)))ctx.addIssue({code:'custom',message:'Choose sites for these fields.',path:['platforms']});
   if(value.platforms){
     if(new Set(value.platforms).size!==value.platforms.length)ctx.addIssue({code:'custom',message:'Select each platform once.',path:['platforms']});
     if(value.system==='by-source'||value.system==='jav'&&(value.platforms.length!==1||value.platforms[0]!=='jav')||value.system==='source'&&value.platforms.includes('jav'))ctx.addIssue({code:'custom',message:'Choose either JAV or Other websites for this preset.',path:['platforms']});
@@ -145,9 +148,22 @@ metadataMappingRoutes.get('/metadata-mappings/options',async c=>{const panelId=z
 metadataMappingRoutes.get('/metadata-mappings',async c=>{
   const panelId=c.req.query('panelId');
   const rows=panelId?await c.env.DB.prepare('SELECT * FROM metadata_mapping_profiles WHERE panel_id=? ORDER BY name,id').bind(panelId).all<Row>():await c.env.DB.prepare('SELECT * FROM metadata_mapping_profiles ORDER BY name,id').all<Row>();
-  return c.json({profiles:rows.results.map(decode)});
+  const defaults=await c.env.DB.prepare('SELECT site,profile_id FROM metadata_site_defaults WHERE (?::text IS NULL OR panel_id=?)').bind(panelId??null,panelId??null).all<{site:string;profile_id:string}>();
+  return c.json({profiles:rows.results.map(row=>({...decode(row),defaultSites:defaults.results.filter(item=>item.profile_id===row.id).map(item=>item.site)}))});
 });
 metadataMappingRoutes.get('/metadata-mappings/:id',async c=>{const row=await c.env.DB.prepare('SELECT * FROM metadata_mapping_profiles WHERE id=?').bind(c.req.param('id')).first<Row>();if(!row)throw new HTTPException(404,{message:'Mapping not found.'});return c.json({profile:decode(row)});});
+metadataMappingRoutes.put('/metadata-mappings/:id/default',async c=>{
+  const {panelId,site,revision}=z.object({panelId:z.string().min(1),site:z.string(),revision:z.number().int().positive()}).strict().parse(await boundedJson(c.req.raw));
+  if(site!=='local'&&!sourceCatalog.some(entry=>entry.id===site))hold('Unknown source website.');
+  const profile=await metadataMappingSnapshot(c.env,panelId,c.req.param('id'));
+  if(!mappingCoversSite(profile,site==='local'?'JableTV':site))hold('This mapping does not cover that source.');
+  const result=await c.env.DB.prepare(`INSERT INTO metadata_site_defaults(panel_id,site,profile_id)
+    SELECT panel_id,?,id FROM metadata_mapping_profiles WHERE id=? AND panel_id=? AND revision=?
+    ON CONFLICT(panel_id,site) DO UPDATE SET profile_id=excluded.profile_id RETURNING profile_id`)
+    .bind(site,profile.id,panelId,revision).first();
+  if(!result)hold('This mapping changed. Refresh the map before assigning it.');
+  return c.json({ok:true});
+});
 metadataMappingRoutes.post('/metadata-mappings',async c=>{
   const value=metadataMappingDefinition.parse(await boundedJson(c.req.raw));await validateLive(c.env,value);
   const id=crypto.randomUUID();await c.env.DB.prepare('INSERT INTO metadata_mapping_profiles(id,panel_id,name,definition,created_at,updated_at) VALUES(?,?,?,?::jsonb,?,?)').bind(id,value.panelId,value.name,JSON.stringify(value),now(),now()).run();

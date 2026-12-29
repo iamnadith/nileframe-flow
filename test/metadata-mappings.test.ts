@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {jobMetadataMapping} from '../src/server/metadata-job-mapping';
 import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
 import {Hono} from 'hono';
@@ -9,9 +10,23 @@ import {seal,now} from '../src/server/security';
 import {metadataMappingRoutes,metadataMappingDefinition,metadataMappingSnapshot,applyMetadataMapping,metadataMappingOptions} from '../src/server/metadata-mappings';
 import {transferConfigurationRoutes} from '../src/server/transfer-configurations';
 import type {ContextEnv,Env} from '../src/server/types';
-import {fieldsForMetadataPlatform,commonMetadataFields,mappingCoversSite} from '../src/lib/metadata-platforms';
+import {sourceCatalog} from '../src/lib/source-catalog';
+import {siteFieldLabel,metadataPlatformForSite,fieldsForMetadataPlatform,commonMetadataFields,mappingCoversSite} from '../src/lib/metadata-platforms';
 
 test('platform capabilities reflect selected collectors and preserve original names',()=>{
+ for(const site of sourceCatalog){
+   const fields=fieldsForMetadataPlatform(metadataPlatformForSite(site.id),['javbus']);
+   assert.ok(fields.some(field=>field.id==='title'),site.id);
+   assert.equal(new Set(fields.map(field=>field.id)).size,fields.length);
+   assert.ok(fields.every(field=>siteFieldLabel(site.id,field)&&field.originalName));
+ }
+ const shared=commonMetadataFields(['JAVGuru','FullPorner']);
+ assert.ok(!shared.some(f=>f.id==='director'));
+ const definition={name:'Mixed',panelId:'panel',system:'source',platforms:['JAVGuru','FullPorner'],providers:[],groupCatalogRevision:1};
+ const title={source:'title',target:'title',platform:'common'};
+ for(const platform of ['common','FullPorner','JAVGuru']){
+   assert.equal(metadataMappingDefinition.safeParse({...definition,mappings:[title,{source:'director',target:'group:custom-director',platform}]}).success,platform==='JAVGuru');
+ }
  const castOnly=fieldsForMetadataPlatform('jav',['avdanyu']);
  assert.deepEqual(castOnly.map(field=>field.id),['referenceCode','performers']);
  assert.ok(castOnly.every(field=>field.providers?.includes('avdanyu')));
@@ -49,6 +64,14 @@ test('mapping profiles preserve immutable job snapshots, hold missing mappings a
  const options=await metadataMappingOptions(env,'panel');assert.equal(options.targets.some(target=>target.id==='referenceCode'),false);
  referenceEnabled=true;assert.ok((await metadataMappingOptions(env,'panel')).targets.some(target=>target.id==='referenceCode'));
  const created=await call('/metadata-mappings',value);assert.equal(created.status,201);const id=created.data.profile.id;
+ const assign=(site:string,revision=1,panelId='panel')=>call('/metadata-mappings/'+id+'/default',{site,revision,panelId},'PUT');
+ assert.equal((await assign('JoysPorn')).status,200);
+ assert.equal((await assign('JoysPorn',2)).status,409);
+ assert.equal((await assign('UnknownSite')).status,409);
+ assert.notEqual((await assign('JoysPorn',1,'other')).status,200);
+ assert.deepEqual((await call('/metadata-mappings?panelId=panel')).data.profiles[0].defaultSites,['JoysPorn']);
+ assert.equal((await jobMetadataMapping(env,{sourceUrl:'https://joysporn.com/view/123',panelId:'panel'})).id,id);
+ await assert.rejects(()=>jobMetadataMapping(env,{sourceUrl:'https://fullporner.com/watch/example',panelId:'panel'}),/mapping_required/);
  const snapshot=await metadataMappingSnapshot(env,'panel',id);assert.equal(snapshot.revision,1);
  assert.equal((await call('/metadata-mappings/'+id,{...value,name:'Renamed',revision:1},'PUT')).status,200);
  assert.equal((await call('/metadata-mappings/'+id,{...value,revision:1},'PUT')).status,409);

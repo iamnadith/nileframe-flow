@@ -19,6 +19,26 @@ const providerFields:Record<string,string[]>={
   fc2:['title','referenceCode','performers','tags','studio',...release,'description'],
   '10musume':[...common,...release,'series','description'],pacopacomama:[...common,...release,'series','description'],
 };
+// Labels are the vocabulary displayed by each site. IDs remain stable for saved jobs.
+const siteLabels:Record<string,[string,string,string]>={
+  JableTV:['Models','Tags','Production company'],
+  MissAV:['Actresses','Genres','Maker'],
+  SupJav:['Actors','Post tags','Production company'],
+  HQPorner:['Actresses','Categories','Production company'],
+  JOSPorn:['Pornstars','Categories','Production company'],
+  JoysPorn:['Models / pornstars','Tags','Production company'],
+  RexPorn:['Pornstars','Video tags','Channel'],
+  Porn00:['Stars','Categories / tags','Production company'],
+  PornHD8K:['Movie actors','Movie categories','Production company'],
+  FullPorner:['Pornstars','Categories / tags','Production company'],
+  CzechVideo:['Story cast','Story tags','Production company'],
+  JAVGuru:['Actresses / actors','Tags / genres','Studio label'],
+  FullPorn:['Models','Categories','Sites'],
+};
+export function siteFieldLabel(site:string,field:PlatformField){
+  const index=['performers','tags','studio'].indexOf(field.id);
+  return siteLabels[site]?.[index]??field.label;
+}
 const siteNames:Record<Exclude<MetadataPlatform,'jav'>,Record<string,string>>={
   HQPorner:{performers:'actor / li.fa-star-o → actress',tags:'genre / a.tag-link → category',studio:'productionCompany (structured data)',duration:'duration / li.fa-clock-o',sourcePublicationLabel:'uploadDate / li.fa-calendar'},
   JOSPorn:{description:'description / .story_description',performers:'actor / story_description → Pornstars',tags:'genre / .contentlist → category links',studio:'productionCompany (structured data)'},
@@ -39,7 +59,7 @@ export function fieldsForMetadataPlatform(platform:MetadataPlatform,providers:re
     return [...fields].map(([id,owners])=>({...field(id,id==='description'?'patch.semanticDescription':common.includes(id)?'patch.'+id:'projectData.'+(id==='releaseYear'?'releaseDate → year':id)),providers:owners}));
   }
   const names=siteNames[platform];
-  return [field('title','name / h1 / og:title','supported'),field('description',names.description??'description / itemprop=description / meta description'),
+  return [...(platform==='JAVGuru'?[field('director','Director'),field('series','Series'),field('releaseDate','Release date'),field('releaseYear','Release date / year')]:[]),field('title','name / h1 / og:title','supported'),field('description',names.description??'description / itemprop=description / meta description'),
     field('performers',names.performers),field('tags',names.tags),field('studio',names.studio),
     field('duration',names.duration??'duration / itemprop=duration'),field('durationMinutes','duration → minutes'),
     field('publishedAt','uploadDate / time → timestamp'),field('sourcePublicationLabel',names.sourcePublicationLabel??'uploadDate / time'),

@@ -5,6 +5,7 @@ import {Hono} from 'hono';
 import {HTTPException} from 'hono/http-exception';
 import {ZodError} from 'zod';
 import {connect,database} from '../src/server/database';
+import {jobMetadataMapping} from '../src/server/metadata-job-mapping';
 import {watcherConfigurationRoutes,watcherConfigurationInput} from '../src/server/watcher-configurations';
 import {workerTasks} from '../src/server/tasks';
 import {sourceCatalog} from '../src/lib/source-catalog';
@@ -47,6 +48,13 @@ test('watcher configuration CRUD, adoption, fences and control preserve child id
   const children=()=>db.prepare('SELECT w.*,t.active FROM watchers w JOIN watcher_configuration_targets t ON t.watcher_id=w.id WHERE t.configuration_id=? ORDER BY w.category').bind(id).all<{id:string;category:string;baseline:number;active:number;quality:string;enabled:number;metadata_mapping_id:string}>();
   const original=(await children()).results;assert.equal(original.length,2);assert.ok(original.every(row=>row.quality==='720'&&row.enabled===0&&row.baseline===now()-now()%86400));
   const retained=original.find(row=>row.category===staticCategories[0])!,removed=original.find(row=>row.category===staticCategories[1])!;
+  await t.test('future watcher files use the panel default for the exact site',async()=>{
+    const input={panelId:'p',sourceUrl:'https://jable.tv/videos/test-001/'};
+    assert.equal((await jobMetadataMapping(env,input,retained.id)).id,jav);
+    await db.prepare("INSERT INTO metadata_site_defaults(panel_id,site,profile_id) VALUES('p','JableTV',?)").bind(other).run();
+    assert.equal((await jobMetadataMapping(env,input,retained.id)).id,other);
+    await db.prepare("DELETE FROM metadata_site_defaults WHERE panel_id='p'").run();
+  });
   await sql`UPDATE watchers SET baseline=100,last_scan=200 WHERE id=${retained.id}`;
   await sql`INSERT INTO discoveries(watcher_id,source_url,data,state,first_seen) VALUES(${retained.id},'https://jable.tv/videos/old/','{}','history',100)`;
   await sql`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,panel_id,watcher_id,metadata_mapping_snapshot,available_at,created_at,updated_at)

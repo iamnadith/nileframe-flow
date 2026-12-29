@@ -2,6 +2,7 @@
 import {useState,type FormEvent} from 'react';
 import {toast} from 'sonner';
 import {api,useResource,type Panel,type Watcher} from '@/lib/api';
+import {AssignedMappings,useSiteMappings} from './metadata-mappings';
 import {SourceTargetSelector,type SiteSelection} from './source-target-selector';
 import {Button} from './ui/button';
 import {Input} from './ui/input';
@@ -39,8 +40,10 @@ export function WatcherConfigurationsView({panels,onChange,onWorkers}:Props){
 function WatcherConfigurationEditor({configuration,legacy,panels,onClose,onSaved,onWorkers}:{configuration?:Configuration;legacy?:Legacy;panels:Panel[];onClose:()=>void;onSaved:()=>void;onWorkers?:()=>void}){
   const [value,setValue]=useState<Settings>(configuration?.settings??(legacy?{name:legacy.name,panelId:legacy.panel_id,intervalMinutes:legacy.interval_minutes,quality:legacy.quality??'highest',sites:[{provider:legacy.provider,categoryMode:'selected',categories:[legacy.category],metadataMappingId:legacy.metadata_mapping_id??''}]}:{name:'',panelId:'',intervalMinutes:1440,quality:'highest',sites:[]}));
   const [saving,setSaving]=useState(false),[error,setError]=useState('');
+  const lookup=useSiteMappings(value.panelId);
+  const sites=value.sites.map(site=>({...site,metadataMappingId:lookup.resolve(site.provider)?.id??''}));
   async function save(event:FormEvent){event.preventDefault();setSaving(true);setError('');try{
-    await api('/watcher-configurations'+(configuration?'/'+configuration.id:''),{...value,...(configuration?{revision:configuration.revision}:{}),...(legacy?{adoptWatcherId:legacy.id}:{})},configuration?'PUT':'POST');onSaved();
+    await api('/watcher-configurations'+(configuration?'/'+configuration.id:''),{...value,sites,...(configuration?{revision:configuration.revision}:{}),...(legacy?{adoptWatcherId:legacy.id}:{})},configuration?'PUT':'POST');onSaved();
   }catch(error){setError((error as Error).message);}finally{setSaving(false);}}
   return <Dialog open onOpenChange={open=>{if(!open&&!saving)onClose();}}><DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-3xl"><form className="flex min-w-0 flex-col gap-5" onSubmit={save}>
     <DialogHeader><DialogTitle>{configuration?'Edit watcher':legacy?'Adopt watcher':'New watcher'}</DialogTitle><DialogDescription>Choose multiple platforms and categories. Preset changes apply to future jobs. Existing jobs keep their authored metadata snapshot.</DialogDescription></DialogHeader>
@@ -49,7 +52,8 @@ function WatcherConfigurationEditor({configuration,legacy,panels,onClose,onSaved
       <Field><FieldLabel htmlFor="watcher-interval">Scan interval (minutes)</FieldLabel><Input id="watcher-interval" type="number" min={15} max={10080} required value={value.intervalMinutes} onChange={event=>setValue({...value,intervalMinutes:Number(event.target.value)})}/></Field>
       <Field><FieldLabel htmlFor="watcher-quality">Quality</FieldLabel><select id="watcher-quality" className="h-9 w-full rounded-md border bg-background px-3 text-sm" value={value.quality} onChange={event=>setValue({...value,quality:event.target.value})}>{[...new Set(['highest','lowest','provider-default','4320','2160','1440','1080','720','480',value.quality])].map(quality=><option key={quality} value={quality}>{quality}</option>)}</select></Field>
     </div>
-    <SourceTargetSelector value={value.sites} onChange={sites=>setValue(previous=>({...previous,sites}))} panelId={value.panelId} onWorkers={onWorkers}/>
+    {!!sites.length&&<AssignedMappings sites={sites.map(site=>site.provider)} lookup={lookup}/>}
+    <SourceTargetSelector showMappings={false} value={value.sites} onChange={sites=>setValue(previous=>({...previous,sites}))} panelId={value.panelId} onWorkers={onWorkers}/>
     <label className="flex items-start gap-2 rounded-md border p-3 text-sm">
       <input type="checkbox" className="mt-1" checked={value.undatedArrivals??false} onChange={event=>setValue({...value,undatedArrivals:event.target.checked})}/>
       <span>Queue new arrivals without a publication date
@@ -58,6 +62,6 @@ function WatcherConfigurationEditor({configuration,legacy,panels,onClose,onSaved
     </label>
     {error&&<Alert variant="destructive"><AlertTitle>Could not save watcher</AlertTitle><AlertDescription>{error} Your draft is retained.</AlertDescription></Alert>}
     <p className="text-xs text-muted-foreground">Stop an active scan before editing. Unchanged targets keep their original baseline. Removed targets are disabled and their history remains. All categories uses the verified list available when you save.</p>
-    <DialogFooter><Button type="button" variant="outline" disabled={saving} onClick={onClose}>Cancel</Button><Button type="submit" disabled={saving||!value.sites.length||value.sites.some(site=>!site.metadataMappingId||site.categoryMode==='selected'&&!site.categories.length)}>{saving?'Saving…':'Save watcher'}</Button></DialogFooter>
+    <DialogFooter><Button type="button" variant="outline" disabled={saving} onClick={onClose}>Cancel</Button><Button type="submit" disabled={saving||!value.sites.length||sites.some(site=>!site.metadataMappingId||site.categoryMode==='selected'&&!site.categories.length)}>{saving?'Saving…':'Save watcher'}</Button></DialogFooter>
   </form></DialogContent></Dialog>;
 }

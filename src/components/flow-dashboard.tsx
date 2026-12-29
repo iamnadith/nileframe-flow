@@ -22,7 +22,7 @@ import {TransfersView} from './transfer-configurations';
 import {WatcherConfigurationsView} from './watcher-configurations';
 import {MetadataLibrary} from './metadata-library';
 import {MetadataMappings} from './metadata-mappings';
-import {Tabs,TabsList,TabsTrigger,TabsContent} from './ui/tabs';
+
 
 const navigation=[
   {id:'overview',label:'Overview',icon:LayoutDashboard,section:'Workspace'},
@@ -30,6 +30,7 @@ const navigation=[
   {id:'browse',label:'Browse',icon:Globe2,section:'Workspace'},
   {id:'watchers',label:'Watchers',icon:Radio,section:'Workspace'},
   {id:'metadata',label:'Metadata',icon:Fingerprint,section:'Library'},
+  {id:'mappings',label:'Metadata map',icon:GitBranch,section:'Library'},
   {id:'library',label:'Library',icon:LibraryBig,section:'Library'},
   {id:'workers',label:'Workers',icon:GitBranch,section:'Infrastructure'},
   {id:'connections',label:'Connections',icon:Link2,section:'Infrastructure'},
@@ -37,7 +38,8 @@ const navigation=[
 ];
 const descriptions:Record<string,string>={
   overview:'Queue activity, runner capacity, and connected destinations.',
-  transfers:'Saved transfer configurations and their file queues.',
+  transfers:'Track every transfer and add a video by URL or file.',
+  mappings:'Connect source metadata to the fields and library groups on your destination panel.',
   browse:'Browse every enabled source and select videos to transfer.',
   watchers:'Manage discovery schedules and choose when automation runs.',
   metadata:'Review source records and synchronize approved fields.',
@@ -62,9 +64,9 @@ export function FlowDashboard(){
 
 function Workspace(){
   const query=useSyncExternalStore(subscribeLocation,locationQuery,()=>'');
-  const requestedView=new URLSearchParams(query).get('view');
+  const params=new URLSearchParams(query);
+  const requestedView=params.get('view')==='metadata'&&params.get('tab')==='mappings'?'mappings':params.get('view');
   const view=navigation.some(item=>item.id===requestedView)?requestedView!:'transfers';
-  const transferTab=new URLSearchParams(query).get('tab')==='queue'?'queue':'browse';
   const {setOpenMobile}=useSidebar();
   const [trace,setTrace]=useState<string|null>(null),[searchOpen,setSearchOpen]=useState(false);
   const dark=useSyncExternalStore(subscribeTheme,currentTheme,()=>false);
@@ -77,7 +79,7 @@ function Workspace(){
   },[]);
   const overview=useResource<Overview>('/overview',view==='overview');
   const connections=useResource<Connections>('/connections',true,15000);
-  const issues=[view==='overview'&&overview.error,['connections','watchers','overview','transfers'].includes(view)&&connections.error].filter(Boolean);
+  const issues=[view==='overview'&&overview.error,['connections','watchers','overview','transfers','browse','mappings'].includes(view)&&connections.error].filter(Boolean);
   const panels=connections.data?.panels.filter(panel=>panel.enabled)??[];
   const total=(states:string[])=>overview.data?.counts.filter(count=>states.includes(count.status)).reduce((sum,count)=>sum+Number(count.total),0)??0;
   const refresh=()=>{overview.refresh();connections.refresh();window.dispatchEvent(new Event('flow-refresh'));};
@@ -134,12 +136,13 @@ function Workspace(){
               </aside>
             </div>
           </>}
-          {view==='transfers'&&<TransfersView key={transferTab} initialTab={transferTab} onWorkers={()=>navigate('workers')} panels={panels} onTrace={setTrace} onChange={refresh}/>}
+          {view==='transfers'&&<TransfersView panels={panels} onTrace={setTrace} onChange={refresh}/>}
           {view==='browse'&&<SiteBrowser panels={panels} onWorkers={()=>navigate('workers')} onQueued={refresh}/>}
           {view==='watchers'&&<WatcherConfigurationsView panels={panels} onChange={refresh} onWorkers={()=>navigate('workers')}/>}
           {view==='connections'&&<ConnectionsView data={connections.data} onChange={refresh}/>}
           {view==='workers'&&<WorkersView onChange={refresh}/>}
-          {view==='metadata'&&<Tabs value={new URLSearchParams(query).get('tab')==='mappings'?'mappings':'records'} onValueChange={tab=>navigate('metadata',tab)}><TabsList variant="line" aria-label="Metadata view"><TabsTrigger value="records">Media records</TabsTrigger><TabsTrigger value="mappings">Mappings</TabsTrigger></TabsList><TabsContent value="records"><MetadataView jobs={[]} onTrace={setTrace} onChange={refresh}/></TabsContent><TabsContent value="mappings"><MetadataMappings panels={panels}/></TabsContent></Tabs>}
+          {view==='metadata'&&<MetadataView jobs={[]} onTrace={setTrace} onChange={refresh}/>}
+          {view==='mappings'&&<MetadataMappings panels={panels}/>}
           {view==='library'&&<MetadataLibrary onTrace={setTrace}/>}
           {view==='settings'&&<SettingsView/>}
         </div>

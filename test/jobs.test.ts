@@ -713,7 +713,16 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/worker/browse/'+fullQuality.id+'/result',{claimToken:fullQualityTask.claimToken,items:[
       {...fullVideo,quality:{status:'available',options:['480','720','2160']}},
     ],hasNext:false,nextOffset:null},browseToken),200);
-    const fullTransfer=(await expect(await call('/browse/transfers',{panelId:'panel',metadataMappingId,quality:'highest',items:[{pageId:fullPage.id,videoId:fullItem.id,quality:'2160'}]}),201)).jobs;
+    const fullMap=crypto.randomUUID();
+    await db.prepare('INSERT INTO metadata_mapping_profiles(id,panel_id,name,definition,created_at,updated_at) VALUES(?,?,?,?::jsonb,?,?)')
+      .bind(fullMap,'panel','Full only',JSON.stringify({name:'Full only',panelId:'panel',system:'source',platforms:['FullPorn'],providers:[],mappings:[{platform:'FullPorn',source:'title',target:'title'}],groupCatalogRevision:null}),now(),now()).run();
+    const basket={panelId:'panel',quality:'highest',items:[{pageId:fullPage.id,videoId:fullItem.id,quality:'2160'},{pageId:categoryPage.id,videoId:joyItem.id,quality:'provider-default'}]};
+    await expect(await call('/browse/transfers',{...basket,siteMappings:{FullPorn:fullMap,JoysPorn:fullMap}}),409);
+    const mixed=(await expect(await call('/browse/transfers',{...basket,siteMappings:{FullPorn:fullMap,JoysPorn:metadataMappingId}}),201)).jobs;
+    assert.equal(mixed.length,2);
+    const fullTransfer=mixed.filter((job:{quality:string})=>job.quality==='2160');
+    assert.equal(await db.prepare("SELECT metadata_mapping_snapshot->>'id' AS preset FROM jobs WHERE id=?").bind(fullTransfer[0].id).first('preset'),fullMap);
+    assert.equal(await db.prepare("SELECT metadata_mapping_snapshot->>'id' AS preset FROM jobs WHERE id=?").bind(joyTransfer[0].id).first('preset'),metadataMappingId);
     assert.equal(fullTransfer[0].quality,'2160');
     await db.prepare("UPDATE jobs SET status='completed',stage='completed' WHERE id=?").bind(fullTransfer[0].id).run();
     for(const [provider,category] of [['HQPorner','feed:latest'],['FullPorn','__details__'],['JoysPorn','__quality__'],['RexPorn','__quality__']]){

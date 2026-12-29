@@ -3056,6 +3056,14 @@ class HostedSourceParityRegression(unittest.TestCase):
                 self.assertEqual(runner.custom_download_failure(error.exception),'source_browser_missing')
                 plain.assert_not_called()
 
+    def test_javguru_source_fields_match_the_site_map(self):
+        from bs4 import BeautifulSoup
+        soup=BeautifulSoup('<h1>Fixture</h1><article class="inside-article"><ul class="infoleft"><li>Director: Example</li><li>Release Date: 2021-09-02</li><li>Series: Sample</li></ul></article>','html.parser')
+        result=runner._page_fields('JAVGuru','https://jav.guru/123/test/',soup)
+        for key,expected in [('director','Example'),('series','Sample'),('releaseDate','2021-09-02')]:
+            self.assertEqual(result['projectData'][key],expected)
+            self.assertEqual(result['projectData']['fieldProvenance'][key]['provider'],'source-javguru')
+
     def test_fullporner_media_quality_ignores_numeric_id_and_signed_query(self):
         from bs4 import BeautifulSoup
         root='https://xiaoshenke.net/vid/1234/'
