@@ -3187,7 +3187,11 @@ def _reference_media_open(provider,address,*,timeout,deadline=None,cancel_check=
                 response.close()
                 continue
             if not 200<=code<300:raise urllib.error.HTTPError(address,code,'Provider request failed',{},None)
-            response.headers={key:', '.join(headers.get_all(key)) for key in headers.keys()}
+            # curl prints HTTP/2 fields in lowercase. Preserve case-insensitive
+            # lookup and combine duplicate values before checking for conflicts.
+            response.headers={key.title():', '.join(headers.get_all(key)) for key in headers.keys()}
+            if code==206 and not response.headers.get('Content-Range'):
+                raise ValueError('Provider returned an incomplete byte range')
             return response
         except BaseException:
             response.close()
@@ -4412,6 +4416,8 @@ def custom_download_failure(error):
         'Provider video exceeds available runner storage': 'source_storage_insufficient',
         'Provider response was not a video stream': 'source_not_video',
         'Provider video transfer ended before completion': 'download_incomplete',
+        'Provider returned an incomplete byte range': 'download_incomplete',
+        'Provider video has inconsistent size headers': 'download_incomplete',
     }
     if isinstance(error,http.client.IncompleteRead): return 'download_incomplete'
     if isinstance(error,ConnectionError): return 'source_connection_failed'
@@ -4505,6 +4511,7 @@ def download_custom_media_source(provider, page_url, quality, folder, cancel, pr
             with temporary.open('wb', buffering=1024*1024) as output:
                 done = 0
                 next_report = 0
+                prefix = bytearray()
                 while True:
                     if _custom_cancelled(cancel.is_set, deadline):
                         raise StopWork()
@@ -4515,6 +4522,12 @@ def download_custom_media_source(provider, page_url, quality, folder, cancel, pr
                     piece = getattr(response, 'read1', response.read)(64 * 1024)
                     if not piece:
                         break
+                    # Some servers label an HTML error page as a binary download.
+                    # Retain only a short prefix even when reads are fragmented.
+                    if len(prefix)<512:
+                        prefix.extend(piece[:512-len(prefix)])
+                        if bytes(prefix).removeprefix(b'\xef\xbb\xbf').lstrip().lower().startswith((b'<!doctype html',b'<html',b'<head>',b'<body>',b'#extm3u')):
+                            raise ValueError('Provider response was not a video stream')
                     if done + len(piece) > free_bytes:
                         raise ValueError('Provider video exceeds available runner storage')
                     output.write(piece)
@@ -4994,10 +5007,12 @@ class Worker:
                 if isinstance(error, RemoteError):
                     raise
                 reason = custom_download_failure(error)
+                if reason=='source_http_403' and operation[0]=='resolve_source':
+                    reason='source_resolve_403'
                 exception_type=type(error).__name__
                 if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}',exception_type): exception_type='Exception'
                 print('Flow source failure provider='+provider+' operation='+operation[0]+' code='+reason+' exception='+exception_type,file=sys.stderr,flush=True)
-                status=403 if reason in {'source_http_403','source_access_challenge','source_access_blocked'} else 404 if reason=='source_http_404' else 410 if reason=='source_http_410' else 409 if reason in {'source_quality_unavailable','source_browser_missing','source_ambiguous_media'} else 502
+                status=403 if reason in {'source_http_403','source_resolve_403','source_access_challenge','source_access_blocked'} else 404 if reason=='source_http_404' else 410 if reason=='source_http_410' else 409 if reason in {'source_quality_unavailable','source_browser_missing','source_ambiguous_media'} else 502
                 raise RemoteError(status, reason, 'The selected source could not be resolved or downloaded.',
                                   operation=operation[0]) from None
         else:
@@ -5158,7 +5173,7 @@ class Worker:
             outcome='blocked' if blocked else 'retry' if error.status>=500 or error.status==429 else 'failed'
             code='dashboard_authorization_required' if dashboard_blocked else 'panel_approval_required' if blocked else error.code
             self.release(job,outcome,code)
-            safe_code=code if code in {'dashboard_authorization_required','panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete','source_settings_invalid','source_resolution_failed','source_download_failed','source_browser_missing','source_page_unavailable','source_access_challenge','source_access_blocked','source_control_missing','source_link_missing','source_storage_insufficient','source_not_video','source_timeout','source_connection_failed','source_quality_unavailable','source_ambiguous_media','source_http_403','source_http_404','source_http_410','source_http_429','source_http_500','source_http_502','source_http_503','source_http_504','source_http_failed','unsafe_download_destination'} else 'request_failed'
+            safe_code=code if code in {'dashboard_authorization_required','panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete','source_settings_invalid','source_resolution_failed','source_download_failed','source_browser_missing','source_page_unavailable','source_access_challenge','source_access_blocked','source_control_missing','source_link_missing','source_storage_insufficient','source_not_video','source_timeout','source_connection_failed','source_quality_unavailable','source_ambiguous_media','source_resolve_403','source_http_403','source_http_404','source_http_410','source_http_429','source_http_500','source_http_502','source_http_503','source_http_504','source_http_failed','unsafe_download_destination'} else 'request_failed'
             asset=job['asset_id'] if re.fullmatch(r'[0-9a-fA-F-]{36}',str(job.get('asset_id') or '')) else 'unknown'
             stage=job.get('stage') if job.get('stage') in STAGES else 'unknown'
             operation=error.operation if error.operation in {'claim_transfer','sync_metadata','checkpoint','destination','heartbeat','release','panel_upload_status','panel_create_upload','panel_upload_part_grant','panel_complete_upload','panel_registration','validate_source','resolve_source','download_source'} else 'transfer'

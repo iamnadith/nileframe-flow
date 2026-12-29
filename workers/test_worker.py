@@ -2095,6 +2095,12 @@ class CustomSourceAdapterContract(unittest.TestCase):
             self.assertIs(caught.exception,error)
             with patch.object(runner,'download_custom_media_source',side_effect=runner.StopWork()),self.assertRaises(runner.StopWork):
                 worker.download(job,Path(root),threading.Event())
+            denied=urllib.error.HTTPError('https://cdn.example/?secret=hidden',403,'Forbidden',{},None)
+            with patch.object(runner,'download_custom_media_source',side_effect=denied),self.assertRaises(runner.RemoteError) as caught:
+                worker.download(job,Path(root),threading.Event())
+            self.assertEqual(caught.exception.code,'source_resolve_403')
+            self.assertEqual(caught.exception.operation,'resolve_source')
+            self.assertEqual(caught.exception.status,403)
             def stream_failure(*_args,**kwargs):
                 kwargs['on_resolved']()
                 raise urllib.error.HTTPError('https://cdn.example/?secret=hidden',403,'Forbidden',{},None)
@@ -3069,6 +3075,34 @@ class HostedSourceParityRegression(unittest.TestCase):
             self.assertFalse(launch.call_args.kwargs.get('shell',False))
             self.assertTrue(first.stdout.closed)
             self.assertTrue(second.stdout.closed)
+
+    def test_joys_media_http2_headers_and_invalid_responses(self):
+        from unittest.mock import MagicMock
+        import threading
+        resolved={'url':'https://first.vstor.top/video.mp4','quality':'720','referer':'https://joysporn.com/view/9416'}
+        for headers,expected in [
+            (b'200\r\ncontent-type: video/mp4\r\ncontent-length: 6',None),
+            (b'200\r\ncOnTeNt-TyPe: application/octet-stream\r\ncontent-length: 7','download_incomplete'),
+            (b'206\r\ncontent-type: video/mp4\r\ncontent-range: bytes 1-6/7','download_incomplete'),
+            (b'200\r\ncontent-type: text/html','source_not_video'),
+            (b'200\r\ncontent-type: application/octet-stream','source_not_video'),
+            (b'206\r\ncontent-type: video/mp4','download_incomplete'),
+            (b'200\r\nContent-Type: video/mp4\r\ncontent-type: text/html','source_not_video'),
+            (b'403\r\ncontent-type: text/html','source_http_403')]:
+            process=MagicMock();process.stdout=io.BytesIO(b'HTTP/2 '+headers+b'\r\n\r\n'+(b'<html>denied' if headers.endswith(b'octet-stream') else b'abcdef'))
+            process.poll.return_value=0;process.wait.return_value=0
+            with self.subTest(headers=headers), TemporaryDirectory() as root,patch.object(runner,'resolve_custom_media_source',return_value=resolved),patch.object(runner.shutil,'which',return_value='curl'),patch.object(runner,'_public_media_route',return_value='first.vstor.top:443:1.1.1.1'),patch.object(runner.subprocess,'Popen',return_value=process):
+                progress=MagicMock()
+                def download():
+                    return runner.download_custom_media_source('JoysPorn',resolved['referer'],'720',root,threading.Event(),progress)
+                if expected:
+                    with self.assertRaises(Exception) as caught:download()
+                    self.assertEqual(runner.custom_download_failure(caught.exception),expected)
+                    self.assertEqual(list(Path(root).iterdir()),[])
+                else:
+                    self.assertEqual(download().read_bytes(),b'abcdef')
+                    progress.assert_called_with(6,6,0,'bytes')
+                self.assertTrue(process.stdout.closed)
 
     def test_reference_curl_rejects_private_redirect_before_spawning_another_process(self):
         from unittest.mock import MagicMock

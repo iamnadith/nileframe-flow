@@ -198,6 +198,8 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
   await t.test('UI distinguishes each phase instead of showing download bytes as upload success',()=>{
     const fixture={status:'running',stage:'uploading',bytes:1000,uploaded_bytes:200,total_bytes:1000};
     const segmentJob={...fixture,stage:'downloading',bytes:0,total_bytes:null,segments_done:8,segments_total:20};
+    assert.equal(transferProgress({...segmentJob,status:'queued',error:'source_not_video'}).label,'Retry queued');
+    assert.equal(transferProgress({...segmentJob,status:'failed',error:'source_resolve_403'}).label,'Download failed');
     assert.deepEqual(transferProgress(segmentJob),{label:'Downloading',detail:'8 / 20 segments - 40%',value:40});
     assert.equal(transferProgress({...segmentJob,segments_done:20}).label,'Preparing file');
     assert.equal(transferProgress({...segmentJob,segments_done:null}).value,null);
