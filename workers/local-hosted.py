@@ -167,7 +167,7 @@ def prepare_runtime(home):
         ready = (python.is_file() and marker.is_file() and marker.read_text() == RUNTIME_VERSION)
     except (OSError, UnicodeError):
         ready = False
-    if not ready:
+    if not python.is_file():
         print('Creating isolated Flow Python runtime...', flush=True)
         venv.create(root, with_pip=False)
     site = root / ('Lib/site-packages' if os.name == 'nt' else 'lib/python%d.%d/site-packages' % sys.version_info[:2])
@@ -180,8 +180,6 @@ def prepare_runtime(home):
             ready = subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).returncode == 0
         except subprocess.TimeoutExpired:
             ready = False
-        if not ready:
-            venv.create(root, with_pip=False)
     if not ready:
         print('Preparing isolated Flow dependencies in', root, flush=True)
         subprocess.run([str(python), '-I', '-m', 'ensurepip', '--upgrade'], check=True, timeout=120)

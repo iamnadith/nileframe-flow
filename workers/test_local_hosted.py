@@ -49,10 +49,10 @@ class LocalSetup(unittest.TestCase):
                 marker = home / 'runtime-v1/installed'
                 marker.write_text('old dependencies')
                 module.prepare_runtime(home)
-                self.assertEqual(created.call_count, 2)
+                self.assertEqual(created.call_count, 1,'Dependency updates must not overwrite an existing Python executable.')
                 run.side_effect = [SimpleNamespace(returncode=1), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0)]
                 module.prepare_runtime(home)
-                self.assertEqual(created.call_count, 3)
+                self.assertEqual(created.call_count, 1,'An import repair must reuse the existing interpreter.')
                 self.assertEqual(marker.read_text(), module.RUNTIME_VERSION)
 
     def test_failed_install_does_not_mark_environment_ready(self):
