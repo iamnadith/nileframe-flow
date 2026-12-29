@@ -3056,6 +3056,27 @@ class HostedSourceParityRegression(unittest.TestCase):
                 self.assertEqual(runner.custom_download_failure(error.exception),'source_browser_missing')
                 plain.assert_not_called()
 
+    def test_fullporner_media_quality_ignores_numeric_id_and_signed_query(self):
+        from bs4 import BeautifulSoup
+        root='https://xiaoshenke.net/vid/1234/'
+        cdn='https://v8.xiaoshenke.net/s2/c1/1234/1080/token/1234567890'
+        urls=[root+'480',root+'720?q=/480',cdn]
+        soup=BeautifulSoup(''.join(f'<source src="{url}">' for url in urls),'html.parser')
+        self.assertEqual(runner._catalog_files('FullPorner','https://fullporner.com/',soup),dict(zip(['480','720','1080'],urls)))
+        for invalid in (cdn.replace('/c1/','/other/'),cdn.replace('v8.','other.')):
+            with self.assertRaises(ValueError):
+                runner.custom_source_url('FullPorner',invalid,kind='media')
+
+    def test_fullporner_curl_redirect_denial_has_distinct_failure(self):
+        from unittest.mock import MagicMock
+        first=MagicMock();first.stdout=io.BytesIO(b'HTTP/1.1 302 Found\r\nLocation: https://v8.xiaoshenke.net/s2/c1/1234/1080/token/1234567890\r\n\r\n');first.poll.return_value=0
+        second=MagicMock();second.stdout=io.BytesIO(b'HTTP/2 403\r\n\r\n');second.poll.return_value=0
+        with patch.object(runner.shutil,'which',return_value='curl'),patch.object(runner,'_public_media_route',return_value='edge:443:1.1.1.1') as pin,patch.object(runner.subprocess,'Popen',side_effect=[first,second]):
+            with self.assertRaises(runner.urllib.error.HTTPError) as error:
+                runner._reference_media_open('FullPorner','https://xiaoshenke.net/vid/1234/1080',timeout=30)
+            self.assertEqual(pin.call_count,2)
+            self.assertEqual(runner.custom_download_failure(error.exception),'source_redirect_403')
+
     def test_reference_curl_stream_validates_each_redirect_and_combines_duplicate_headers(self):
         from unittest.mock import MagicMock
         first=MagicMock();first.stdout=io.BytesIO(b'HTTP/1.1 302 Found\r\nLocation: https://edge.vstor.top/video.mp4\r\n\r\n');first.poll.return_value=0
@@ -3075,6 +3096,38 @@ class HostedSourceParityRegression(unittest.TestCase):
             self.assertFalse(launch.call_args.kwargs.get('shell',False))
             self.assertTrue(first.stdout.closed)
             self.assertTrue(second.stdout.closed)
+
+    def test_download_completion_waits_for_eof_and_honors_late_cancellation(self):
+        import threading
+        from unittest.mock import MagicMock
+        resolved={'url':'https://first.vstor.top/video.mp4','quality':'720','referer':'https://joysporn.com/view/9416'}
+        for case in ('cancel','broken','overflow','zero','unknown'):
+            cancel=threading.Event()
+            response=MagicMock()
+            response.__enter__.return_value=response
+            response.geturl.return_value=resolved['url']
+            headers={'Content-Type':'video/mp4'}
+            if case!='unknown':headers['Content-Length']='0' if case=='zero' else '6'
+            response.headers=headers
+            def pieces():
+                yield b'abcdef'
+                if case=='cancel':cancel.set()
+                if case=='broken':raise runner.http.client.IncompleteRead(b'')
+                if case=='overflow':yield b'g'
+                yield b''
+            response.read1.side_effect=pieces()
+            progress=MagicMock()
+            with self.subTest(case=case),TemporaryDirectory() as root,patch.object(runner,'resolve_custom_media_source',return_value=resolved),patch.object(runner,'_curl_media_open',return_value=response):
+                def download():
+                    return runner.download_custom_media_source('JoysPorn',resolved['referer'],'720',root,cancel,progress)
+                if case=='unknown':
+                    self.assertEqual(download().read_bytes(),b'abcdef')
+                    progress.assert_called_with(6,6,0,'bytes')
+                else:
+                    with self.assertRaises(runner.StopWork if case=='cancel' else runner.http.client.IncompleteRead if case=='broken' else ValueError):
+                        download()
+                    self.assertEqual(list(Path(root).iterdir()),[])
+                    progress.assert_not_called()
 
     def test_joys_media_http2_headers_and_invalid_responses(self):
         from unittest.mock import MagicMock

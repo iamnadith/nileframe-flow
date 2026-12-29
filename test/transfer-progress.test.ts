@@ -228,6 +228,19 @@ test('upload telemetry is distinct from downloaded bytes and never certifies med
     await db.prepare("UPDATE jobs SET stage='downloading',available_at=?,attempts=1,error='source_timeout' WHERE id=?").bind(wake,retry.id).run();
     const waiting=await expect(await call('/worker/claim',{workerId:'waiting-worker'},true),200);
     assert.equal(waiting.job,null);assert.equal(waiting.nextWakeAt,wake);assert.equal((await read(retry.id)).attempts,1);
+    await db.prepare("UPDATE jobs SET bytes=950,total_bytes=1000,available_at=0 WHERE id=?").bind(retry.id).run();
+    job=retry;
+    claim=(await expect(await call('/worker/claim',{workerId:'waiting-worker'},true),200)).job;
+    assert.equal(claim.id,retry.id);
+    assert.equal(claim.bytes,0);
+    assert.equal(claim.total_bytes,null);
+    await expect(await checkpoint({stage:'downloading',bytes:200}),200);
+    await expect(await checkpoint({stage:'downloading',bytes:100,totalBytes:150}),400);
+    await expect(await checkpoint({stage:'downloading',bytes:400,totalBytes:400}),200);
+    await expect(await checkpoint({stage:'downloading',bytes:401}),400);
+    const fresh=await read(retry.id);
+    assert.equal(fresh.bytes,400);
+    assert.equal(fresh.total_bytes,400);
   });
 
 });

@@ -121,7 +121,7 @@ function Workspace(){
         <div key={view} className="flow-page flex min-w-0 flex-1 flex-col gap-5">
           {view==='overview'&&!overview.data&&!overview.error&&<><Skeleton className="h-25"/><Skeleton className="h-80"/></>}
           {view==='overview'&&overview.data&&<>
-            <section aria-label="Workspace totals" className="grid grid-cols-2 divide-x divide-y rounded-lg border bg-card md:grid-cols-4 md:divide-y-0">
+            <section aria-label="Workspace totals" className="flow-metrics grid overflow-hidden rounded-lg border">
               {[{label:'Active transfers',value:running,note:queued+' queued',icon:Activity},{label:'Transferred',value:completed,note:'Registered in Media Panel',icon:Check},{label:'Uploaded',value:size(overview.data.counts.reduce((sum,count)=>sum+Number(count.uploaded_bytes||0),0)),note:'Confirmed storage bytes',icon:Database},{label:'Needs attention',value:attention,note:'Failed or blocked transfers',icon:Fingerprint}].map(metric=><div key={metric.label} className="flex min-w-0 flex-col gap-2 p-4"><div className="flex items-center justify-between gap-2 text-xs text-muted-foreground"><span>{metric.label}</span><metric.icon className="size-3.5"/></div><p className="text-2xl font-semibold tracking-tight tabular-nums">{metric.value}</p><p className="text-[11px] text-muted-foreground">{metric.note}</p></div>)}
             </section>
             <div className="grid min-w-0 gap-5 2xl:grid-cols-[minmax(0,1fr)_300px]">

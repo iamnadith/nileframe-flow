@@ -141,3 +141,40 @@
 @media(prefers-reduced-motion:reduce) {
   *,*::before,*::after { animation-duration:0.01ms !important;animation-iteration-count:1 !important;transition-duration:0.01ms !important;scroll-behavior:auto !important; }
 }
+
+/* Use the space left by the sidebar, including at tablet widths. */
+.flow-page { container: workspace / inline-size; }
+.flow-metrics, .flow-counts {
+  grid-template-columns: repeat(2,minmax(0,1fr));
+  gap: 1px;
+  background: var(--border);
+}
+.flow-metrics > div { background: var(--card); }
+.flow-counts > div { background: var(--background); }
+.flow-counts dd, .flow-metrics > div > p:first-of-type { margin-top: auto; overflow-wrap: anywhere; }
+.flow-library-filters { grid-template-columns: minmax(0,1fr); }
+@container workspace (min-width: 21rem) {
+  .flow-library-filters { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .flow-counts { grid-template-columns: repeat(3,minmax(0,1fr)); }
+}
+@container workspace (min-width: 33rem) {
+  .flow-library-filters { grid-template-columns: repeat(3,minmax(0,1fr)); }
+}
+@container workspace (min-width: 42rem) {
+  .flow-metrics { grid-template-columns: repeat(4,minmax(0,1fr)); }
+  .flow-counts { grid-template-columns: repeat(6,minmax(0,1fr)); }
+}
+@container workspace (min-width: 64rem) {
+  .flow-library-filters { grid-template-columns: repeat(6,minmax(0,1fr)); }
+}
+@layer base {
+  :is([data-slot="dialog-content"], [data-slot="alert-dialog-content"]) {
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
+    grid-template-columns: minmax(0,1fr);
+    overflow-wrap: anywhere;
+  }
+  [data-slot="dialog-content"][data-has-close] [data-slot="dialog-title"] {
+    padding-inline-end: 1.75rem;
+  }
+}

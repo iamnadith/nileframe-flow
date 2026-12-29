@@ -2611,11 +2611,16 @@ def _catalog_files(provider,address,soup,**limits):
         if frame:
             player=urllib.parse.urljoin(address,frame['src'])
             soup=_custom_rendered_html(provider,custom_source_url(provider,player,kind='player'),kind='player',**limits)
+            address=getattr(soup,'_flow_source_url',None) or player
         for node in soup.select('source[src]'):
-            match=re.search(r'/(\d{3,4})p?(?:[./?]|$)',node['src'])
-            if match:
-                try:files[match[1]]=custom_source_url(provider,urllib.parse.urljoin(address,node['src']),kind='media')
-                except ValueError:continue
+            try:url=custom_source_url(provider,urllib.parse.urljoin(address,node['src']),kind='media')
+            except ValueError:continue
+            path=urllib.parse.urlsplit(url).path
+            # The video ID can have as many digits as a resolution.
+            quality=re.match(r'^/(?:vid/|s[0-9]+/(?:c[0-9]+/)?)[0-9]+/([0-9]{3,4})(?:/|$)',path)
+            if not quality:
+                quality=re.fullmatch(r'([0-9]{3,4})p?',node.get('label') or node.get('title') or '',re.I) or re.search(r'/([0-9]{3,4})p?(?:[./]|$)',path)
+            if quality:files[quality[1]]=url
     return files
 
 
@@ -2678,7 +2683,7 @@ def custom_source_url(provider, value, *, kind='detail'):
                          and not host.endswith(('.localhost','.internal','.local','.test','.example','.invalid','.onion','.arpa')))
         if (parts.scheme != 'https' or parts.username or parts.password or parts.port not in (None, 443)
                 or parts.fragment or not allowed_media or not path.startswith('/')
-                or not (re.search(r'\.mp4(?:/|$)', path, re.I) or provider=='FullPorner' and host=='xiaoshenke.net' and re.fullmatch(r'/vid/[0-9]+/[0-9]{3,4}',path) or provider=='FullPorner' and re.fullmatch(r'v[0-9]+[.]xiaoshenke[.]net',host) and re.fullmatch(r'/s[0-9]+/[0-9]+/[0-9]{3,4}/[^/]+/[^/]+',path) or provider=='Porn00' and host=='www.porn00.org' and path.startswith('/get_file/'))):
+                or not (re.search(r'\.mp4(?:/|$)', path, re.I) or provider=='FullPorner' and host=='xiaoshenke.net' and re.fullmatch(r'/vid/[0-9]+/[0-9]{3,4}',path) or provider=='FullPorner' and re.fullmatch(r'v[0-9]+[.]xiaoshenke[.]net',host) and re.fullmatch(r'/s[0-9]+/(?:c[0-9]+/)?[0-9]+/[0-9]{3,4}/[^/]+/[^/]+',path) or provider=='Porn00' and host=='www.porn00.org' and path.startswith('/get_file/'))):
             raise ValueError('Source media URL is outside the provider allowlist')
     else:
         raise ValueError('Invalid source URL kind')
@@ -3158,7 +3163,7 @@ def _reference_media_open(provider,address,*,timeout,deadline=None,cancel_check=
     # rather than giving curl permission to follow an unvalidated destination.
     binary=shutil.which('curl.exe' if os.name=='nt' else 'curl')
     if not binary:raise ValueError('The standard curl media runtime is not installed')
-    for _ in range(5):
+    for hop in range(5):
         if _custom_cancelled(cancel_check,deadline):raise StopWork()
         address=custom_source_url(provider,address,kind='media')
         route=_public_media_route(address)
@@ -3186,6 +3191,7 @@ def _reference_media_open(provider,address,*,timeout,deadline=None,cancel_check=
                 address=custom_source_url(provider,urllib.parse.urljoin(address,location),kind='media')
                 response.close()
                 continue
+            if hop and code==403:raise _RedirectedMediaDenied(address,code,'Redirected media denied',{},None)
             if not 200<=code<300:raise urllib.error.HTTPError(address,code,'Provider request failed',{},None)
             # curl prints HTTP/2 fields in lowercase. Preserve case-insensitive
             # lookup and combine duplicate values before checking for conflicts.
@@ -4392,7 +4398,12 @@ def resolve_custom_media_source(provider, page_url, quality, *, cancel_check=Non
     return {'url': source_url, 'quality': selected, 'referer': page_url, 'provider': provider}
 
 
+class _RedirectedMediaDenied(urllib.error.HTTPError):
+    pass
+
+
 def custom_download_failure(error):
+    if isinstance(error,_RedirectedMediaDenied):return 'source_redirect_403'
     if re.fullmatch(r'Cloudflare verification failed \(code [1-6][0-9]{5}\)\.',str(error)):return 'source_access_challenge'
     if _browser_navigation_interrupted(error):return 'source_navigation_interrupted'
     if any(cls.__module__.startswith('playwright.') for cls in type(error).__mro__) and 'has been closed' in str(error):return 'source_browser_closed'
@@ -4473,6 +4484,7 @@ def _source_media_length(headers):
     if values and (any(not re.fullmatch(r'[0-9]+',part) for part in values) or len({int(part) for part in values})!=1):
         raise ValueError('Provider video has inconsistent size headers')
     total=int(values[0]) if values else 0
+    if values and not total:raise ValueError('Provider video transfer ended before completion')
     byte_range=headers.get('Content-Range')
     if byte_range:
         match=re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+)',byte_range.strip())
@@ -4528,17 +4540,23 @@ def download_custom_media_source(provider, page_url, quality, folder, cancel, pr
                         prefix.extend(piece[:512-len(prefix)])
                         if bytes(prefix).removeprefix(b'\xef\xbb\xbf').lstrip().lower().startswith((b'<!doctype html',b'<html',b'<head>',b'<body>',b'#extm3u')):
                             raise ValueError('Provider response was not a video stream')
+                    if total and done + len(piece) > total:
+                        raise ValueError('Provider video has inconsistent size headers')
                     if done + len(piece) > free_bytes:
                         raise ValueError('Provider video exceeds available runner storage')
                     output.write(piece)
                     done += len(piece)
-                    if done >= next_report or done == total:
+                    if done >= next_report and done != total:
                         progress(done, total, 0, 'bytes')
                         next_report = done + 256*1024
                 output.flush()
                 os.fsync(output.fileno())
             if done <= 0 or total and done != total:
                 raise ValueError('Provider video transfer ended before completion')
+        # EOF, curl exit and disk flush must all succeed before reporting completion.
+        if _custom_cancelled(cancel.is_set,deadline):raise StopWork()
+        progress(done,total or done,0,'bytes')
+        if _custom_cancelled(cancel.is_set,deadline):raise StopWork()
         os.replace(temporary, destination)
         return destination
     except Exception:
@@ -5012,7 +5030,7 @@ class Worker:
                 exception_type=type(error).__name__
                 if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}',exception_type): exception_type='Exception'
                 print('Flow source failure provider='+provider+' operation='+operation[0]+' code='+reason+' exception='+exception_type,file=sys.stderr,flush=True)
-                status=403 if reason in {'source_http_403','source_resolve_403','source_access_challenge','source_access_blocked'} else 404 if reason=='source_http_404' else 410 if reason=='source_http_410' else 409 if reason in {'source_quality_unavailable','source_browser_missing','source_ambiguous_media'} else 502
+                status=403 if reason in {'source_http_403','source_redirect_403','source_resolve_403','source_access_challenge','source_access_blocked'} else 404 if reason=='source_http_404' else 410 if reason=='source_http_410' else 409 if reason in {'source_quality_unavailable','source_browser_missing','source_ambiguous_media','source_storage_insufficient','source_not_video'} else 502
                 raise RemoteError(status, reason, 'The selected source could not be resolved or downloaded.',
                                   operation=operation[0]) from None
         else:
@@ -5173,7 +5191,7 @@ class Worker:
             outcome='blocked' if blocked else 'retry' if error.status>=500 or error.status==429 else 'failed'
             code='dashboard_authorization_required' if dashboard_blocked else 'panel_approval_required' if blocked else error.code
             self.release(job,outcome,code)
-            safe_code=code if code in {'dashboard_authorization_required','panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete','source_settings_invalid','source_resolution_failed','source_download_failed','source_browser_missing','source_page_unavailable','source_access_challenge','source_access_blocked','source_control_missing','source_link_missing','source_storage_insufficient','source_not_video','source_timeout','source_connection_failed','source_quality_unavailable','source_ambiguous_media','source_resolve_403','source_http_403','source_http_404','source_http_410','source_http_429','source_http_500','source_http_502','source_http_503','source_http_504','source_http_failed','unsafe_download_destination'} else 'request_failed'
+            safe_code=code if code in {'dashboard_authorization_required','panel_approval_required','metadata_conflict','processing_failed','source_changed','ambiguous_output','receipt_mismatch','registration_receipt_mismatch','storage_upload_failed','download_incomplete','source_settings_invalid','source_resolution_failed','source_download_failed','source_browser_missing','source_browser_closed','source_navigation_interrupted','source_page_unavailable','source_access_challenge','source_access_blocked','source_control_missing','source_link_missing','source_storage_insufficient','source_not_video','source_timeout','source_connection_failed','source_quality_unavailable','source_ambiguous_media','source_resolve_403','source_redirect_403','source_http_403','source_http_404','source_http_410','source_http_429','source_http_500','source_http_502','source_http_503','source_http_504','source_http_failed','unsafe_download_destination'} else 'request_failed'
             asset=job['asset_id'] if re.fullmatch(r'[0-9a-fA-F-]{36}',str(job.get('asset_id') or '')) else 'unknown'
             stage=job.get('stage') if job.get('stage') in STAGES else 'unknown'
             operation=error.operation if error.operation in {'claim_transfer','sync_metadata','checkpoint','destination','heartbeat','release','panel_upload_status','panel_create_upload','panel_upload_part_grant','panel_complete_upload','panel_registration','validate_source','resolve_source','download_source'} else 'transfer'

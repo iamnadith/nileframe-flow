@@ -378,7 +378,12 @@ app.post('/api/worker/jobs/:id/release',async c=>{
   const released=await c.env.DB.prepare(`UPDATE jobs SET status=?,error=?,available_at=?,claim_hash=NULL,lease_until=NULL,updated_at=?,attempts=CASE WHEN ?=1 THEN 0 ELSE attempts END WHERE id=? AND generation=? AND claim_hash=? AND lease_until>? AND status=?`)
      .bind(state,waiting?null:input.reason,now()+(waiting?60:handoff?0:Math.min(900,2**job.attempts*5)),now(),Number(waiting),job.id,job.generation,job.claim_hash,now(),job.status).run();
   if(!released.meta.changes) throw new HTTPException(409,{message:'The job changed before release.'});
-  await appendEvent(c.env,job.id,state,{reason:input.reason,generation:job.generation},crypto.randomUUID()); return c.json({ok:true});
+  const account=c.get('account'),run=c.get('workerRun');
+  const sourceContext=input.reason.startsWith('source_')?{
+    workerType:account.startsWith('local:')?'local':isHosted(account)?'server':'github',
+    ...(!isHosted(account)&&run&&/^\d+$/.test(run)?{githubRun:run}:{})
+  }:{};
+  await appendEvent(c.env,job.id,state,{reason:input.reason,generation:job.generation,...sourceContext},crypto.randomUUID()); return c.json({ok:true});
 });
 
 app.notFound(c=>c.json({error:'Endpoint not found.'},404));

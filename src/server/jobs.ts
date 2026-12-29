@@ -117,6 +117,8 @@ export async function claimJob(env: Env, account: string, worker: string,sourceP
   const [,claimed]=await env.DB.batch([
     env.DB.prepare('SELECT pg_advisory_xact_lock(72814931)'),
     env.DB.prepare(`UPDATE jobs SET status='running',error=NULL,generation=generation+1,uploaded_bytes=CASE WHEN stage='uploading' THEN 0 ELSE uploaded_bytes END,claim_hash=?,worker_id=?,account_id=?,
+    bytes=CASE WHEN stage IN ('queued','downloading') AND sha256 IS NULL THEN 0 ELSE bytes END,
+    total_bytes=CASE WHEN stage IN ('queued','downloading') AND sha256 IS NULL THEN NULL ELSE total_bytes END,
     segments_done=NULL,segments_total=NULL,lease_until=?,attempts=attempts+1,updated_at=? WHERE id=(SELECT id FROM jobs
     WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts AND ${workerTransferDue}
     AND (media_id IS NOT NULL OR (SELECT count(*) FROM jobs active WHERE active.media_id IS NULL
@@ -184,7 +186,7 @@ export async function checkpoint(env: Env,id: string,account: string,input: z.in
       throw new HTTPException(409,{message:'Media Panel could not confirm this exact registration or processing state.'});
     if(registered)input.metadataRevision=receipt.metadataRevision;
   }
-  if(input.totalBytes && (input.bytes??job.bytes)>input.totalBytes) throw new HTTPException(400,{message:'Progress exceeds the file size.'});
+  if(total!==null && Math.max(input.bytes??0,job.bytes)>total) throw new HTTPException(400,{message:'Progress exceeds the file size.'});
   const statement=env.DB.prepare(`UPDATE jobs SET stage=?,status=?,bytes=greatest(bytes,?),uploaded_bytes=greatest(uploaded_bytes,?),total_bytes=coalesce(?,total_bytes),sha256=coalesce(sha256,?),
     media_id=coalesce(media_id,?),object_key=coalesce(object_key,?),metadata_revision=coalesce(?,metadata_revision),updated_at=?
     ,upload_input=coalesce(upload_input,?)
