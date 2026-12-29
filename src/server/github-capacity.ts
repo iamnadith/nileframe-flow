@@ -50,21 +50,34 @@ export async function observeWorkerRun(env:Env,account:Account,repositoryId:stri
   const identity=dispatchIdentity(run.display_title),slot=runnerSlot(run.event!,run.display_title);
   const verified=run.head_sha?await env.DB.prepare(`SELECT capacity_protocol,runner_slots FROM worker_workflows
     WHERE account_id=? AND repository_id=? AND sha=? LIMIT 1`).bind(account.id,repositoryId,run.head_sha).first<{capacity_protocol:number;runner_slots:number}>():null;
-  const protocol=verified?.capacity_protocol===capacityProtocol&&slot!==null&&slot<=verified.runner_slots?capacityProtocol:0;
+  // GitHub may omit the computed run title while a run is queued. Source
+  // verification and knowledge of its slot are separate facts: keep charging
+  // an unknown slot, without treating a verified workflow as arbitrary code.
+  const trusted=verified?.capacity_protocol===capacityProtocol&&Number.isInteger(verified.runner_slots)&&verified.runner_slots>0&&verified.runner_slots<=5;
+  const protocol=trusted&&slot!==null&&slot<=verified!.runner_slots?capacityProtocol:0;
+  const admission=trusted?run.head_sha!:null,budget=trusted?verified!.runner_slots:null;
   const state=run.status==='completed'?'completed':'observed';
   const updated=identity&&await env.DB.prepare(`UPDATE dispatches SET run_id=?,state=?,updated_at=?,repository_id=coalesce(repository_id,?),
     absence_count=0,absence_first_at=NULL,absence_last_at=NULL,absence_first_evidence=NULL,absence_last_evidence=NULL,
     retired_at=NULL,retirement_reason=NULL
     WHERE id=? AND account_id=? AND kind='dispatch' AND (repository_id IS NULL OR repository_id=?)
     AND (run_id IS NULL OR run_id=?) AND state<>'completed'
-    AND (capacity_protocol=0 OR slot=?) RETURNING id`)
-    .bind(String(run.id),state,now(),repositoryId,identity.id,account.id,repositoryId,String(run.id),slot).first();
+    AND (capacity_protocol=0 OR slot=? AND admission_sha=?) RETURNING id`)
+    .bind(String(run.id),state,now(),repositoryId,identity.id,account.id,repositoryId,String(run.id),slot,run.head_sha??null).first();
+  if(updated)await env.DB.prepare(`UPDATE dispatches SET state='completed',updated_at=?,retirement_reason='matched_durable_dispatch'
+    WHERE account_id=? AND repository_id=? AND run_id=? AND kind<>'dispatch' AND state<>'completed'`)
+    .bind(now(),account.id,repositoryId,String(run.id)).run();
+  // Refresh an existing observation as GitHub fills in its title or a source
+  // pin becomes available. INSERT ... WHERE NOT EXISTS cannot perform this.
+  if(!updated)await env.DB.prepare(`UPDATE dispatches SET state=?,updated_at=?,slot=?,capacity_protocol=?,admission_sha=?,runner_slots=?
+    WHERE account_id=? AND repository_id=? AND run_id=? AND kind<>'dispatch' AND state<>'completed'`)
+    .bind(state,now(),slot,protocol,admission,budget,account.id,repositoryId,String(run.id)).run();
   if(!updated)await env.DB.prepare(`INSERT INTO dispatches(id,account_id,state,run_id,created_at,updated_at,repository_id,slot,capacity_protocol,kind,admission_sha,runner_slots)
     SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM dispatches WHERE repository_id=? AND run_id=?)
     ON CONFLICT(id)
     DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at WHERE dispatches.state<>'completed'`)
     .bind('run:'+repositoryId+':'+run.id,account.id,state,String(run.id),now(),now(),repositoryId,slot,protocol,
-      run.event==='schedule'?'probe':'external',protocol===capacityProtocol?(run.head_sha??null):null,protocol===capacityProtocol?verified!.runner_slots:null,repositoryId,String(run.id)).run();
+      run.event==='schedule'?'probe':'external',admission,budget,repositoryId,String(run.id)).run();
   if(state==='completed')await env.DB.prepare("UPDATE dispatches SET state='completed',updated_at=? WHERE account_id=? AND repository_id=? AND run_id=?")
     .bind(now(),account.id,repositoryId,String(run.id)).run();
 }

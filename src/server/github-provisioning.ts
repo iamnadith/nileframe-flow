@@ -200,7 +200,9 @@ async function publish(env:Env,account:Account,key:string){
     // Old repository provenance must outlive authorization grace: its separate
     // GitHub concurrency groups can otherwise silently escape account capacity.
     env.DB.prepare(`DELETE FROM worker_workflows h USING accounts a WHERE h.account_id=a.id
-      AND h.repository_id=a.repository_id AND h.expires_at<=?`).bind(now()),
+      AND h.repository_id=a.repository_id AND h.expires_at<=?
+      AND NOT EXISTS(SELECT 1 FROM dispatches d WHERE d.account_id=h.account_id AND d.repository_id=h.repository_id
+        AND d.state<>'completed' AND (d.admission_sha=h.sha OR d.admission_sha IS NULL))`).bind(now()),
   ]);
   if(!saved.meta.changes)throw new HTTPException(409,{message:'Worker admission changed during synchronization. The workflow remains disabled.'});
   // A draining account is activated only by the pool after its inventory gate.

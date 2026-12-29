@@ -2477,6 +2477,29 @@ class HQSourceAdapterContract(unittest.TestCase):
     def tearDown(self):
         runner._HQ_TRANSPORT.routes={}
 
+    def test_transient_http_server_errors_reach_browser_after_http_retries(self):
+        page=self.soup('<h1>Fixture ready</h1>')
+        for status in (408,425,500,502,503,504):
+            runner._HQ_TRANSPORT.routes={}
+            error=urllib.error.HTTPError('https://hqporner.com/',status,'fixture',{},None)
+            with patch.object(runner,'_hq_http_html',side_effect=error),patch.object(runner,'_hq_rendered_html',return_value=page) as browser,patch.object(runner,'custom_playwright_available',return_value=True):
+                self.assertIs(runner._hq_html('https://hqporner.com/'),page)
+                browser.assert_called_once()
+
+    def test_terminal_http_errors_do_not_trigger_browser_retries(self):
+        for status in (400,401,404,410,429):
+            error=urllib.error.HTTPError('https://hqporner.com/',status,'fixture',{},None)
+            with patch.object(runner,'_hq_http_html',side_effect=error),patch.object(runner,'_hq_rendered_html') as browser,patch.object(runner,'custom_playwright_available',return_value=True):
+                with self.assertRaises(urllib.error.HTTPError):runner._hq_html('https://hqporner.com/')
+                browser.assert_not_called()
+
+    def test_preferred_browser_failover_preserves_flow_control_errors(self):
+        runner._HQ_TRANSPORT.routes={'hqporner.com':runner.time.monotonic()+300}
+        control=runner.RemoteError(401,'invalid_worker')
+        with patch.object(runner,'_hq_rendered_html',side_effect=ConnectionError('fixture')),patch.object(runner,'_hq_http_html',side_effect=control),patch.object(runner,'custom_playwright_available',return_value=True):
+            with self.assertRaises(runner.RemoteError) as caught:runner._hq_html('https://hqporner.com/')
+            self.assertIs(caught.exception,control)
+
     def test_stream_timeout_base_exception_retries_and_discards_cached_http(self):
         from curl_cffi.requests.exceptions import RequestException
         from unittest.mock import MagicMock
@@ -2620,7 +2643,9 @@ class HQSourceAdapterContract(unittest.TestCase):
         with patch.object(runner,'_hq_http_html',side_effect=runner.StopWork()) as http,patch.object(runner,'_hq_rendered_html',return_value=page) as browser,patch.object(runner,'custom_playwright_available',return_value=True):
             deadline=runner.time.monotonic()+60
             self.assertIs(runner._hq_html('https://hqporner.com/',deadline=deadline),page)
-            self.assertLess(http.call_args.kwargs['deadline'],deadline-40)
+            # The reference's 20-second HTTP budget still leaves about forty
+            # seconds for Chrome; allow ordinary call/setup clock overhead.
+            self.assertLess(http.call_args.kwargs['deadline'],deadline-39)
             browser.assert_called_once()
         runner._HQ_TRANSPORT.routes={}
         cancelled=[False]
@@ -2934,6 +2959,18 @@ class HostedSourceParityRegression(unittest.TestCase):
         page.bring_to_front.assert_not_called()
         self.assertEqual(worker.api.call_args.args,('/verification/fixture/close',{'completed':False}))
 
+    def test_accepted_recent_gestures_survive_new_frames_but_expired_or_future_inputs_do_not(self):
+        from unittest.mock import MagicMock
+        for stamp,version,expected in [(runner.time.time(),1,True),(str(runner.time.time()),1,True),(runner.time.time()-20,10,False),(runner.time.time(),11,False),('invalid',10,False)]:
+            page=MagicMock();worker=MagicMock();worker.stop.is_set.return_value=False
+            worker.deadline=runner.time.monotonic()+600
+            page.viewport_size={'width':1280,'height':720};page.screenshot.return_value=b'\xff\xd8\xfffixture'
+            page.title.return_value='Just a moment...';page.content.return_value='<title>Just a moment...</title>'
+            worker.api.side_effect=[{'id':'fixture'},{'active':True,'viewedAt':runner.time.time(),'frameVersion':10,'inputs':[{'id':1,'frame_version':version,'created_at':stamp,'kind':'click','x':12,'y':34}]},{'active':False},{}]
+            with patch.object(runner._VERIFICATION,'worker',worker,create=True):
+                self.assertFalse(runner._manual_source_verification(page,'LocalFixture','h1'))
+            self.assertEqual(page.mouse.click.call_count,int(expected))
+
     def test_hq_browser_state_survives_idle_close_without_being_given_to_other_sites(self):
         import types,sys
         from unittest.mock import MagicMock
@@ -3068,6 +3105,11 @@ class HostedSourceParityRegression(unittest.TestCase):
             self.assertEqual(response.close.call_count,2)
             session.close.assert_not_called()
             runner._SOURCE_HTTP.state['last_used']-=31
+            runner.close_source_http(idle_only=True)
+            session.close.assert_not_called()
+            with runner._hq_open(response.url):pass
+            factory.assert_called_once()
+            runner._SOURCE_HTTP.state['last_used']-=3601
             runner.close_source_http(idle_only=True)
             session.close.assert_called_once()
 

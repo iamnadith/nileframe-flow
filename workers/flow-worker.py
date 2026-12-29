@@ -2690,7 +2690,14 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
                 if not challenged():break
                 version=int(action.get('frame_version',0))
                 current=int(result.get('frameVersion',0))
-                if current-2<=version<=current:
+                # The API already validates the displayed frame on acceptance.
+                # A subsequent screenshot must not silently invalidate that
+                # accepted gesture before delivery. Bound its queue age instead.
+                stamp=action.get('created_at')
+                try:age=time.time()-float(stamp) if stamp is not None else None
+                except (ValueError,TypeError,OverflowError):age=float('inf')
+                recent=0<=age<=15 if age is not None else current-2<=version
+                if 1<=version<=current and recent:
                     if action.get('kind') in {'click','move'} and 0<=action.get('x',-1)<viewport['width'] and 0<=action.get('y',-1)<viewport['height']:
                         page.bring_to_front()
                         if action['kind']=='move':page.mouse.move(action['x'],action['y'])
@@ -2897,6 +2904,7 @@ class _SourceResponse:
 
 
 _SOURCE_HTTP = threading.local()
+_SOURCE_HTTP_IDLE_SECONDS = 3600
 
 
 def _discard_source_http(session):
@@ -2909,7 +2917,7 @@ def _discard_source_http(session):
 
 def close_source_http(*,idle_only=False):
     state=getattr(_SOURCE_HTTP,'state',None)
-    if not state or idle_only and time.monotonic()-state['last_used']<30:return
+    if not state or idle_only and time.monotonic()-state['last_used']<_SOURCE_HTTP_IDLE_SECONDS:return
     _discard_source_http(state['session'])
 
 
@@ -3010,7 +3018,7 @@ def _curl_source_open(address,*,validate,referer,timeout,headers=None,reuse_sess
     options={'Referer':referer,**(headers or {})}
     state=getattr(_SOURCE_HTTP,'state',None) if reuse_session else None
     key=(urllib.parse.urlsplit(address).hostname,tuple(sorted(options.items())))
-    if state and (state['key']!=key or time.monotonic()-state['last_used']>=30):close_source_http();state=None
+    if state and (state['key']!=key or time.monotonic()-state['last_used']>=_SOURCE_HTTP_IDLE_SECONDS):close_source_http();state=None
     def new_session(curl_options=None):
         return requests.Session(impersonate='chrome',http_version='v2',trust_env=False,headers=options,curl_options=curl_options or {})
     session=None if pin_media else state['session'] if state else new_session()
@@ -3074,7 +3082,7 @@ def _hq_html(address,*,kind='listing',cancel_check=None,deadline=None):
     host=urllib.parse.urlsplit(address).hostname
     browser_ready=custom_playwright_available()
     prefer_browser=browser_ready and routes.get(host,0)>time.monotonic()
-    def http(seconds=12):
+    def http(seconds=20):
         # Leave time for Chrome instead of spending the entire claim on HTTP
         # retries when both transports are installed.
         limit=min(deadline or float('inf'),time.monotonic()+seconds) if browser_ready else deadline
@@ -3091,7 +3099,7 @@ def _hq_html(address,*,kind='listing',cancel_check=None,deadline=None):
             if isinstance(browser_error,urllib.error.HTTPError) and browser_error.code in {404,410,429}:raise
             # A broken browser session should not strand a now-working HTTP path.
             try:soup=http(30)
-            except StopWork:raise
+            except (StopWork,RemoteError):raise
             except Exception:raise browser_error from None
             routes.pop(host,None)
             return soup
@@ -3105,7 +3113,8 @@ def _hq_html(address,*,kind='listing',cancel_check=None,deadline=None):
         challenge=isinstance(error,ValueError) and str(error) in {
             'Provider access challenge; automatic browsing is disabled',
             'Provider blocked this worker; no interactive verification is available'}
-        unavailable=(not isinstance(error,urllib.error.HTTPError)
+        unavailable=(isinstance(error,urllib.error.HTTPError) and error.code in {408,425,500,502,503,504}
+                     or not isinstance(error,urllib.error.HTTPError)
                      and (isinstance(error,(CurlConnectionError,CurlTimeout,TimeoutError,ConnectionError,urllib.error.URLError)) or _curl_transient_failure(error)))
         if not browser_ready or not (denied or challenge or unavailable):raise
         if _custom_cancelled(cancel_check,deadline):raise StopWork()

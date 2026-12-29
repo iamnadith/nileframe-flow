@@ -69,7 +69,7 @@ verificationWorkerRoutes.post('/verification/:id/events',async c=>{
       AND state='waiting' AND expires_at>? AND updated_at>?),
     drained AS (DELETE FROM browser_verification_inputs WHERE verification_id IN (SELECT id FROM owned) AND id<=?)
     SELECT viewed_at,frame_version,coalesce((SELECT jsonb_agg(action ORDER BY action.id) FROM
-      (SELECT id,kind,x,y,key,frame_version FROM browser_verification_inputs WHERE verification_id IN (SELECT id FROM owned) AND id>? ORDER BY id LIMIT 20) action),'[]'::jsonb) AS inputs FROM owned`)
+      (SELECT id,kind,x,y,key,frame_version,created_at FROM browser_verification_inputs WHERE verification_id IN (SELECT id FROM owned) AND id>? ORDER BY id LIMIT 20) action),'[]'::jsonb) AS inputs FROM owned`)
     .bind(id.parse(c.req.param('id')),c.get('account'),c.get('workerRun'),now(),now()-45,ack,ack)
     .first<{viewed_at:number;frame_version:number;inputs:unknown[]}>();
   return c.json(row?{active:true,viewedAt:row.viewed_at,frameVersion:row.frame_version,inputs:row.inputs}:{active:false,inputs:[]});
@@ -85,7 +85,7 @@ verificationWorkerRoutes.post('/verification/:id/frame',async c=>{
   ]);
   const row=updated.results[0] as {viewed_at:number;frame_version:number}|undefined;
   if(!row)return c.json({active:false,inputs:[]});
-  const inputs=await c.env.DB.prepare('SELECT id,kind,x,y,key,frame_version FROM browser_verification_inputs WHERE verification_id=? AND id>? ORDER BY id LIMIT 20').bind(session,input.ack).all();
+  const inputs=await c.env.DB.prepare('SELECT id,kind,x,y,key,frame_version,created_at FROM browser_verification_inputs WHERE verification_id=? AND id>? ORDER BY id LIMIT 20').bind(session,input.ack).all();
   return c.json({active:true,viewedAt:row.viewed_at,frameVersion:row.frame_version,inputs:inputs.results});
 });
 verificationWorkerRoutes.post('/verification/:id/close',async c=>{

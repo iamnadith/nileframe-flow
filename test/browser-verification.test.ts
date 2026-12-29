@@ -70,6 +70,7 @@ test('remote verification is authenticated, isolated, bounded and clears browser
     await body(await call('/verification/'+opened.id+'/input',{kind:'key',frameVersion:1,key:'Control+L'},undefined,true),400);
     await body(await call('/verification/'+opened.id+'/input',{kind:'click',frameVersion:1,x:10,y:10},undefined,true));
     const pushed=await body(await call('/worker/verification/'+opened.id+'/frame',frame,browser));assert.equal(pushed.inputs.length,1);assert.equal(pushed.inputs[0].x,10);
+    assert.ok(Number(pushed.inputs[0].created_at)>=now()-15,'Accepted input carries its original server timestamp across new frames');
     const ack=Number(pushed.inputs[0].id);
     const drained=await body(await call('/worker/verification/'+opened.id+'/frame',{...frame,ack},browser));assert.equal(drained.inputs.length,0);
     for(let n=0;n<3;n++)await body(await call('/worker/verification/'+opened.id+'/frame',{...frame,ack},browser));
@@ -86,6 +87,7 @@ test('remote verification is authenticated, isolated, bounded and clears browser
     const polled=await body(await call('/worker/verification/'+opened.id+'/events',{ack:0},browser));
     assert.equal(polled.inputs.length,13);assert.equal(polled.inputs[0].kind,'move');assert.equal(polled.inputs.at(-1).kind,'click');
     assert.equal(polled.frameVersion,version);assert.equal(polled.image,undefined);
+    assert.ok(Number(polled.inputs[0].created_at)>=now()-15);
     const drained=await body(await call('/worker/verification/'+opened.id+'/events',{ack:Number(polled.inputs.at(-1).id)},browser));
     assert.equal(drained.inputs.length,0);assert.equal(drained.frameVersion,version);
   });
@@ -132,6 +134,7 @@ with sync_playwright() as p:
  try:
   page=b.new_page(viewport={'width':640,'height':360})
   page.goto(config['origin']+'/fixture',wait_until='domcontentloaded',timeout=10000)
+  page.frame_locator('iframe').locator('button').wait_for(state='visible',timeout=10000)
   worker=w.Worker(config['origin'],config['token'],'.runtime',allow_loopback=True,max_seconds=90)
   w._VERIFICATION.worker=worker
   result=w._manual_source_verification(page,'LocalFixture','h1',deadline=time.monotonic()+60)
@@ -153,7 +156,7 @@ with sync_playwright() as p:
       assert.ok(active,'The actual worker must publish a browser frame. '+errors+output);
       await body(await call('/verification/'+active.id+'/input',{kind:'move',frameVersion:active.frame_version,x:25,y:50},undefined,true));
       await body(await call('/verification/'+active.id+'/input',{kind:'click',frameVersion:active.frame_version,x:60,y:45},undefined,true));
-      const code=await Promise.race([finished,delay(15000).then(()=>{throw Error('The worker did not resume.');})]);
+      const code=await Promise.race([finished,delay(15000).then(()=>{throw Error('The worker did not resume. Fixture output: '+output+'; fixture errors: '+errors);})]);
       assert.equal(code,0,errors);assert.match(output,/"completed": true/);assert.match(output,/Fixture ready/);assert.match(output,/"observedMove": true/);
       assert.equal(await db.prepare('SELECT frame FROM browser_verifications WHERE id=?').bind(active.id).first('frame'),null);
     }finally{if(child.exitCode===null)child.kill();await new Promise<void>(resolve=>server.close(()=>resolve()));}

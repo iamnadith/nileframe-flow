@@ -113,8 +113,11 @@ export async function exchangeRunner(env:Env,raw:unknown){
   const token=await stableToken(env,'nileframe-flow-worker-credential-v1',JSON.stringify([
     env.PUBLIC_ORIGIN,account.id,account.repository_id,String(payload.run_id),run.run_attempt,confirmed.purpose
   ]));
-  const [,issued]=await env.DB.batch([
+  const [,,issued]=await env.DB.batch([
     env.DB.prepare('SELECT id FROM pool_lock WHERE id=1 FOR UPDATE'),
+    env.DB.prepare(`UPDATE dispatches SET state='completed',updated_at=?,retirement_reason='matched_durable_dispatch'
+      WHERE account_id=? AND repository_id=? AND run_id=? AND kind<>'dispatch' AND state<>'completed'`)
+      .bind(now(),account.id,account.repository_id,String(payload.run_id)),
     env.DB.prepare(`WITH active AS (
       SELECT DISTINCT w.run_id,w.account_id FROM worker_credentials w
       JOIN dispatches d ON d.run_id=w.run_id AND d.account_id=w.account_id
