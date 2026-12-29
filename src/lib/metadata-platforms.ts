@@ -1,8 +1,8 @@
 /** Adapter output capabilities. Conditional means a video may omit the value. */
-export const metadataPlatformIds=['jav','HQPorner','JOSPorn','JoysPorn','RexPorn','FullPorn'] as const;
+export const metadataPlatformIds=['jav','HQPorner','JOSPorn','JoysPorn','RexPorn','Porn00','PornHD8K','FullPorner','CzechVideo','JAVGuru','FullPorn'] as const;
 export type MetadataPlatform=typeof metadataPlatformIds[number];
 export type PlatformField={id:string;label:string;type:'text'|'list'|'number';originalName:string;availability:'supported'|'conditional';providers?:string[]};
-export const metadataPlatforms=metadataPlatformIds.map(id=>({id,label:id==='jav'?'JAV release lookup':id}));
+export const metadataPlatforms=metadataPlatformIds.map(id=>({id,label:id==='jav'?'JAV release lookup':id==='JAVGuru'?'JAV.guru':id}));
 const labels:Record<string,string>={title:'Title',description:'Description',performers:'Performers',tags:'Genres / tags',studio:'Studio',referenceCode:'Release',director:'Director',series:'Series',label:'Label',releaseDate:'Release date',releaseYear:'Release year',duration:'Runtime (source)',durationMinutes:'Duration (minutes)',publishedAt:'Source publication time',sourcePublicationLabel:'Source publication label',originalTitle:'Original title'};
 const lists=new Set(['performers','tags']);
 const numbers=new Set(['durationMinutes','publishedAt']);
@@ -24,6 +24,11 @@ const siteNames:Record<Exclude<MetadataPlatform,'jav'>,Record<string,string>>={
   JOSPorn:{description:'description / .story_description',performers:'actor / story_description → Pornstars',tags:'genre / .contentlist → category links',studio:'productionCompany (structured data)'},
   JoysPorn:{performers:'actor / .vid_info → models, pornstars',tags:'genre / .vid_info → tags',studio:'productionCompany (structured data)',duration:'duration / .vid_info → Duration'},
   RexPorn:{performers:'actor / #info_v → pornstar',tags:'genre / #info_v → videos',studio:'productionCompany / #info_v → channel'},
+  Porn00:{performers:'Stars / star-name',tags:'Categories / category-name and tags-name',studio:'productionCompany',duration:'Video info runtime',sourcePublicationLabel:'uploadDate / time'},
+  PornHD8K:{performers:'Movie actors / actor',tags:'Movie categories',studio:'productionCompany',duration:'Runtime / duration',sourcePublicationLabel:'Movie date / uploadDate'},
+  FullPorner:{performers:'Pornstar links / video info',tags:'Categories / tags',studio:'productionCompany',duration:'Video info runtime',sourcePublicationLabel:'Video date / uploadDate'},
+  CzechVideo:{performers:'Story cast after introductory paragraph',tags:'Story tags',studio:'productionCompany',duration:'Duration in news text',sourcePublicationLabel:'Story date / time'},
+  JAVGuru:{performers:'Actress and actor credits',tags:'WordPress tags',studio:'productionCompany',duration:'duration / runtime',sourcePublicationLabel:'Release Date in infometa'},
   FullPorn:{description:'description / .block-details .description',performers:'actor / .block-details → models',tags:'genre / .block-details → categories',studio:'productionCompany / .block-details → sites'},
 };
 export function fieldsForMetadataPlatform(platform:MetadataPlatform,providers:readonly string[]=[]):PlatformField[]{
@@ -45,7 +50,7 @@ export function commonMetadataFields(platforms:readonly MetadataPlatform[],provi
   return fieldsForMetadataPlatform(platforms[0],providers).filter(field=>platforms.every(platform=>fieldsForMetadataPlatform(platform,providers).some(candidate=>candidate.id===field.id)));
 }
 export function metadataPlatformForUrl(value:string):MetadataPlatform{
-  try{const host=new URL(value).hostname.replace(/^(?:www|m)\./,'');return ({'hqporner.com':'HQPorner','josporn.club':'JOSPorn','joysporn.com':'JoysPorn','rexporn.pro':'RexPorn','fullporn.to':'FullPorn'} as Record<string,MetadataPlatform>)[host]??'jav';}catch{return 'jav';}
+  try{const host=new URL(value).hostname.replace(/^(?:www|m)\./,'');return ({'hqporner.com':'HQPorner','josporn.club':'JOSPorn','joysporn.com':'JoysPorn','rexporn.pro':'RexPorn','porn00.org':'Porn00','en8.pornhd8k.me':'PornHD8K','fullporner.com':'FullPorner','czechvideo.net':'CzechVideo','jav.guru':'JAVGuru','fullporn.to':'FullPorn'} as Record<string,MetadataPlatform>)[host]??'jav';}catch{return 'jav';}
 }
 export function metadataPlatformForSite(site:string):MetadataPlatform{return metadataPlatformIds.includes(site as MetadataPlatform)?site as MetadataPlatform:'jav';}
 export function mappingCoversSite(mapping:{platforms?:readonly string[];system:string},site:string){

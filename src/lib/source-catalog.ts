@@ -786,5 +786,118 @@ export const sourceCatalog:SourceSite[] = [
         ]
       }
     ]
+  },
+  {
+    "id": "Porn00",
+    "name": "Porn00",
+    "type": "other",
+    "available": true,
+    "dynamicCategories": true,
+    "qualityMode": "variants",
+    "watchable": false,
+    "groups": [
+      {
+        "id": "feeds",
+        "name": "Feeds",
+        "targets": [
+          {
+            "id": "feed:latest",
+            "name": "Home"
+          },
+          {
+            "id": "feed:popular",
+            "name": "Popular"
+          },
+          {
+            "id": "feed:top-rated",
+            "name": "Top rated"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "PornHD8K",
+    "name": "PornHD8K",
+    "type": "other",
+    "available": true,
+    "dynamicCategories": true,
+    "qualityMode": "none",
+    "watchable": false,
+    "groups": [
+      {
+        "id": "feeds",
+        "name": "Feeds",
+        "targets": [
+          {
+            "id": "feed:latest",
+            "name": "Home"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "FullPorner",
+    "name": "FullPorner",
+    "type": "other",
+    "available": true,
+    "dynamicCategories": true,
+    "qualityMode": "variants",
+    "watchable": false,
+    "groups": [
+      {
+        "id": "feeds",
+        "name": "Feeds",
+        "targets": [
+          {
+            "id": "feed:latest",
+            "name": "Home"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "CzechVideo",
+    "name": "CzechVideo",
+    "type": "other",
+    "available": true,
+    "dynamicCategories": true,
+    "qualityMode": "none",
+    "watchable": false,
+    "groups": [
+      {
+        "id": "feeds",
+        "name": "Feeds",
+        "targets": [
+          {
+            "id": "feed:latest",
+            "name": "Home"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "JAVGuru",
+    "name": "JAV.guru",
+    "type": "jav",
+    "available": true,
+    "dynamicCategories": true,
+    "qualityMode": "none",
+    "watchable": false,
+    "groups": [
+      {
+        "id": "feeds",
+        "name": "Feeds",
+        "targets": [
+          {
+            "id": "feed:latest",
+            "name": "Home"
+          }
+        ]
+      }
+    ]
   }
 ];

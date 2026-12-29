@@ -112,7 +112,7 @@ try{
   await browseTab.waitFor();
   assert.equal(await browseTab.getAttribute('aria-selected'),'true');
   const catalog=await json(await page.request.get(origin+'/api/browse/catalog'));
-  assert.deepEqual(catalog.sites.map(site=>site.id).sort(),['FullPorn','HQPorner','JOSPorn','JableTV','JoysPorn','MissAV','RexPorn','SupJav'].sort());
+  assert.deepEqual(catalog.sites.map(site=>site.id).sort(),['Porn00','PornHD8K','FullPorner','CzechVideo','JAVGuru','FullPorn','HQPorner','JOSPorn','JableTV','JoysPorn','MissAV','RexPorn','SupJav'].sort());
   assert.deepEqual(catalog.sites.filter(site=>site.type==='jav'&&site.available).map(site=>site.id).sort(),['JableTV','MissAV','SupJav']);
   assert.deepEqual(catalog.sites.filter(site=>site.type==='other'&&site.available).map(site=>site.id).sort(),['FullPorn','JoysPorn','RexPorn']);
   assert.deepEqual(catalog.sites.filter(site=>!site.available).map(site=>site.id).sort(),['HQPorner','JOSPorn']);

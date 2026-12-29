@@ -624,7 +624,8 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     await expect(await call('/worker/claim',{workerId:'wrong-role'},browseToken),403);
     await expect(await call('/worker/metadata/claim',{},browseToken),403);
     const catalog=await expect(await call('/browse/catalog'),200);
-    assert.equal(catalog.sites.length,8);
+    assert.equal(catalog.sites.length,13);
+    assert.equal(catalog.sites.find((site:{id:string})=>site.id==='JAVGuru')?.type,'jav');
     assert.ok(!catalog.sites.some((site:{id:string})=>['Hanime1','Huangguo'].includes(site.id)));
     assert.equal(catalog.sites.find((site:{id:string})=>site.id==='JoysPorn')?.available,true);
     assert.equal(catalog.sites.find((site:{id:string})=>site.id==='FullPorn')?.qualityMode,'variants');

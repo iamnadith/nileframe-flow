@@ -15,7 +15,7 @@ export function configurationSourceSite(value:string):string|undefined{
   if(['missav.ws','missav.ai','missav.live','missav123.com'].includes(host))return 'MissAV';
   return ({'supjav.com':'SupJav',
     'hqporner.com':'HQPorner','m.hqporner.com':'HQPorner','josporn.club':'JOSPorn',
-    'joysporn.com':'JoysPorn','rexporn.pro':'RexPorn','fullporn.to':'FullPorn'} as Record<string,string>)[host];
+    'joysporn.com':'JoysPorn','rexporn.pro':'RexPorn','porn00.org':'Porn00','en8.pornhd8k.me':'PornHD8K','fullporner.com':'FullPorner','czechvideo.net':'CzechVideo','jav.guru':'JAVGuru','fullporn.to':'FullPorn'} as Record<string,string>)[host];
 }
 
 export function configurationPresetId(settings:TransferConfigurationSettings,panelId:string,site?:string):string|undefined{

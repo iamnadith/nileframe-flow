@@ -59,6 +59,18 @@ NON_JAV_SITES = [
 ]
 
 
+
+for site in ['Porn00','PornHD8K','FullPorner','CzechVideo','JAVGuru']:
+    direct = site in {'Porn00','FullPorner'}
+    targets = [{'id':'feed:latest','name':'Home'}]
+    if site == 'Porn00':
+        targets.extend([{'id':'feed:popular','name':'Popular'}, {'id':'feed:top-rated','name':'Top rated'}])
+    NON_JAV_SITES.append(dict(id=site, name='JAV.guru' if site=='JAVGuru' else site,
+        type='jav' if site=='JAVGuru' else 'other', available=True, dynamicCategories=True,
+        qualityMode='variants' if direct else 'none', watchable=False,
+        groups=[dict(id='feeds',name='Feeds',targets=targets)]))
+
+
 def catalog():
     set_lang('en')
     result = []

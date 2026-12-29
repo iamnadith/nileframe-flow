@@ -2,7 +2,7 @@ import {HTTPException} from 'hono/http-exception';
 import {Hono} from 'hono';
 import {z} from 'zod';
 import {metadataMappingSnapshot,metadataMappingSnapshotInput} from './metadata-mappings';
-import {sourceMetadataProvider,sourceMetadataForUrl} from './metadata-source';
+import {nativeJavSource,sourceMetadataProvider,sourceMetadataForUrl} from './metadata-source';
 import {boundedJson,now} from './security';
 import {queueInitialMetadata} from './metadata-preferences';
 import type {Env,ContextEnv} from './types';
@@ -15,7 +15,7 @@ export function assertMappingSource(snapshot:MetadataMappingSnapshot,sourceUrl:s
 }
 
 /** Result-side enforcement accompanies worker negotiation; it is not trust in a header. */
-export function candidateMatchesMapping(snapshot:unknown,value:{provider:string;patch:Record<string,unknown>;provenance:Record<string,{provider:string}>},sourceUrl:string){
+export function candidateMatchesMapping(snapshot:unknown,value:{provider:string;patch:Record<string,unknown>;provenance:Record<string,{provider:string;sourceUrl?:string}>},sourceUrl:string){
   if(snapshot===null||snapshot===undefined)return true; // Existing legacy work has no authored provider restriction.
   const parsed=metadataMappingSnapshotInput.safeParse(snapshot);if(!parsed.success)return false;
   const selected=parsed.data;
@@ -23,7 +23,7 @@ export function candidateMatchesMapping(snapshot:unknown,value:{provider:string;
   if(selected.system==='source'||selected.system==='by-source'&&ownSource)return sourceMetadataProvider(value.provider);
   if(sourceMetadataProvider(value.provider))return false;
   if(value.provider!=='multi-source'&&!selected.providers.includes(value.provider as typeof selected.providers[number]))return false;
-  return Object.keys(value.patch).every(field=>!value.provenance[field]||selected.providers.includes(value.provenance[field].provider as typeof selected.providers[number]));
+  return Object.keys(value.patch).every(field=>!value.provenance[field]||nativeJavSource(sourceUrl,value.provenance[field].provider,value.provenance[field].sourceUrl)||selected.providers.includes(value.provenance[field].provider as typeof selected.providers[number]));
 }
 
 /** Resolve operator intent once and persist the full authored definition. */

@@ -9,13 +9,21 @@ import {queueInitialMetadata} from './metadata-preferences';
 import {sourceTransferCompatibleSql} from './source-protocol';
 import {sourceQualityInput} from '../lib/source-quality';
 
-const hosts=['jable.tv','fs1.app','jablet.com','jablet.tv','supjav.com','missav.ws','missav.ai','missav.live','missav123.com','www.missav.ws','www.missav.ai','www.missav.live','www.missav123.com',
+const adapterPaths:Record<string,RegExp>={
+  'www.porn00.org':/^\/video\/[A-Za-z0-9_\/-]+$/,
+  'en8.pornhd8k.me':/^\/movies\/[A-Za-z0-9_.\/-]+$/,
+  'fullporner.com':/^\/watch\/[A-Za-z0-9_\/-]+$/,
+  'czechvideo.net':/^\/[A-Za-z0-9_\/-]+[.]html$/,
+  'jav.guru':/^\/[0-9]+\/[A-Za-z0-9_-]+\/?$/,
+};
+const hosts=[...Object.keys(adapterPaths),'jable.tv','fs1.app','jablet.com','jablet.tv','supjav.com','missav.ws','missav.ai','missav.live','missav123.com','www.missav.ws','www.missav.ai','www.missav.live','www.missav123.com',
   'josporn.club','www.josporn.club','joysporn.com','www.joysporn.com','rexporn.pro','www.rexporn.pro','fullporn.to','www.fullporn.to','hqporner.com','www.hqporner.com','m.hqporner.com'];
 export const qualityInput=sourceQualityInput;
 export const jobInput=z.object({sourceUrl:z.string().url().max(2048),panelId:z.string().min(1).max(200),title:z.string().trim().min(1).max(200),
   configurationId:z.uuid().optional(),configurationRevision:z.number().int().positive().optional(),metadataMappingId:z.uuid().optional(),referenceCode:z.string().trim().max(255).default(''),quality:qualityInput.default('highest')});
 export function sourceUrl(value: string, env: Env) {
   const url=new URL(value);
+  if(adapterPaths[url.hostname]&&(url.search||!adapterPaths[url.hostname].test(url.pathname)))throw new HTTPException(400,{message:'Choose a provider video detail page.'});
   if(url.username || url.password || url.hash || url.port || url.protocol!=='https:' || !hosts.includes(url.hostname)) {
     if(!(env.ALLOW_LOOPBACK==='true' && url.protocol==='http:' && ['127.0.0.1','localhost'].includes(url.hostname) && !url.username && !url.password && !url.hash))
       throw new HTTPException(400,{message:'Choose a supported HTTPS video URL.'});
@@ -31,7 +39,8 @@ export async function pinJobConfiguration(env:Env,input:{configurationId?:string
 export async function createJob(env: Env, input: z.infer<typeof jobInput>, watcherId: string|null=null,scanHash:string|null=null) {
   input={...input,configurationRevision:await pinJobConfiguration(env,input)};
   const source=new URL(input.sourceUrl),providerHost=source.hostname.replace(/^www[.]/,'');
-  const customSource=['josporn.club','joysporn.com','rexporn.pro','fullporn.to','hqporner.com','m.hqporner.com'].includes(providerHost);
+  if(['en8.pornhd8k.me','czechvideo.net','jav.guru'].includes(providerHost))throw new HTTPException(409,{message:'External playback only.'});
+  const customSource=['porn00.org','fullporner.com','josporn.club','joysporn.com','rexporn.pro','fullporn.to','hqporner.com','m.hqporner.com'].includes(providerHost);
   input={...input,referenceCode:customSource?input.referenceCode.trim():referenceCode(input.referenceCode,input.sourceUrl,input.title)};
   if(['hqporner.com','m.hqporner.com'].includes(providerHost)&&
     (!/^\/hdporn\/[0-9]+-[a-zA-Z0-9_-]+[.]html$/.test(source.pathname)||source.search))
@@ -103,12 +112,18 @@ export async function appendEvent(env: Env, jobId: string, kind: string, data: u
 export const workerTransferDue="panel_deleted_at=0 AND (media_id IS NULL OR stage NOT IN ('registered','processing','completed') OR (metadata_mapping_snapshot IS NOT NULL AND metadata_status<>'mapping_required' AND metadata_version>0 AND metadata_version<>metadata_synced_version AND NOT EXISTS(SELECT 1 FROM metadata_tasks review WHERE review.job_id=jobs.id AND review.require_review=1)))";
 export async function claimJob(env: Env, account: string, worker: string,sourceProtocol?:string) {
   const claim=random(), hash=await digest(claim);
-  // A single conditional UPDATE is the serialization point across all runners.
-  const job=await env.DB.prepare(`UPDATE jobs SET status='running',error=NULL,generation=generation+1,uploaded_bytes=CASE WHEN stage='uploading' THEN 0 ELSE uploaded_bytes END,claim_hash=?,worker_id=?,account_id=?,
+  // Serialize claim admission across worker hosts. Registered follow-up jobs
+  // do not occupy one of the four media transfer slots.
+  const [,claimed]=await env.DB.batch([
+    env.DB.prepare('SELECT pg_advisory_xact_lock(72814931)'),
+    env.DB.prepare(`UPDATE jobs SET status='running',error=NULL,generation=generation+1,uploaded_bytes=CASE WHEN stage='uploading' THEN 0 ELSE uploaded_bytes END,claim_hash=?,worker_id=?,account_id=?,
     segments_done=NULL,segments_total=NULL,lease_until=?,attempts=attempts+1,updated_at=? WHERE id=(SELECT id FROM jobs
     WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts AND ${workerTransferDue}
+    AND (media_id IS NOT NULL OR (SELECT count(*) FROM jobs active WHERE active.media_id IS NULL
+      AND active.status IN ('running','pause_requested','cancel_requested') AND active.lease_until>=?)<4)
     AND ${sourceTransferCompatibleSql(sourceProtocol)}
-    ORDER BY priority DESC,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now()).first<Job>();
+    ORDER BY priority DESC,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now(),now())]);
+  const job=claimed.results[0] as unknown as Job|undefined;
   if(!job) return null;
   await appendEvent(env,job.id,'claimed',{generation:job.generation,worker},`claim:${job.id}:${job.generation}`);
   return {...publicJob(job),claimToken:claim};

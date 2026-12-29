@@ -22,7 +22,7 @@ export type BrowseVideo={id:string;url:string;title:string;thumbnail:string;dura
 type BrowseCategory={id:string;name:string;url:string};
 type Page={id:string;provider:string;category:string;search_query:string;page_number:number;page_offset:number;
   status:string;items:string;has_next:boolean;next_offset:number|null;error:string|null;updated_at:number;fetched_at:number|null};
-const providers=z.enum(['JableTV','MissAV','SupJav','JOSPorn','JoysPorn','RexPorn','FullPorn','HQPorner']);
+const providers=z.enum(['JableTV','MissAV','SupJav','JOSPorn','JoysPorn','RexPorn','Porn00','PornHD8K','FullPorner','CzechVideo','JAVGuru','FullPorn','HQPorner']);
 const input=z.object({provider:providers,category:z.string().min(1).max(200),query:z.string().trim().max(2048).default(''),
   page:z.number().int().min(1).max(10000).default(1),offset:z.number().int().min(0).max(100000).default(0),refresh:z.boolean().default(false)})
   .superRefine((value,context)=>{
@@ -30,18 +30,20 @@ const input=z.object({provider:providers,category:z.string().min(1).max(200),que
     if(performer&&!sourcePerformerSlug(value.query))context.addIssue({code:'custom',path:['query'],message:'Enter a performer name or an HQPorner performer profile URL.'});
     if(value.query.length>120&&(!performer||!/^https:\/\//i.test(value.query)))context.addIssue({code:'custom',path:['query'],message:'Use a search or performer name of 120 characters or fewer.'});
   });
-const video=z.object({url:z.string().url().max(2048),title:z.string().trim().min(1).max(200),
+const video=z.object({streams:z.array(z.string().max(80)).max(32).optional(),url:z.string().url().max(2048),title:z.string().trim().min(1).max(200),
   thumbnail:z.string().max(2048).default(''),duration:z.string().max(64).default(''),referenceCode:z.string().max(255).default(''),
-  publishedAt:z.number().int().nonnegative().max(253402300799).nullable().optional(),metadata:metadataCandidate.optional(),
+  publishedAt:z.number().int().nonnegative().max(253402300799).nullable().optional(),metadata:metadataCandidate.optional(),javMetadata:metadataCandidate.optional(),
   quality:z.object({status:z.enum(['not_checked','available','unavailable']),options:z.array(z.union([z.string().regex(/^[1-9][0-9]{2,3}$/),z.literal('provider-default')])).max(16)}).optional()
     .superRefine((value,ctx)=>{if(value?.status==='available'&&!value.options.length)ctx.addIssue({code:'custom',message:'Available quality requires an option.'});
       if(value&&value.status!=='available'&&value.options.length)ctx.addIssue({code:'custom',message:'Unavailable quality cannot include options.'});})});
 const providerHosts:Record<string,string[]>={
   JableTV:['jable.tv','fs1.app','jablet.com','jablet.tv'],MissAV:['missav.ws','missav.ai','missav.live','missav123.com'],
   SupJav:['supjav.com'],
+Porn00:['www.porn00.org'],PornHD8K:['en8.pornhd8k.me'],FullPorner:['fullporner.com'],CzechVideo:['czechvideo.net'],JAVGuru:['jav.guru'],
   JOSPorn:['josporn.club'],JoysPorn:['joysporn.com'],RexPorn:['rexporn.pro'],FullPorn:['www.fullporn.to','fullporn.to'],HQPorner:['hqporner.com','www.hqporner.com','m.hqporner.com'],
 };
 const nonJavVideoPaths:Record<string,string[]>={
+Porn00:['/'],PornHD8K:['/'],FullPorner:['/'],CzechVideo:['/'],JAVGuru:['/'],
   JOSPorn:['/videos/'],JoysPorn:['/view/','/apapu/','/viewsing/'],RexPorn:['/watch/'],FullPorn:['/videos/'],HQPorner:['/hdporn/'],
 };
 const providerDefaultQuality=new Set(['JoysPorn','RexPorn']);
@@ -73,7 +75,7 @@ const detailProject=z.object({
   sourceIdentity:z.object({provider:z.string().max(100),sourceUrl:z.string().url().max(2048)}),
   duration:z.string().max(64).optional(),durationMinutes:z.number().finite().nonnegative().max(10000000).optional(),
   publishedAt:z.number().int().nonnegative().max(253402300799).optional(),sourcePublicationLabel:z.string().max(160).optional(),
-  publicationDatePrecision:z.enum(['day','instant','second']).optional(),fieldProvenance:metadataProvenance.optional(),
+  publicationDatePrecision:z.enum(['day','instant','second','source']).optional(),fieldProvenance:metadataProvenance.optional(),
   missingFields:z.array(z.string().max(80)).max(32).optional(),
 });
 function previewMetadata(value:MetadataCandidate,address:string){
@@ -218,6 +220,7 @@ browseRoutes.post('/browse/transfers',async c=>{
     const page=pages.find(page=>page.id===item.pageId);
     const found=page&&(JSON.parse(page.items) as BrowseVideo[]).find(video=>video.id===item.videoId);
     if(!found)throw new HTTPException(409,{message:'A selected video changed or is unavailable. Reload its source page and select it again.'});
+    if(sourceCatalog.find(site=>site.id===page.provider)?.qualityMode==='none')throw new HTTPException(409,{message:'This provider offers external playback only.'});
     const quality=item.quality??selection.quality;
     if(nonJavVideoPaths[page.provider]&&quality==='provider-default'&&!providerDefaultQuality.has(page.provider))
       throw new HTTPException(409,{message:'This site does not expose a provider-default quality option.'});
@@ -334,7 +337,7 @@ browseWorkerRoutes.post('/browse/:id/result',async c=>{
     if(result.items.length||result.hasNext||result.nextOffset!==null||!result.error&&!result.categories)
       throw new HTTPException(400,{message:'The site category response was invalid.'});
     for(const item of result.categories??[]){
-      const url=checkedSiteUrl(page.provider,sourceUrl(item.url,c.env));
+      const url=checkedSiteUrl(page.provider,item.url);
       if(!/^category:[a-z0-9][a-z0-9:_-]{0,180}$/i.test(item.id))throw new HTTPException(400,{message:'A category identifier was invalid.'});
       const previous=foundCategories.get(item.id);
       if(previous&&(previous.url!==url||previous.name!==item.name))throw new HTTPException(400,{message:'A category identifier was duplicated with different details.'});
@@ -352,6 +355,15 @@ browseWorkerRoutes.post('/browse/:id/result',async c=>{
     if(!providerHosts[page.provider].some(value=>value.replace(/^www\./,'')===host))throw new HTTPException(400,{message:'A listed video belongs to a different site.'});
     if(nonJavVideoPaths[page.provider])checkedVideoPage(page.provider,url);
     if(item.metadata&&page.category!=='__details__')throw new HTTPException(400,{message:'Metadata previews belong to source detail requests.'});
+    if(item.javMetadata){
+      const extra=item.javMetadata,proof=extra.provenance.referenceCode;
+      if(page.provider!=='JAVGuru'||page.category!=='__details__'||!item.metadata||!item.referenceCode||
+        proof?.provider!=='javguru'||proof.sourceUrl!==url||!verifiedCandidate(extra,item.referenceCode)){
+        delete item.javMetadata;
+      }else{
+        extra.projectData=z.object({releaseDate:z.string().max(255).optional(),director:z.string().max(255).optional(),series:z.string().max(255).optional(),duration:z.string().max(64).optional()}).catch({}).parse(extra.projectData);
+      }
+    }
     const metadata=item.metadata?previewMetadata(item.metadata,url):undefined;
     const id=await digest(url);
     found.set(id,{...item,...(metadata?{metadata}:{}),id,url,thumbnail:thumbnail(item.thumbnail)});

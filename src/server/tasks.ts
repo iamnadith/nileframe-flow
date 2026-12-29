@@ -145,7 +145,7 @@ workerTasks.post('/metadata/:id/result',async c=>{
     }
     return value;
   });
-  if(!automatic&&accepted.length===1&&verifiedCandidate(accepted[0],task.reference_code))accepted[0]=preserveVerifiedEnglish(accepted[0],task.metadata,task.reference_code);
+  if(!automatic&&accepted.length===1&&verifiedCandidate(accepted[0],task.reference_code,task.source_url))accepted[0]=preserveVerifiedEnglish(accepted[0],task.metadata,task.reference_code);
   const fence="id=? AND claim_hash=? AND status='"+(task.provider_scope?"scoped_running":"running")+"' AND lease_until>?";
   const args=[c.req.param('id'),await digest(input.claimToken),now()] as const;
   const candidates=accepted.map(value=>({value,id:crypto.randomUUID()}));

@@ -101,8 +101,8 @@ def serve(origin, key):
                         module.report_failure(error, phase='local session')
                         stop.wait(10)
             finally:
-                module.close_source_browser()
-                stop.set()
+                try:module._finish_source_session()
+                finally:stop.set()
 
     threads = [threading.Thread(target=process, args=(info,)) for info in session['workers']]
     print('Local hosted connected. Keep this window open. Ctrl+C disconnects.', flush=True)

@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {sourceMetadataProvider,verifiedSourceMetadata} from './metadata-source';
+import {nativeJavSource,sourceMetadataProvider,verifiedSourceMetadata} from './metadata-source';
 import {normalizeReferenceCode} from '../lib/reference-code';
 import {customGroupAssignmentsInput} from './panel-groups';
 import {nonContentTagReason} from '../lib/metadata-tags';
@@ -61,6 +61,14 @@ export function verifiedCandidate(value:z.infer<typeof metadataCandidate>,refere
   const providers:Record<string,string[]>={avdanyu:['avdanyuwiki.com','www.avdanyuwiki.com'],jav321:['jav321.com','www.jav321.com','jp.jav321.com'],avchecker:['av-checker.com','www.av-checker.com'],javdatabase:['javdatabase.com','www.javdatabase.com'],javmost:['javmost.ws','www.javmost.ws','javmost.com','www.javmost.com'],javguru:['jav.guru','www.jav.guru'],javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
   const distributors:Record<string,string[]>={fc2:['adult.contents.fc2.com'],'10musume':['www.10musume.com'],pacopacomama:['www.pacopacomama.com']};
   Object.assign(providers,distributors);
+  if(sourceUrl&&provider==='multi-source'){
+    for(const proof of Object.values(value.provenance)){
+      const name=proof.provider.trim().toLowerCase();
+      if(!name.startsWith('source-'))continue;
+      if(!nativeJavSource(sourceUrl,name,proof.sourceUrl))return false;
+      providers[name]=[new URL(sourceUrl).hostname];
+    }
+  }
   const presentation=value.projectData.presentation as {language?:string;formatVersion?:number;untranslatedFields?:unknown}|undefined;
   if(presentation?.language!=='en'||![2,3,4,5,6,7].includes(presentation.formatVersion??0))return false;
   if(Number(presentation.formatVersion)>=6){
