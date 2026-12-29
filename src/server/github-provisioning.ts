@@ -95,6 +95,7 @@ jobs:
 export const workerVersion=createHash('sha256').update(String(capacityProtocol)).update(workerSource)
   .update(workerWorkflow({PUBLIC_ORIGIN:'https://protocol.invalid'} as Env,{id:'protocol'} as Account)).digest('hex');
 export const desiredWorkerVersion=(env:Env)=>createHash('sha256').update(workerVersion).update('\n').update(env.PUBLIC_ORIGIN).digest('hex');
+export class WorkerReleaseMismatch extends HTTPException {}
 export const provision=(env:Env,a:Account)=>synchronize(env,a,publish);
 async function publish(env:Env,account:Account,key:string){
   const repository=account.repository!;
@@ -131,7 +132,7 @@ async function publish(env:Env,account:Account,key:string){
   async function verifyCanonicalScript(ref:string){
     const script=await remote<GitHubContent>('/repos/'+repository+'/contents/'+workerScriptPath+'?ref='+ref,'GET',undefined,true);
     if(!script||decode(script)!==workerSource)
-      throw new HTTPException(409,{message:'The synced Flow source differs from this deployment. Deploy the matching Flow release before dispatching; no worker code was overwritten.'});
+      throw new WorkerReleaseMismatch(409,{message:'The synced Flow source differs from this deployment. Deploy the matching Flow release before dispatching; no worker code was overwritten.'});
   }
   for(let attempt=0;attempt<3;attempt++){
     const ref=await remote<{object:{sha:string}}>('/repos/'+repository+'/git/ref/heads/'+account.branch);

@@ -306,13 +306,19 @@ browseWorkerRoutes.post('/browse/claim',async c=>{
     started AS (UPDATE browse_runtime SET manual_start_pending=0 WHERE id=1 AND manual_start_pending=1 AND (SELECT current_run FROM admission)),
     presence AS (UPDATE worker_credentials SET last_seen=?,last_activity=CASE WHEN EXISTS(SELECT 1 FROM claimed) THEN ? ELSE last_activity END
       WHERE hash=? AND (last_seen<? OR EXISTS(SELECT 1 FROM claimed)) RETURNING hash)
-    SELECT (SELECT jsonb_build_object('id',id,'provider',provider,'category',category,'query',search_query,'page',page_number,'offset',page_offset,'claimToken',?::text) FROM claimed) AS task,
+    SELECT (SELECT console_until FROM browse_runtime WHERE id=1) AS console_until,(SELECT jsonb_build_object('id',id,'provider',provider,'category',category,'query',search_query,'page',page_number,'offset',page_offset,'claimToken',?::text) FROM claimed) AS task,
       CASE WHEN (SELECT retire FROM compatibility) THEN ? WHEN (NOT (SELECT current_run FROM admission) OR (SELECT files FROM priority)) AND NOT EXISTS(SELECT 1 FROM source_pages
         WHERE status='running' AND account_id=? AND run_id IS NOT DISTINCT FROM ? AND lease_until>?)
         THEN ? ELSE (SELECT active_until FROM browse_runtime WHERE id=1) END AS "idleUntil"`)
     .bind(c.get('account'),c.get('workerRun'),isHosted(c.get('account'))?c.get('credential'):desiredWorkerVersion(c.env),now(),now()+90,now(),now(),c.get('account'),c.get('workerRun'),now(),
       await digest(token),c.get('account'),now()+180,now(),c.get('workerRun'),now(),now(),now(),c.get('credential'),now()-10,token,now(),
-      c.get('account'),c.get('workerRun'),now(),now()).first<{task:unknown;idleUntil:number}>();
+      c.get('account'),c.get('workerRun'),now(),now()).first<{task:unknown;idleUntil:number;console_until?:number}>();
+  const requested=(result?.console_until??0)>now();
+  if(result)delete result.console_until;
+  if(requested&&result&&!result.task&&result.idleUntil>now()&&c.req.header('X-Flow-Console')==='1'){
+    const desktop=await c.env.DB.prepare("UPDATE browse_runtime SET console_until=0 WHERE id=1 AND console_until>? RETURNING id").bind(now()).first();
+    if(desktop)return c.json({...result,desktop:true});
+  }
   // Shared runners may claim pages, but only one stays idle for the next page.
   if(c.get('workerShared')&&result&&!result.task&&result.idleUntil>now()){
     const at=now(),hash=c.get('credential');

@@ -119,6 +119,41 @@ test('remote verification is authenticated, isolated, bounded and clears browser
     assert.equal(await db.prepare('SELECT frame FROM browser_verifications WHERE id=?').bind(pending.id).first('frame'),null);
     assert.equal((await body(await call('/verification/'+pending.id,undefined,undefined,true))).state,'expired');
   });
+  await t.test('remote Chrome tab streams only to signed-in operators and ends on completion',async()=>{
+    const {id}=await body(await call('/worker/verification/open',{provider:'LocalFixture'},browser));
+    const path='/verification/'+id;
+    assert.equal((await call(path+'/desktop')).status,401);
+    await body(await call('/worker'+path+'/frame',frame,browser));
+    const response=await call(path+'/desktop',undefined,undefined,true);
+    assert.match(response.headers.get('content-type')??'',/text\/event-stream/);
+    const reader=response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer='';
+    async function next(){
+      while(!buffer.includes('\n\n')){
+        const {done,value}=await reader.read();assert.equal(done,false);buffer+=value;
+      }
+      const end=buffer.indexOf('\n\n'),message=buffer.slice(0,end);
+      buffer=buffer.slice(end+2);return message;
+    }
+    try{
+      const first=await next();
+      assert.match(first,/event: display/);assert.ok(first.includes(frame.image));
+      await body(await call(path+'/input',{kind:'click',x:10,y:15,frameVersion:1},undefined,true));
+      const updated=await body(await call('/worker'+path+'/frame',{...frame,image:'/9j/AA=='},browser));
+      assert.equal(updated.inputs[0].kind,'click');
+      assert.ok((await next()).includes('/9j/AA=='));
+      await body(await call('/worker'+path+'/close',{completed:true},browser));
+      assert.match(await next(),/event: ended\ndata: completed/);
+      assert.ok((await reader.read()).done);
+    }finally{await reader.cancel();}
+  });
+  await t.test('manual desktop requests have one owner and do not require a listing',async()=>{
+    await body(await call('/browse/runner',{desktop:true},undefined,true));
+    const claim=async()=>body(await app.request('/api/worker/browse/claim',{method:'POST',headers:{authorization:'Bearer '+browser,'content-type':'application/json','X-Flow-Console':'1'},body:'{}'},env));
+    const results=await Promise.all([claim(),claim()]);
+    assert.equal(results.filter(r=>r.desktop).length,1);
+    assert.equal((await claim()).desktop,undefined);
+  });
   await t.test('a real worker browser resumes after operator input through the API', {skip:!process.env.FLOW_VERIFICATION_TEST_PYTHON},async()=>{
     const server=createServer(async(req,res)=>{
       if(req.url==='/fixture'){
@@ -139,17 +174,17 @@ test('remote verification is authenticated, isolated, bounded and clears browser
 from playwright.sync_api import sync_playwright
 config=json.load(sys.stdin)
 s=importlib.util.spec_from_file_location('w','workers/flow-worker.py');w=importlib.util.module_from_spec(s);s.loader.exec_module(w)
-with sync_playwright() as p:
- b=p.chromium.launch(channel='chrome',headless=True)
- try:
-  page=b.new_page(viewport={'width':640,'height':360})
+try:
+ with w._source_browser('LocalFixture',15000) as browser:
+  page=browser['page']
+  page.set_viewport_size({'width':640,'height':360})
   page.goto(config['origin']+'/fixture',wait_until='domcontentloaded',timeout=10000)
   page.frame_locator('iframe').locator('input[type=checkbox]').wait_for(state='visible',timeout=10000)
   worker=w.Worker(config['origin'],config['token'],'.runtime',allow_loopback=True,max_seconds=90)
   w._VERIFICATION.worker=worker
   result=w._manual_source_verification(page,'LocalFixture','h1',deadline=time.monotonic()+60)
   print(json.dumps({'completed':result,'title':page.title(),'observedMove':page.evaluate('window.fixtureMoves.some(p=>p.x===25&&p.y===50)')}),flush=True)
- finally:b.close()
+finally:w._finish_source_session()
 `;
     const child=spawn(process.env.FLOW_VERIFICATION_TEST_PYTHON!,['-c',script],{cwd:process.cwd(),env:process.env,windowsHide:true,stdio:['pipe','pipe','pipe']});
     let output='',errors='';child.stdout.on('data',data=>output+=data);child.stderr.on('data',data=>errors+=data);

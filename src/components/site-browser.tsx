@@ -1,6 +1,6 @@
 'use client';
+import {ChromeLink} from './browser-verification';
 import {MetadataMappingSelect} from './metadata-mappings';
-import {openBrowserVerification} from './browser-verification';
 
 import {useEffect,useRef,useState,type FormEvent} from 'react';
 import {ArrowDownToLine,ArrowLeft,ArrowRight,ArrowUpRight,CheckCheck,ChevronDown,Clock3,Film,Globe2,Layers3,LoaderCircle,Play,RefreshCw,Search,Workflow,X} from 'lucide-react';
@@ -56,11 +56,18 @@ export function BrowsingWorker(){
   const message=status?.message?.trim()||(state==='offline'&&!status?.canStart?'Enable a worker in Workers to start a browsing session.':state==='starting'?'Waiting for GitHub runner capacity and startup.':state==='running'?'Browsing runner ready.':'Start a runner, or browse a page to start one automatically.');
   let runUrl:string|undefined;
   try{const url=new URL(status?.runUrl??'');if(url.origin==='https://github.com'&&!url.username&&!url.password&&/\/actions\/runs\/\d+\/?$/.test(url.pathname))runUrl=url.href;}catch{}
-  async function start(){
-    if(controller.current||!status?.canStart)return;
+  const [requested,setRequested]=useState(false);
+  useEffect(()=>{
+    if(!requested)return;
+    const timer=setTimeout(()=>setRequested(false),status?.verificationId?0:300000);
+    return()=>clearTimeout(timer);
+  },[requested,status?.verificationId]);
+  async function start(desktop=false){
+    if(controller.current||(!status?.canStart&&!desktop))return;
     const request=new AbortController();controller.current=request;setBusy(true);setFailure('');
     try{
-      const result=await api<BrowseRunner>('/browse/runner',{},'POST',request.signal);
+      const result=await api<BrowseRunner>('/browse/runner',desktop?{desktop:true}:{},'POST',request.signal);
+      if(desktop)setRequested(true);
       if(request.signal.aborted)return;
       setSubmitted({before:runner.data,value:result});runner.refresh();
     }catch(error){if(!request.signal.aborted)setFailure(error instanceof Error?error.message:'The browsing worker could not be started.');}
@@ -69,7 +76,7 @@ export function BrowsingWorker(){
   return <section aria-label="Browsing worker" className="flex flex-col gap-3 rounded-md border bg-background px-3 py-3">
     <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <div className="flex min-w-0 flex-1 flex-col gap-1.5"><div className="flex flex-wrap items-center gap-2"><Workflow className="size-4 text-muted-foreground"/><span className="text-sm font-medium">Browsing worker</span><Badge variant={state==='running'?'secondary':'outline'} aria-live="polite">{state==='starting'&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}{state==='verification'?'Verification required':state==='running'?'Running':state==='starting'?'Starting':state==='offline'?'Offline':state==='queued'?'Queued':state==='stalled'?'Stalled':state==='blocked'?'Blocked':'Checking runner'}</Badge>{status&&<span role="status" className="text-xs text-muted-foreground">{message}</span>}</div><p className="text-xs text-muted-foreground">One worker · stops after 1 hour without browsing. New browsing activity extends the session.</p></div>
-      <div className="flex flex-wrap gap-2">{status?.verificationId&&<Button type="button" size="sm" onClick={()=>openBrowserVerification(status.verificationId!)}>Verify website</Button>}{runUrl&&<Button asChild variant="ghost" size="sm"><a href={runUrl} target="_blank" rel="noopener noreferrer">View runner<ArrowUpRight data-icon="inline-end"/></a></Button>}<Button type="button" variant="outline" size="sm" disabled={busy||!!runner.error||!status?.canStart} onClick={()=>void start()}>{state==='starting'?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<Play data-icon="inline-start"/>}{state==='verification'?'Waiting for verification':state==='starting'?'Starting browsing worker':state==='running'?'Browsing worker active':'Start browsing worker'}</Button></div>
+      <div className="flex flex-wrap gap-2">{status&&!status.verificationId&&(status.canStart||state==='running'||state==='starting')&&<Button type="button" size="sm" variant="outline" disabled={busy||requested} onClick={()=>void start(true)}>{requested?'Waiting for Chrome':state==='running'?'Open runner Chrome':'Start with Chrome'}</Button>}{status?.verificationId&&<ChromeLink id={status.verificationId} label="Open Chrome"/>}{runUrl&&<Button asChild variant="ghost" size="sm"><a href={runUrl} target="_blank" rel="noopener noreferrer">View runner<ArrowUpRight data-icon="inline-end"/></a></Button>}<Button type="button" variant="outline" size="sm" disabled={busy||!!runner.error||!status?.canStart} onClick={()=>void start()}>{state==='starting'?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<Play data-icon="inline-start"/>}{state==='verification'?'Waiting for verification':state==='starting'?'Starting browsing worker':state==='running'?'Browsing worker active':'Start browsing worker'}</Button></div>
     </div>
     {(runner.error||failure)&&<Alert variant="destructive"><AlertTitle>Browsing worker unavailable</AlertTitle><AlertDescription><p>{failure||runner.error?.message} Cached videos and your current selection are preserved.</p><Button type="button" variant="outline" size="sm" onClick={()=>{setFailure('');runner.refresh();}}><RefreshCw data-icon="inline-start"/>Retry runner status</Button></AlertDescription></Alert>}
   </section>;

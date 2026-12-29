@@ -700,6 +700,30 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       html_url:'https://github.com/fixture',hidden:false,purpose:'transfer',slot:1,event:'workflow_dispatch',path:'.github/workflows/flow-worker.yml',head_sha:'head',run_attempt:1,...extra};
     runs.push(run);return run;
   }
+  await t.test('a mismatched deployment still refreshes active and completed runs without dispatching',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    const old=addRun(),active=addRun({status:'queued',slot:2,display_title:'Flow '+crypto.randomUUID()+' slot 2'});
+    await pool(env,'inspect');old.status='completed';active.status='in_progress';
+    wrongCanonical=true;await db.prepare("UPDATE accounts SET worker_version='older' WHERE id='1'").run();
+    await pool(env,'auto');
+    const row=await db.prepare("SELECT runs,last_error FROM accounts WHERE id='1'").first<Account>();
+    assert.match(row!.last_error!,/synced Flow source differs/);
+    assert.deepEqual(JSON.parse(row!.runs).map((r:FixtureRun)=>[String(r.id),r.status]),[[String(active.id),'in_progress']]);
+    assert.equal(posts,0);assert.equal(cancellations,0);
+  });
+  await t.test('manual stop verifies run ownership and retains capacity until completion',async()=>{
+    await reset();const run=addRun();await pool(env,'inspect');
+    const stop=(account:string)=>githubRoutes.request('/accounts/'+account+'/runs/'+run.id+'/stop',{method:'POST'},env);
+    assert.equal((await stop('2')).status,409);
+    mismatchedLookup=true;assert.equal((await stop('1')).status,409);mismatchedLookup=false;
+    assert.equal(cancellations,0);delayedCancellation=true;
+    assert.deepEqual(await (await stop('1')).json(),{state:'stopping'});
+    assert.equal((await runnerOwners(env,'1')).length,1);
+    run.status='completed';
+    assert.deepEqual(await (await stop('1')).json(),{state:'stopped'});
+    assert.equal(cancellations,1);assert.equal((await runnerOwners(env,'1')).length,0);
+    assert.deepEqual(JSON.parse(String(await db.prepare("SELECT runs FROM accounts WHERE id='1'").first('runs'))),[]);
+  });
   function admitQueued(account:number){
     const occupied=new Set<number>();
     for(const run of runs.filter(run=>run.account===account&&run.status!=='completed')){
@@ -1268,6 +1292,8 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.ok(launcher.includes('py -3.12 '+command+'\r\n'));
     assert.match(launcher,/Python\.Python\.3\.12/);
     assert.match(launcher,/Google\.Chrome/);
+    assert.ok(launcher.includes('choice /C YN /N /T 15 /D N'));
+    assert.ok(launcher.includes('if "%ERRORLEVEL%"=="1" set "FLOW_LOCAL_VISIBLE=1"'));
     assert.ok(windowsCommand.includes(Buffer.from(launcher,'utf8').toString('base64')));
     assert.match(windowsCommand,/\$env:ComSpec \/d \/c/);
     assert.equal(issue.headers.get('cache-control'),'no-store');

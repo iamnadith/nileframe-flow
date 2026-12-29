@@ -2721,6 +2721,7 @@ def _custom_is_challenge(title, html, has_content=False):
     return not has_content and bool(re.search(r'cf-chl-|challenge-platform|checking your browser', str(html), re.I))
 
 
+LOCAL_VISIBLE_CHROME = False
 _PERSISTENT_SITES = frozenset({'HQPorner','JAVGuru'})
 _SOURCE_BROWSER = threading.local()
 _VERIFICATION = threading.local()
@@ -2780,6 +2781,8 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
     worker=getattr(_VERIFICATION,'worker',None)
     if worker is None:return False
     def challenged():
+        if provider=='Runner':
+            return page.url=='about:blank' and not page.locator('#finished').count()
         return _custom_is_challenge(page.title(),page.content()[:100000],bool(page.locator(selector).count()))
     if not challenged():return False
     session=None;completed=False;ack=0;delivered=0;started=time.monotonic()
@@ -2790,8 +2793,25 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
         if code and code.startswith(('300','600')):rejected[:]=[code]
     page.on('console',observed)
     try:
+        if provider!='Runner' and LOCAL_VISIBLE_CHROME and sys.platform=='win32':
+            # Keep the same page, cookies and redirect chain. Never relay desktop
+            # frames or accept remote mouse/keyboard input in this mode.
+            print('Complete website verification directly in the local Chrome window for '+provider+'.',flush=True)
+            page.bring_to_front()
+            while time.monotonic()<until:
+                if worker.stop.is_set() or _custom_cancelled(cancel_check,deadline):raise StopWork()
+                if page.is_closed():return False
+                try:
+                    if not challenged() and page.locator(selector).count():
+                        print('Verification finished. Resuming '+provider+'.',flush=True)
+                        return True
+                except Exception as error:
+                    if not _browser_navigation_interrupted(error):raise
+                page.wait_for_timeout(300)
+            if rejected:raise ValueError('Cloudflare verification failed (code '+rejected[-1]+').')
+            return False
         opened=worker.api('/verification/open',{'provider':provider})
-        session=opened['id'];poll_inputs=opened.get('inputPolling') is True;next_frame=0
+        session=opened['id'];poll_inputs=opened.get('inputPolling') is True;next_frame=0;viewed=0
         while time.monotonic()<until:
             try:
                 if worker.stop.is_set() or _custom_cancelled(cancel_check,deadline):raise StopWork()
@@ -2810,7 +2830,7 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
                     path='/verification/'+session+'/frame';data={'image':image,**viewport,'ack':ack}
                     data['delivered']=delivered
                     if rejected:data['widgetError']=rejected[-1]
-                    next_frame=time.monotonic()+1.5
+                    next_frame=time.monotonic()+(0.4 if poll_inputs and viewed else 1.5)
                 else:
                     path='/verification/'+session+'/events';data={'ack':ack}
                 for attempt in range(3):
@@ -2920,8 +2940,11 @@ def close_source_browser(*, idle_only=False):
                 profiles[state['provider']]=(time.monotonic(),profile)
         except Exception:pass
         if state['provider']=='HQPorner':_SOURCE_BROWSER.hq_closed=time.monotonic()
-        try:(state['context'] if state['provider'] in _PERSISTENT_SITES else state['browser']).close()
+        try:state['context'].close()
         except Exception:pass
+        if state['provider'] not in _PERSISTENT_SITES:
+            try:state['browser'].close()
+            except Exception:pass
         try:state['manager'].__exit__(None,None,None)
         except Exception:pass
     finally:
@@ -2939,9 +2962,8 @@ def _source_browser_launch_options(timeout):
         authority=os.environ.get('XAUTHORITY','')
         if not re.fullmatch(r':[0-9]+(?:\.[0-9]+)?',display) or not authority or not Path(authority).is_file():
             raise ValueError('Private source browser display is unavailable')
-    # Windows/local sessions stay headless. Headed mode is restricted to the
-    # explicitly configured, authenticated virtual display on remote Linux.
-    return {'headless':not virtual,'channel':'chrome','timeout':timeout,'args':['--disk-cache-size=4194304']}
+    desktop=LOCAL_VISIBLE_CHROME and sys.platform=='win32'
+    return {'headless':not (virtual or desktop),'channel':'chrome','timeout':timeout,'args':['--disk-cache-size=4194304']}
 
 
 @contextmanager
@@ -2976,7 +2998,7 @@ def _source_browser(provider,timeout):
                 profile=getattr(_SOURCE_BROWSER,'profiles',{}).get(provider)
                 storage={'storage_state':profile[1]} if profile and time.monotonic()-profile[0]<3600 else {}
                 context=browser.new_context(accept_downloads=False,**storage);page=context.new_page()
-            print('Flow source browser provider='+provider+' mode='+('headless' if options['headless'] else 'private-virtual-display'),file=sys.stderr,flush=True)
+            print('Flow source browser provider='+provider+' mode='+('headless' if options['headless'] else 'local-desktop' if LOCAL_VISIBLE_CHROME else 'private-virtual-display'),file=sys.stderr,flush=True)
             context.on('page',lambda other:other.close() if other is not page else None)
         except BaseException:
             manager.__exit__(*sys.exc_info());raise
@@ -4817,7 +4839,7 @@ class Worker:
             if timeout <= 0:
                 raise TimeoutError('Control API recovery deadline expired')
         try:
-            return json_request(self.origin + '/api/worker' + path, self.token, data, headers={'X-Flow-Metadata-Scopes':'jav321,saved-text,avdanyu,release-cohort,source-page','X-Flow-Source-Protocol':'3'},expected_origin=self.origin, timeout=timeout)
+            return json_request(self.origin + '/api/worker' + path, self.token, data, headers={'X-Flow-Metadata-Scopes':'jav321,saved-text,avdanyu,release-cohort,source-page','X-Flow-Source-Protocol':'3',**({'X-Flow-Console':'1'} if path=='/browse/claim' else {})},expected_origin=self.origin, timeout=timeout)
         except RemoteError as error:
             error.operation=error.operation or operation
             raise
@@ -5159,6 +5181,24 @@ class Worker:
             # Lease expiry is the durable recovery path if the API is down.
             pass
 
+    def runner_console(self):
+        # This isolated tab never navigates, loads network content or shares
+        # a profile with a site. Closing it returns the worker to its queue.
+        try:
+            with _source_browser('Runner',15000) as browser:
+                context=browser['context']
+                context.set_offline(True)
+                page=browser['page']
+                page.set_content("""<!doctype html><meta charset=utf-8><title>Flow runner</title>
+<style>body{background:#121519;color:white;font:22px system-ui;display:grid;place-items:center;height:95vh}main{width:650px}p{color:#bac4ce}button{padding:16px 24px;border:0;border-radius:10px;font:inherit;margin-right:12px;cursor:pointer}button:focus{outline:4px solid #589bea}</style>
+<main><p>Nileframe Flow / Chrome</p><h1>Runner connected</h1>
+<p id="status">Test the pointer or keyboard here. Return to the queue to browse sources or transfer files.</p>
+<button onclick="document.querySelector('#status').textContent='Input received by Chrome.'">Test input</button>
+<button onclick="document.querySelector('main').id='finished'">Return to queue</button></main>""")
+                _manual_source_verification(page,'Runner','#finished',deadline=min(self.deadline-45,time.monotonic()+120))
+        finally:
+            close_source_browser()
+
     @_with_worker_verification
     def run(self, once=False):
         outcomes={key:0 for key in ['completed','processing','blocked','failed','retry']}
@@ -5169,6 +5209,10 @@ class Worker:
             while not self.stop.is_set() and time.monotonic() < self.deadline - 45:
                 try:
                     state = self.api('/browse/claim', {})
+                    if state.get('desktop'):
+                        self.runner_console()
+                        if once:return outcomes
+                        continue
                     authoritative = valid_epoch(state.get('idleUntil'))
                     if authoritative:
                         warm_until = epoch_deadline(state['idleUntil'], self.browse_idle_seconds)
@@ -5195,6 +5239,10 @@ class Worker:
             try:
                 if self.shared_worker:
                     page = self.api('/browse/claim', {})
+                    if page.get('desktop'):
+                        self.runner_console()
+                        if once:return outcomes
+                        continue
                     if page.get('task'):
                         self.browse(page['task'])
                         if once:

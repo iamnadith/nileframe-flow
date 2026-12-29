@@ -1,3 +1,5 @@
+import {EventEmitter} from 'node:events';
+import {streamSSE} from 'hono/streaming';
 import {Hono,type Context} from 'hono';
 import {HTTPException} from 'hono/http-exception';
 import {z} from 'zod';
@@ -21,6 +23,49 @@ async function expire(c:Context<ContextEnv>){
 verificationRoutes.get('/verification',async c=>{
   await expire(c);
   return c.json({sessions:(await c.env.DB.prepare("SELECT id,provider,created_at,expires_at FROM browser_verifications WHERE state='waiting' AND expires_at>? ORDER BY created_at LIMIT 10").bind(now()).all()).results});
+});
+// Only notify after a worker write commits. No session secrets or pixels in the bus.
+const updates=new EventEmitter();
+verificationRoutes.get('/verification/:id/desktop',async c=>{
+  const key=id.parse(c.req.param('id')),operator=c.get('session');
+  c.header('Cache-Control','private, no-store, no-transform');
+  c.header('X-Accel-Buffering','no');
+  return streamSSE(c,async stream=>{
+    let version=0,dirty=true,closed=false;
+    let wake:(()=>void)|undefined;
+    const changed=()=>{dirty=true;wake?.();};
+    stream.onAbort(()=>{closed=true;changed();});
+    updates.on(key,changed);
+    const end=Date.now()+90000;
+    try{
+      while(!closed&&Date.now()<end){
+        dirty=false;
+        // Recheck login and session lifetime on every delivery. Coalesce slow
+        // clients to the latest display and periodically check other replicas.
+        const stamp=now();
+        const row=await c.env.DB.prepare(`WITH viewed AS (
+          UPDATE browser_verifications SET viewed_at=? WHERE id=? AND state='waiting' AND expires_at>? AND updated_at>?
+            AND EXISTS(SELECT 1 FROM sessions WHERE hash=? AND expires_at>?)
+          RETURNING id,provider,width,height,delivered_count,widget_error,frame_version,frame,state),
+          receipt AS (INSERT INTO browser_verification_views(verification_id,frame_version,width,height,viewed_at)
+            SELECT id,frame_version,width,height,? FROM viewed WHERE frame IS NOT NULL AND frame_version>0
+            ON CONFLICT(verification_id,frame_version) DO UPDATE SET viewed_at=excluded.viewed_at)
+          SELECT id,provider,width,height,delivered_count,widget_error,frame_version,CASE WHEN frame_version<>? THEN frame END AS frame,state FROM viewed`).bind(stamp,key,stamp,stamp-45,operator,stamp,stamp,version).first<Active>();
+        if(!row){
+          const state=await c.env.DB.prepare("SELECT state FROM browser_verifications WHERE id=? AND EXISTS(SELECT 1 FROM sessions WHERE hash=? AND expires_at>?)").bind(key,operator,now()).first<string>('state');
+          await stream.writeSSE({event:'ended',data:state==='completed'?'completed':state==='cancelled'?'cancelled':'expired'});
+          return;
+        }
+        await stream.writeSSE({event:'display',data:JSON.stringify(row)});
+        version=row.frame_version;
+        if(!dirty&&!closed)await new Promise<void>(resolve=>{
+          const timer=setTimeout(()=>resolve(),2000);
+          wake=()=>{clearTimeout(timer);resolve();};
+        });
+        wake=undefined;
+      }
+    }finally{updates.off(key,changed);}
+  });
 });
 verificationRoutes.get('/verification/:id',async c=>{
   const seen=z.coerce.number().int().nonnegative().max(2147483647).parse(c.req.query('since')??0);
@@ -57,6 +102,7 @@ verificationRoutes.post('/verification/:id/input',async c=>{
 verificationRoutes.post('/verification/:id/cancel',async c=>{
   await boundedJson(c.req.raw);
   await c.env.DB.prepare("UPDATE browser_verifications SET state='cancelled',frame=NULL WHERE id=? AND state='waiting'").bind(id.parse(c.req.param('id'))).run();
+  updates.emit(c.req.param('id'));
   return c.json({ok:true});
 });
 verificationWorkerRoutes.post('/verification/open',async c=>{
@@ -95,6 +141,7 @@ verificationWorkerRoutes.post('/verification/:id/frame',async c=>{
   ]);
   const row=updated.results[0] as {viewed_at:number;frame_version:number}|undefined;
   if(!row)return c.json({active:false,inputs:[]});
+  updates.emit(session);
   const inputs=await c.env.DB.prepare('SELECT id,kind,x,y,key,frame_version,created_at FROM browser_verification_inputs WHERE verification_id=? AND id>? ORDER BY id LIMIT 20').bind(session,input.ack).all();
   return c.json({active:true,serverTime:now(),viewedAt:row.viewed_at,frameVersion:row.frame_version,inputs:inputs.results});
 });
@@ -102,5 +149,6 @@ verificationWorkerRoutes.post('/verification/:id/close',async c=>{
   const {completed}=z.object({completed:z.boolean()}).parse(await boundedJson(c.req.raw));
   await c.env.DB.prepare('UPDATE browser_verifications SET state=?,frame=NULL WHERE id=? AND account_id=? AND run_id IS NOT DISTINCT FROM ?')
     .bind(completed?'completed':'cancelled',id.parse(c.req.param('id')),c.get('account'),c.get('workerRun')).run();
+  updates.emit(c.req.param('id'));
   return c.json({ok:true});
 });

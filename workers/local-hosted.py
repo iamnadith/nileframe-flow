@@ -70,6 +70,9 @@ def serve(origin, key):
     spec = importlib.util.spec_from_file_location('flow_worker', Path(__file__).with_name('flow-worker.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # Only this local bootstrap enables direct desktop interaction.
+    module.LOCAL_VISIBLE_CHROME = sys.platform == 'win32' and os.environ.get('FLOW_LOCAL_VISIBLE') == '1'
+    print('Worker version '+version[:12]+' | Chrome '+('visible on this PC' if module.LOCAL_VISIBLE_CHROME else 'hidden'), flush=True)
     global control_opener
     control_opener = module.flow_api_opener
     os.environ['FLOW_CUSTOM_PLAYWRIGHT_ENABLED'] = '1'

@@ -20,7 +20,7 @@ export async function browseRunnerState(env:Env){
     const state=!local.enabled?'blocked':verification?'verification':local.last_seen?'running':local.last_seen===0?'starting':local.last_error?'blocked':local.active_until>now()?'queued':'offline';
     return {state,verificationId:verification?.id,idleSeconds:3600,lastActivityAt:local.last_activity||null,lastSeenAt:verification?.updated_at||local.last_seen||null,
       idleUntil:local.active_until||null,runUrl:undefined,canStart:!!local.enabled&&local.last_seen===null,
-      message:verification?'The worker is waiting for you to verify '+verification.provider+'. Open Verify website to continue.':local.state==='local-only'?'Waiting for a Local hosted connection.':!local.enabled?'Workers are paused. Enable a worker in Workers.':state==='running'?(local.id==='flow:server'?'Browsing on this server.':'Browsing on a Local hosted worker.'):
+      message:verification?.provider==='Runner'?'Chrome is ready. Open the runner window.':verification?'The worker is waiting for you to verify '+verification.provider+'. Open Verify website to continue.':local.state==='local-only'?'Waiting for a Local hosted connection.':!local.enabled?'Workers are paused. Enable a worker in Workers.':state==='running'?(local.id==='flow:server'?'Browsing on this server.':'Browsing on a Local hosted worker.'):
         local.last_error||(state==='offline'?'Browse a page to start a server worker.':'Starting the browser on this server.')};
   }
   const [runtime,account,dispatch]=await Promise.all([
@@ -43,7 +43,7 @@ export async function browseRunnerState(env:Env){
     ?'https://github.com/'+dispatch.repository+'/actions/runs/'+dispatch.run_id:undefined;
   return {state,verificationId:verification?.id,idleSeconds:3600,lastActivityAt:runtime?.last_activity||null,lastSeenAt:verification?.updated_at||dispatch?.last_seen||null,
     idleUntil:runtime?.active_until||null,runUrl,canStart:!!account&&!dispatch,
-    message:verification?'The worker is waiting for you to verify '+verification.provider+'. Open Verify website to continue.':!account?'Connect and sync a GitHub worker in Workers.':(state==='blocked'&&account.last_error)||
+    message:verification?.provider==='Runner'?'Chrome is ready. Open the runner window.':verification?'The worker is waiting for you to verify '+verification.provider+'. Open Verify website to continue.':!account?'Connect and sync a GitHub worker in Workers.':(state==='blocked'&&account.last_error)||
       (replacing?'The previous browser is finishing. Flow will start the updated runner after GitHub confirms it stopped.':state==='stalled'?'The dispatched runner has not checked in. Check its GitHub run in Workers; its slot remains reserved.':
         state==='queued'?'Browsing requested; waiting for a dispatch.':state==='starting'?'Waiting for GitHub runner capacity and startup.':state==='running'?'Browsing runner ready.':'Start a runner, or browse a page to start one automatically.')};
 }
@@ -55,11 +55,14 @@ browseRuntimeRoutes.get('/browse/runner',async c=>{
   return c.json(state);
 });
 browseRuntimeRoutes.post('/browse/runner',async c=>{
-  if(c.req.raw.body)await boundedJson(c.req.raw);
+  const body=c.req.raw.body?await boundedJson(c.req.raw) as {desktop?:boolean}:null;
   const state=await browseRunnerState(c.env);
   if(['offline','blocked'].includes(state.state)&&!state.canStart)throw new HTTPException(409,{message:state.message});
   await browseActivity(c.env);
-  if(state.canStart)await c.env.DB.prepare('UPDATE browse_runtime SET manual_start_pending=1 WHERE id=1').run();
+  if(body?.desktop===true&&!state.verificationId){
+    await c.env.DB.prepare("UPDATE browse_runtime SET console_until=?,manual_start_pending=CASE WHEN ? THEN 1 ELSE manual_start_pending END WHERE id=1 AND console_until<=? AND NOT EXISTS(SELECT 1 FROM browser_verifications WHERE provider='Runner' AND state='waiting' AND expires_at>? AND updated_at>?)")
+      .bind(now()+300,state.canStart,now(),now(),now()-45).run();
+  }else if(state.canStart)await c.env.DB.prepare('UPDATE browse_runtime SET manual_start_pending=1 WHERE id=1').run();
   // The HTTP adapter schedules provisioning/dispatch after this fast response.
   return c.json(await browseRunnerState(c.env));
 });

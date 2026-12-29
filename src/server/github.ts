@@ -7,11 +7,11 @@ import type { ContextEnv, Env } from './types';
 import {provision} from './github-provisioning';
 
 const jwks=createRemoteJWKSet(new URL('https://token.actions.githubusercontent.com/.well-known/jwks'));
-import {callback,configured,connectGitHub,github,type Account,type GitHubRun} from './github-oauth';
+import {callback,configured,connectGitHub,github,type Account,type GitHubRepository,type GitHubRun} from './github-oauth';
 import {pool} from './github-pool';
 import {authorizeWorkflow,authorizeWorkflowRun} from './github-workflow-trust';
 import {removeAccount,removedRuns} from './github-removal';
-import {capacityProtocol,dispatchIdentity} from './github-capacity';
+import {capacityProtocol,dispatchIdentity,isWorkerWorkflowPath,workerRunStatuses,observeWorkerRun} from './github-capacity';
 type ReservationDiagnostic={id:string;account_id:string;state:string;run_id:string|null;repository_id:string|null;
   slot:number|null;kind:string;purpose:string|null;created_at:number;updated_at:number;absence_count:number;absence_first_at:number|null;
   absence_last_at:number|null;reservation_count:number;position:number};
@@ -85,6 +85,37 @@ githubRoutes.post('/auto',async c=>c.json(await pool(c.env,'auto')));
 githubRoutes.delete('/accounts/:id',async c=>{if(c.req.param('id')==='flow:server'||c.req.param('id').startsWith('local:'))throw new HTTPException(404);return c.json(await removeAccount(c.env,c.req.param('id')));});
 githubRoutes.post('/accounts/:id/provision',async c=>c.json(await provision(c.env,await accountFor(c.env,c.req.param('id')))));
 githubRoutes.post('/accounts/:id/dispatch',async c=>c.json(await pool(c.env,'manual',c.req.param('id'))));
+githubRoutes.post('/accounts/:id/runs/:run/stop',async c=>{
+  const a=await accountFor(c.env,c.req.param('id')),id=c.req.param('run');
+  if(!a.repository_id||!a.repository||!/^\d+$/.test(id)||!Number.isSafeInteger(Number(id)))throw new HTTPException(404);
+  const owner=await c.env.DB.prepare("SELECT admission_sha FROM dispatches WHERE account_id=? AND repository_id=? AND run_id=? AND state<>'completed' AND admission_sha IS NOT NULL")
+    .bind(a.id,a.repository_id,id).first<{admission_sha:string}>();
+  if(!owner)throw new HTTPException(409,{message:'No verified active reservation for this run. Refresh Workers.'});
+  const repo=await github<GitHubRepository>(c.env,a,'/repositories/'+a.repository_id);
+  if(String(repo.id)!==a.repository_id||String(repo.owner.id)!==a.github_id||repo.full_name!==a.repository)
+    throw new HTTPException(409,{message:'Worker repository ownership changed.'});
+  const path='/repos/'+a.repository+'/actions/runs/'+id;
+  async function read(){
+    const run=await github<GitHubRun>(c.env,a,path);
+    if(String(run.id)!==id||!isWorkerWorkflowPath(run.path)||run.head_sha!==owner!.admission_sha||run.run_attempt!==1||
+      !['workflow_dispatch','schedule'].includes(run.event??''))throw new HTTPException(409,{message:'GitHub worker identity changed. Refresh Workers.'});
+    return run;
+  }
+  let run=await read();
+  if(run.status!=='completed'){
+    if(!workerRunStatuses.some(status=>status===run.status))throw new HTTPException(409,{message:'Refresh the GitHub run status first.'});
+    let failure:unknown;
+    try{await github(c.env,a,path+'/cancel','POST');}catch(error){failure=error;}
+    run=await read();
+    if(failure&&run.status!=='completed')throw failure;
+  }
+  await observeWorkerRun(c.env,a,a.repository_id,run);
+  if(run.status==='completed'){
+    await c.env.DB.prepare("UPDATE accounts SET runs=coalesce((SELECT jsonb_agg(item) FROM jsonb_array_elements(runs::jsonb) item WHERE item->>'id'<>?),'[]'::jsonb)::text WHERE id=? AND repository_id=?")
+      .bind(id,a.id,a.repository_id).run();
+  }
+  return c.json({state:run.status==='completed'?'stopped':'stopping'});
+});
 githubRoutes.post('/accounts/:id/control',async c=>{
   const {enabled,maxWorkers}=z.object({enabled:z.boolean(),maxWorkers:z.number().int().min(1).max(5).optional()}).parse(await boundedJson(c.req.raw));
   const account=await accountFor(c.env,c.req.param('id'));

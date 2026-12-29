@@ -3192,6 +3192,27 @@ class HostedSourceParityRegression(unittest.TestCase):
                     process.wait(timeout=5)
                 except (ProcessLookupError,subprocess.TimeoutExpired):pass
 
+    def test_local_visible_browser_waits_for_operator_without_remote_control(self):
+        from unittest.mock import MagicMock
+        page=MagicMock();worker=MagicMock()
+        worker.deadline=runner.time.monotonic()+600
+        worker.stop.is_set.return_value=False
+        page.is_closed.return_value=False
+        page.title.side_effect=['Just a moment...', 'Just a moment...', 'Ready']
+        page.content.side_effect=['Checking your browser','Checking your browser','<main>Ready</main>']
+        page.locator.return_value.count.side_effect=[0,0,1,1]
+        with patch.object(runner.sys,'platform','win32'),patch.object(runner,'LOCAL_VISIBLE_CHROME',True),patch.object(runner._VERIFICATION,'worker',worker,create=True):
+            self.assertFalse(runner._source_browser_launch_options(1000)['headless'])
+            self.assertTrue(runner._manual_source_verification(page,'LocalFixture','main'))
+            page.title.side_effect=None;page.title.return_value='Just a moment...'
+            page.content.side_effect=None;page.content.return_value='Checking your browser'
+            page.locator.return_value.count.side_effect=None
+            worker.stop.is_set.return_value=True
+            with self.assertRaises(runner.StopWork):runner._manual_source_verification(page,'LocalFixture','main')
+        worker.api.assert_not_called()
+        page.mouse.click.assert_not_called();page.screenshot.assert_not_called()
+        page.reload.assert_not_called();page.goto.assert_not_called()
+
     def test_remote_headed_browser_requires_private_display_and_local_windows_stays_hidden(self):
         with TemporaryDirectory() as root:
             authority=Path(root)/'authority';authority.write_bytes(b'fixture')

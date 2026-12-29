@@ -4,7 +4,7 @@ import { github,conflict,source,sourceId,type Account,type GitHubRepository,type
 import { now,random } from './security';
 import type { Env } from './types';
 import { HTTPException } from 'hono/http-exception';
-import {provision,desiredWorkerVersion} from './github-provisioning';
+import {provision,desiredWorkerVersion,WorkerReleaseMismatch} from './github-provisioning';
 import {workerRepositoryNeedsSync} from './github-repository';
 import {reconcileRemoved} from './github-removal';
 import {GitHubAuthenticationError} from './github-token';
@@ -89,6 +89,16 @@ async function reserved(env:Env,a:Account){
   const extra=runs.filter(run=>!known.has(run.id)).length;
   return {used:slotOccupancy(dispatches,a.repository_id??'',a.max_workers).used+extra,
     transfers:dispatches.filter(dispatch=>servesTransferDemand(dispatch,a)).length};
+}
+// A release mismatch must fence new dispatches without freezing the Actions view.
+async function refreshBlockedRuns(env:Env,a:Account,key:string){
+  if(!a.repository_id||!a.repository)return;
+  const repo=await github<GitHubRepository>(env,a,'/repositories/'+a.repository_id);
+  if(String(repo.id)!==a.repository_id||String(repo.owner.id)!==a.github_id||repo.full_name!==a.repository)return;
+  const observed=await reconcileWorkerRuns(env,a,a.repository_id,a.repository,path=>github(env,a,path));
+  const runs=observed.map(run=>({id:String(run.id),status:run.status,url:run.html_url}));
+  await env.DB.prepare("UPDATE accounts SET runs=?,checked_at=? WHERE id=? AND repository_id=? AND token=? AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)")
+    .bind(JSON.stringify(runs),now(),a.id,a.repository_id,a.token,key,now()).run();
 }
 async function inspect(env:Env,a:Account,key:string){
   const repo=await github<GitHubRepository>(env,a,'/repositories/'+a.repository_id);
@@ -328,6 +338,10 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
         total+=member.used;
       }catch(error){
         await recordFailure(env,account,error);
+        if(error instanceof WorkerReleaseMismatch){
+          try{await refreshBlockedRuns(env,account,key);}
+          catch{await recordFailure(env,account,new HTTPException(409,{message:error.message+' GitHub run status could not be refreshed. The displayed runs may be stale.'}));}
+        }
         if(target===account.id)throw error;
         const held=await reserved(env,account);
         total+=held.used;unavailableTransfers+=held.transfers;
