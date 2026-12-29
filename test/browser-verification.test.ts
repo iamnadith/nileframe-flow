@@ -73,7 +73,14 @@ test('remote verification is authenticated, isolated, bounded and clears browser
     assert.ok(Number(pushed.inputs[0].created_at)>=now()-15,'Accepted input carries its original server timestamp across new frames');
     const ack=Number(pushed.inputs[0].id);
     const drained=await body(await call('/worker/verification/'+opened.id+'/frame',{...frame,ack},browser));assert.equal(drained.inputs.length,0);
+    assert.equal(drained.frameVersion,1,'Identical pixels do not age the displayed frame');
     for(let n=0;n<3;n++)await body(await call('/worker/verification/'+opened.id+'/frame',{...frame,ack},browser));
+    for(let n=0;n<4;n++)await body(await call('/worker/verification/'+opened.id+'/frame',{...frame,image:Buffer.from([255,216,255,n]).toString('base64'),ack},browser));
+    await body(await call('/verification/'+opened.id+'/input',{kind:'click',frameVersion:2,x:10,y:10},undefined,true),409);
+    await body(await call('/verification/'+opened.id+'/input',{kind:'click',frameVersion:1,x:10,y:10},undefined,true));
+    const queued=await body(await call('/worker/verification/'+opened.id+'/events',{ack:0},browser));
+    await body(await call('/worker/verification/'+opened.id+'/events',{ack:Number(queued.inputs.at(-1).id)},browser));
+    await db.prepare('UPDATE browser_verification_views SET viewed_at=? WHERE verification_id=?').bind(now()-16,opened.id).run();
     await body(await call('/verification/'+opened.id+'/input',{kind:'click',frameVersion:1,x:10,y:10},undefined,true),409);
   });
   await t.test('pointer input polls are owner-fenced and leave room for clicks without uploading another image',async()=>{

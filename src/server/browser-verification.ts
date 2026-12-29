@@ -14,6 +14,7 @@ export async function pendingBrowserVerification(env:Env,account:string,run:stri
     .bind(account,run,now(),now()-45).first<{id:string;provider:string;updated_at:number}>();
 }
 async function expire(c:Context<ContextEnv>){
+  await c.env.DB.prepare('DELETE FROM browser_verification_views WHERE viewed_at<=?').bind(now()-15).run();
   await c.env.DB.prepare("UPDATE browser_verifications SET state='expired',frame=NULL WHERE state='waiting' AND (expires_at<=? OR updated_at<?)").bind(now(),now()-45).run();
   await c.env.DB.prepare('DELETE FROM browser_verifications WHERE expires_at<?').bind(now()-86400).run();
 }
@@ -22,8 +23,13 @@ verificationRoutes.get('/verification',async c=>{
   return c.json({sessions:(await c.env.DB.prepare("SELECT id,provider,created_at,expires_at FROM browser_verifications WHERE state='waiting' AND expires_at>? ORDER BY created_at LIMIT 10").bind(now()).all()).results});
 });
 verificationRoutes.get('/verification/:id',async c=>{
-  const row=await c.env.DB.prepare("UPDATE browser_verifications SET viewed_at=? WHERE id=? AND state='waiting' AND expires_at>? AND updated_at>? RETURNING id,provider,width,height,frame_version,frame,state")
-    .bind(now(),id.parse(c.req.param('id')),now(),now()-45).first<Active>();
+  const row=await c.env.DB.prepare(`WITH viewed AS (
+    UPDATE browser_verifications SET viewed_at=? WHERE id=? AND state='waiting' AND expires_at>? AND updated_at>?
+      RETURNING id,provider,width,height,frame_version,frame,state),
+    receipt AS (INSERT INTO browser_verification_views(verification_id,frame_version,width,height,viewed_at)
+      SELECT id,frame_version,width,height,? FROM viewed WHERE frame IS NOT NULL AND frame_version>0
+      ON CONFLICT(verification_id,frame_version) DO UPDATE SET viewed_at=excluded.viewed_at)
+    SELECT * FROM viewed`).bind(now(),id.parse(c.req.param('id')),now(),now()-45,now()).first<Active>();
   if(!row){
     await expire(c);
     const ended=await c.env.DB.prepare('SELECT state FROM browser_verifications WHERE id=?').bind(id.parse(c.req.param('id'))).first<{state:string}>();
@@ -39,9 +45,11 @@ verificationRoutes.post('/verification/:id/input',async c=>{
   ]).parse(await boundedJson(c.req.raw));
   const saved=await c.env.DB.prepare(`INSERT INTO browser_verification_inputs(verification_id,frame_version,kind,x,y,key,created_at)
     SELECT id,?,?,?, ?,?,? FROM browser_verifications v WHERE id=? AND state='waiting' AND expires_at>? AND updated_at>?
-    AND frame_version>=? AND frame_version<=? AND viewed_at>? AND (?<width AND ?<height)
+    AND frame_version>=? AND EXISTS(SELECT 1 FROM browser_verification_views receipt
+      WHERE receipt.verification_id=v.id AND receipt.frame_version=? AND receipt.viewed_at>?
+        AND receipt.width=v.width AND receipt.height=v.height) AND (?<width AND ?<height)
     AND (SELECT count(*) FROM browser_verification_inputs WHERE verification_id=v.id)<? RETURNING id`)
-    .bind(input.frameVersion,input.kind,input.kind!=='key'?input.x:null,input.kind!=='key'?input.y:null,input.kind==='key'?input.key:null,now(),id.parse(c.req.param('id')),now(),now()-15,input.frameVersion,input.frameVersion+2,now()-15,input.kind!=='key'?input.x:0,input.kind!=='key'?input.y:0,input.kind==='move'?12:20).first();
+    .bind(input.frameVersion,input.kind,input.kind!=='key'?input.x:null,input.kind!=='key'?input.y:null,input.kind==='key'?input.key:null,now(),id.parse(c.req.param('id')),now(),now()-15,input.frameVersion,input.frameVersion,now()-15,input.kind!=='key'?input.x:0,input.kind!=='key'?input.y:0,input.kind==='move'?12:20).first();
   if(!saved)throw new HTTPException(409,{message:'The verification view changed or expired. Wait for the next image.'});
   return c.json({ok:true});
 });
@@ -79,8 +87,9 @@ verificationWorkerRoutes.post('/verification/:id/frame',async c=>{
   if(!Buffer.from(input.image,'base64').subarray(0,3).equals(Buffer.from([255,216,255])))throw new HTTPException(400,{message:'Send a JPEG browser frame.'});
   const session=id.parse(c.req.param('id'));
   const [updated]=await c.env.DB.batch([
-    c.env.DB.prepare("UPDATE browser_verifications SET frame=?,width=?,height=?,frame_version=frame_version+1,updated_at=? WHERE id=? AND account_id=? AND run_id IS NOT DISTINCT FROM ? AND state='waiting' AND expires_at>? RETURNING id,viewed_at,frame_version")
-      .bind(input.image,input.width,input.height,now(),session,c.get('account'),c.get('workerRun'),now()),
+    c.env.DB.prepare(`UPDATE browser_verifications SET frame_version=frame_version+CASE WHEN frame IS DISTINCT FROM ? OR width<>? OR height<>? THEN 1 ELSE 0 END,
+      frame=?,width=?,height=?,updated_at=? WHERE id=? AND account_id=? AND run_id IS NOT DISTINCT FROM ? AND state='waiting' AND expires_at>? RETURNING id,viewed_at,frame_version`)
+      .bind(input.image,input.width,input.height,input.image,input.width,input.height,now(),session,c.get('account'),c.get('workerRun'),now()),
     c.env.DB.prepare('DELETE FROM browser_verification_inputs WHERE verification_id=? AND id<=? AND EXISTS(SELECT 1 FROM browser_verifications WHERE id=? AND account_id=? AND run_id IS NOT DISTINCT FROM ?)').bind(session,input.ack,session,c.get('account'),c.get('workerRun')),
   ]);
   const row=updated.results[0] as {viewed_at:number;frame_version:number}|undefined;

@@ -20,7 +20,7 @@ test('platform capabilities reflect selected collectors and preserve original na
  assert.match(fieldsForMetadataPlatform('JoysPorn').find(field=>field.id==='performers')!.originalName,/vid_info/);
  assert.equal(mappingCoversSite({system:'source',platforms:['JoysPorn']},'JoysPorn'),true);
  assert.equal(mappingCoversSite({system:'source',platforms:['JoysPorn']},'HQPorner'),false);
- assert.equal(mappingCoversSite({system:'jav',platforms:['jav']},'Hanime1'),false);
+ assert.equal(mappingCoversSite({system:'jav',platforms:['jav']},'RetiredSource'),false);
 });
 
 test('mapping definitions require explicit system/providers, unique typed destinations and caption distinction',()=>{

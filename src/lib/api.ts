@@ -2,17 +2,27 @@
 import { useCallback, useEffect, useState } from 'react';
 export class ApiError extends Error { constructor(message:string,readonly status:number){super(message);} }
 async function pageReadRecovery(path:string,request:RequestInit):Promise<Response>{
-  const started=Date.now();
-  try{return await fetch('/api'+path,request);}catch(error){
-    if(request.signal?.aborted)throw request.signal.reason;
-    if(request.method!=='GET'||!/^\/browse\/pages\/[^/?]+$/.test(path)||Date.now()-started>=3000)throw error;
+  const recover=request.method==='GET'&&/^\/browse\/(?:catalog|runner|pages\/[^/?]+)$/.test(path);
+  if(!recover)return fetch('/api'+path,request);
+  for(let attempt=0;;attempt++){
+    try{
+      const signal=AbortSignal.any([...(request.signal?[request.signal]:[]),AbortSignal.timeout(20000)]);
+      const response=await fetch('/api'+path,{...request,signal});
+      // Consume here so a dropped response body receives the same bounded
+      // recovery as a connection interrupted before its headers arrived.
+      const text=await response.text();
+      if(![502,503,504].includes(response.status)||attempt===2)
+        return new Response([204,205,304].includes(response.status)?null:text,{status:response.status,statusText:response.statusText,headers:response.headers});
+    }catch(error){
+      if(request.signal?.aborted)throw request.signal.reason;
+      if(attempt===2)throw error;
+    }
     await new Promise<void>((resolve,reject)=>{
       const aborted=()=>{clearTimeout(timer);reject(request.signal!.reason);};
-      const timer=setTimeout(()=>{request.signal?.removeEventListener('abort',aborted);resolve();},300);
+      const timer=setTimeout(()=>{request.signal?.removeEventListener('abort',aborted);resolve();},attempt===0?250:750);
       request.signal?.addEventListener('abort',aborted,{once:true});
       if(request.signal?.aborted)aborted();
     });
-    return fetch('/api'+path,request);
   }
 }
 export async function api<T=Record<string,unknown>>(path:string,data?:unknown,method=data?'POST':'GET',signal?:AbortSignal):Promise<T> {

@@ -112,9 +112,9 @@ try{
   await browseTab.waitFor();
   assert.equal(await browseTab.getAttribute('aria-selected'),'true');
   const catalog=await json(await page.request.get(origin+'/api/browse/catalog'));
-  assert.deepEqual(catalog.sites.map(site=>site.id).sort(),['FullPorn','HQPorner','Hanime1','Huangguo','JOSPorn','JableTV','JoysPorn','MissAV','RexPorn','SupJav'].sort());
+  assert.deepEqual(catalog.sites.map(site=>site.id).sort(),['FullPorn','HQPorner','JOSPorn','JableTV','JoysPorn','MissAV','RexPorn','SupJav'].sort());
   assert.deepEqual(catalog.sites.filter(site=>site.type==='jav'&&site.available).map(site=>site.id).sort(),['JableTV','MissAV','SupJav']);
-  assert.deepEqual(catalog.sites.filter(site=>site.type==='other'&&site.available).map(site=>site.id).sort(),['FullPorn','Hanime1','Huangguo','JoysPorn','RexPorn']);
+  assert.deepEqual(catalog.sites.filter(site=>site.type==='other'&&site.available).map(site=>site.id).sort(),['FullPorn','JoysPorn','RexPorn']);
   assert.deepEqual(catalog.sites.filter(site=>!site.available).map(site=>site.id).sort(),['HQPorner','JOSPorn']);
   assert.equal(catalog.workerReady,true);
   await page.getByRole('combobox',{name:'Site',exact:true}).click();

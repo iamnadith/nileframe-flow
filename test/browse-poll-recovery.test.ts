@@ -14,9 +14,19 @@ test('a fast interrupted browse status read retries once without replaying its s
 
 test('read recovery is bounded and never retries writes or unrelated endpoints',async t=>{
   let calls=0;t.mock.method(globalThis,'fetch',async()=>{calls++;throw new TypeError('Failed to fetch');});
-  for(const [path,method,count] of [['/browse/pages/fixture','GET',2],['/browse/pages','POST',1],['/browse/transfers','POST',1],['/worker/dispatch','POST',1],['/settings','GET',1]] as const){
+  for(const [path,method,count] of [['/browse/pages/fixture','GET',3],['/browse/catalog','GET',3],['/browse/runner','GET',3],['/browse/pages','POST',1],['/browse/transfers','POST',1],['/worker/dispatch','POST',1],['/settings','GET',1]] as const){
     calls=0;await assert.rejects(api(path,undefined,method),ApiError);assert.equal(calls,count,path);
   }
+});
+test('catalog reads recover from a dropped body and temporary gateway failures',async t=>{
+ let calls=0;
+ t.mock.method(globalThis,'fetch',async()=>{
+  calls++;
+  if(calls===1)return new Response(new ReadableStream({start(controller){controller.error(new TypeError('Fixture body interrupted'));}}));
+  if(calls===2)return Response.json({error:'Gateway unavailable'},{status:502});
+  return Response.json({sites:[]});
+ });
+ assert.deepEqual(await api('/browse/catalog'),{sites:[]});assert.equal(calls,3);
 });
 
 test('changing the selected page cancels the retry before any second request',async t=>{

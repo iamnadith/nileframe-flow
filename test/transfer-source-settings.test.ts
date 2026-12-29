@@ -14,8 +14,8 @@ import {digest,now} from '../src/server/security';
 import type {ContextEnv,Env} from '../src/server/types';
 
 test('configuration source helpers use exact hosts and explicit per-site overrides',()=>{
-  for(const [host,site] of Object.entries({'jable.tv':'JableTV','fs1.app':'JableTV','www.missav.ai':'MissAV','supjav.com':'SupJav','hanime1.me':'Hanime1','huangguoai.com':'Huangguo','www.hqporner.com':'HQPorner','m.hqporner.com':'HQPorner','josporn.club':'JOSPorn','joysporn.com':'JoysPorn','rexporn.pro':'RexPorn','www.fullporn.to':'FullPorn'}))assert.equal(configurationSourceSite('https://'+host+'/video'),site);
-  for(const value of ['', 'not-a-url','https://joysporn.com.evil.test/view/1','http://localhost/file','ftp://joysporn.com/view/1','https://user@joysporn.com/view/1','https://joysporn.com:8443/view/1'])assert.equal(configurationSourceSite(value),undefined);
+  for(const [host,site] of Object.entries({'jable.tv':'JableTV','fs1.app':'JableTV','www.missav.ai':'MissAV','supjav.com':'SupJav','www.hqporner.com':'HQPorner','m.hqporner.com':'HQPorner','josporn.club':'JOSPorn','joysporn.com':'JoysPorn','rexporn.pro':'RexPorn','www.fullporn.to':'FullPorn'}))assert.equal(configurationSourceSite('https://'+host+'/video'),site);
+  for(const value of ['https://hanime1.me/video','https://huangguoai.com/video','', 'not-a-url','https://joysporn.com.evil.test/view/1','http://localhost/file','ftp://joysporn.com/view/1','https://user@joysporn.com/view/1','https://joysporn.com:8443/view/1'])assert.equal(configurationSourceSite(value),undefined);
   const settings:TransferConfigurationSettings={siteMode:'ask',sites:['JoysPorn'],quality:'ask',panelIds:['p'],metadataMappingIds:{p:'global'},metadataMappingIdsBySite:{JoysPorn:{p:'site'}}};
   assert.equal(configurationPresetId(settings,'p','JoysPorn'),'site');
   assert.equal(configurationPresetId(settings,'p','JableTV'),'global');assert.equal(configurationPresetId(settings,'p'),'global');

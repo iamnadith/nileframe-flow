@@ -13,7 +13,7 @@ export function configurationSourceSite(value:string):string|undefined{
   try{const url=new URL(value);if(url.protocol!=='https:'||url.username||url.password||url.port)return undefined;host=url.hostname.toLowerCase().replace(/^www[.]/,'');}catch{return undefined;}
   if(['jable.tv','fs1.app','jablet.com','jablet.tv'].includes(host))return 'JableTV';
   if(['missav.ws','missav.ai','missav.live','missav123.com'].includes(host))return 'MissAV';
-  return ({'supjav.com':'SupJav','hanime1.me':'Hanime1','huangguoai.com':'Huangguo',
+  return ({'supjav.com':'SupJav',
     'hqporner.com':'HQPorner','m.hqporner.com':'HQPorner','josporn.club':'JOSPorn',
     'joysporn.com':'JoysPorn','rexporn.pro':'RexPorn','fullporn.to':'FullPorn'} as Record<string,string>)[host];
 }

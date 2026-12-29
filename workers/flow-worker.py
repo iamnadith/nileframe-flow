@@ -2645,6 +2645,27 @@ def _source_goto(page,address,*,timeout):
     finally:page.remove_listener('response',observed)
 
 
+def _browser_navigation_interrupted(error):
+    if not any(cls.__module__.startswith('playwright.') for cls in type(error).__mro__):return False
+    message=str(error).casefold()
+    return any(part in message for part in ('execution context was destroyed','page is navigating','cannot find context with specified id','frame was detached'))
+
+
+def _cloudflare_verification_code(message):
+    match=re.search(r'(?:cloudflare turnstile|turnstile).{0,40}(?:error|failed).{0,20}\b([1-6][0-9]{5})\b',str(message)[:512],re.I)
+    return match.group(1) if match else None
+
+
+def _browser_page_read(page,method,*,cancel_check=None,deadline=None):
+    for attempt in range(12):
+        if _custom_cancelled(cancel_check,deadline):raise StopWork()
+        try:return getattr(page,method)()
+        except Exception as error:
+            if not _browser_navigation_interrupted(error):raise
+            if attempt==11:raise ValueError('Provider browser kept navigating before its page was ready') from None
+            page.wait_for_timeout(250)
+
+
 def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadline=None):
     """Relay only authenticated operator gestures to the waiting worker page."""
     worker=getattr(_VERIFICATION,'worker',None)
@@ -2654,61 +2675,75 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
     if not challenged():return False
     session=None;completed=False;ack=0;started=time.monotonic()
     until=min(started+300,worker.deadline-30,deadline if deadline is not None else float('inf'))
+    rejected=[]
+    def observed(message):
+        code=_cloudflare_verification_code(getattr(message,'text',''))
+        if code and code.startswith(('300','600')):rejected.append(code)
+    page.on('console',observed)
     try:
         opened=worker.api('/verification/open',{'provider':provider})
         session=opened['id'];poll_inputs=opened.get('inputPolling') is True;next_frame=0
         while time.monotonic()<until:
-            if worker.stop.is_set() or _custom_cancelled(cancel_check,deadline):raise StopWork()
-            challenge=challenged()
-            if not challenge:
-                if page.locator(selector).count():completed=True;return True
-                page.wait_for_timeout(250);continue
-            viewport=page.viewport_size or {'width':1280,'height':720}
-            if not poll_inputs or time.monotonic()>=next_frame:
-                image=base64.b64encode(page.screenshot(type='jpeg',quality=45,scale='css',timeout=5000)).decode()
-                if len(image)>350000:return False
-                # Never display a normal source page after verification finishes.
-                if not challenged():continue
-                path='/verification/'+session+'/frame';data={'image':image,**viewport,'ack':ack}
-                next_frame=time.monotonic()+1.5
-            else:
-                path='/verification/'+session+'/events';data={'ack':ack}
-            for attempt in range(3):
-                try:
-                    result=worker.api(path,data)
-                    break
-                except (OSError,RemoteError) as error:
-                    if isinstance(error,RemoteError) and error.status not in {408,500,502,503,504}:raise
-                    if attempt==2 or _custom_cancelled(cancel_check,deadline):raise
-                    page.wait_for_timeout(500)
-            if not result.get('active'):return False
-            viewed=result.get('viewedAt',0)
-            if viewed and time.time()-viewed>60:return False
-            for action in result.get('inputs',[]):
-                number=int(action['id'])
-                if number<=ack:continue
-                if not challenged():break
-                version=int(action.get('frame_version',0))
-                current=int(result.get('frameVersion',0))
-                # The API already validates the displayed frame on acceptance.
-                # A subsequent screenshot must not silently invalidate that
-                # accepted gesture before delivery. Bound its queue age instead.
-                stamp=action.get('created_at')
-                try:age=time.time()-float(stamp) if stamp is not None else None
-                except (ValueError,TypeError,OverflowError):age=float('inf')
-                recent=0<=age<=15 if age is not None else current-2<=version
-                if 1<=version<=current and recent:
-                    if action.get('kind') in {'click','move'} and 0<=action.get('x',-1)<viewport['width'] and 0<=action.get('y',-1)<viewport['height']:
-                        page.bring_to_front()
-                        if action['kind']=='move':page.mouse.move(action['x'],action['y'])
-                        else:page.mouse.click(action['x'],action['y'])
-                    elif action.get('kind')=='key' and action.get('key') in {'Tab','Enter','Space','Escape'}:
-                        page.bring_to_front()
-                        page.keyboard.press(action['key'])
-                ack=number
-            page.wait_for_timeout(250 if poll_inputs and viewed else 1500)
+            try:
+                if rejected:raise ValueError('Cloudflare verification failed (code '+rejected[-1]+').')
+                if worker.stop.is_set() or _custom_cancelled(cancel_check,deadline):raise StopWork()
+                challenge=challenged()
+                if not challenge:
+                    if page.locator(selector).count():completed=True;return True
+                    page.wait_for_timeout(250);continue
+                viewport=page.viewport_size or {'width':1280,'height':720}
+                if not poll_inputs or time.monotonic()>=next_frame:
+                    image=base64.b64encode(page.screenshot(type='jpeg',quality=45,scale='css',timeout=5000)).decode()
+                    if len(image)>350000:return False
+                    # Never display a normal source page after verification finishes.
+                    if not challenged():continue
+                    path='/verification/'+session+'/frame';data={'image':image,**viewport,'ack':ack}
+                    next_frame=time.monotonic()+1.5
+                else:
+                    path='/verification/'+session+'/events';data={'ack':ack}
+                for attempt in range(3):
+                    try:
+                        result=worker.api(path,data)
+                        break
+                    except (OSError,RemoteError) as error:
+                        if isinstance(error,RemoteError) and error.status not in {408,500,502,503,504}:raise
+                        if attempt==2 or _custom_cancelled(cancel_check,deadline):raise
+                        page.wait_for_timeout(500)
+                if not result.get('active'):return False
+                viewed=result.get('viewedAt',0)
+                if viewed and time.time()-viewed>60:return False
+                for action in result.get('inputs',[]):
+                    number=int(action['id'])
+                    if number<=ack:continue
+                    ack=number
+                    if not challenged():break
+                    version=int(action.get('frame_version',0))
+                    current=int(result.get('frameVersion',0))
+                    # The API already validates the displayed frame on acceptance.
+                    # A subsequent screenshot must not silently invalidate that
+                    # accepted gesture before delivery. Bound its queue age instead.
+                    stamp=action.get('created_at')
+                    try:age=time.time()-float(stamp) if stamp is not None else None
+                    except (ValueError,TypeError,OverflowError):age=float('inf')
+                    recent=0<=age<=15 if age is not None else current-2<=version
+                    if 1<=version<=current and recent:
+                        if action.get('kind') in {'click','move'} and 0<=action.get('x',-1)<viewport['width'] and 0<=action.get('y',-1)<viewport['height']:
+                            page.bring_to_front()
+                            if action['kind']=='move':page.mouse.move(action['x'],action['y'])
+                            else:page.mouse.click(action['x'],action['y'])
+                        elif action.get('kind')=='key' and action.get('key') in {'Tab','Enter','Space','Escape'}:
+                            page.bring_to_front()
+                            page.keyboard.press(action['key'])
+                    ack=number
+                page.wait_for_timeout(250 if poll_inputs and viewed else 1500)
+            except Exception as error:
+                if not _browser_navigation_interrupted(error):raise
+                if worker.stop.is_set() or _custom_cancelled(cancel_check,deadline):raise StopWork()
+                page.wait_for_timeout(250)
         return False
     finally:
+        try:page.remove_listener('console',observed)
+        except Exception:pass
         if session:
             try:worker.api('/verification/'+session+'/close',{'completed':completed})
             except Exception:pass
@@ -3162,7 +3197,7 @@ def _hq_rendered_html(address,*,kind='listing',cancel_check=None,deadline=None):
         _hq_wait_for_document(page,response,address,selector,cancel_check=cancel_check,deadline=deadline)
         if _custom_cancelled(cancel_check,deadline):raise StopWork()
         final=_hq_document_url(page.url,kind)
-        html=page.content()
+        html=_browser_page_read(page,'content',cancel_check=cancel_check,deadline=deadline)
         if len(html.encode('utf-8'))>2000000:raise ValueError('Provider response too large')
         soup=_hq_check_document(BeautifulSoup(html,'html.parser'))
         soup._flow_source_url=final
@@ -3179,17 +3214,17 @@ def _hq_wait_for_document(page,response,address,selector,*,provider='HQPorner',c
         remaining=min(60-(time.monotonic()-started),deadline-time.monotonic() if deadline is not None else 60)
         if remaining<=0:
             if _manual_source_verification(page,provider,selector,cancel_check=cancel_check,deadline=deadline):return
-            _hq_check_document(BeautifulSoup(page.content(),'html.parser'))
+            _hq_check_document(BeautifulSoup(_browser_page_read(page,'content',cancel_check=cancel_check,deadline=deadline),'html.parser'))
             raise ValueError('Provider page did not render its source navigation')
         try:
             page.locator(selector).first.wait_for(state='attached',timeout=max(1,min(1000,int(remaining*1000))))
-            if _custom_is_challenge(page.title(),page.content()[:100000],True):
+            if _custom_is_challenge(_browser_page_read(page,'title',cancel_check=cancel_check,deadline=deadline),_browser_page_read(page,'content',cancel_check=cancel_check,deadline=deadline)[:100000],True):
                 page.wait_for_timeout(250)
                 raise BrowserTimeout('Verification is still pending')
             return
         except BrowserTimeout:
-            html=page.content()
-            challenge=_custom_is_challenge(page.title(),html,False)
+            html=_browser_page_read(page,'content',cancel_check=cancel_check,deadline=deadline)
+            challenge=_custom_is_challenge(_browser_page_read(page,'title',cancel_check=cancel_check,deadline=deadline),html,False)
             if not challenge and not 200<=response.status<300:
                 raise urllib.error.HTTPError(address,response.status,'Provider page request failed',{},None) from None
             if time.monotonic()-started>=60 or not challenge and time.monotonic()-started>=25:
@@ -4069,6 +4104,9 @@ def resolve_custom_media_source(provider, page_url, quality, *, cancel_check=Non
 
 
 def custom_download_failure(error):
+    if re.fullmatch(r'Cloudflare verification failed \(code [1-6][0-9]{5}\)\.',str(error)):return 'source_access_challenge'
+    if _browser_navigation_interrupted(error):return 'source_navigation_interrupted'
+    if any(cls.__module__.startswith('playwright.') for cls in type(error).__mro__) and 'has been closed' in str(error):return 'source_browser_closed'
     curl_code=_curl_request_code(error)
     if curl_code==28:return 'source_timeout'
     if _curl_transient_failure(error):return 'source_connection_failed'
@@ -4106,6 +4144,8 @@ def custom_download_failure(error):
 
 def source_browse_failure(error):
     """Public diagnostic without exception messages, response bodies or signed URLs."""
+    code=re.fullmatch(r'Cloudflare verification failed \(code ([1-6][0-9]{5})\)\.',str(error))
+    if code:return 'The source rejected this browser verification (Cloudflare code '+code.group(1)+').'
     if isinstance(error,urllib.error.HTTPError):
         status=error.code if isinstance(error.code,int) and 100<=error.code<=599 else 'unknown'
         return 'The source website returned HTTP '+str(status)+'.'
@@ -4116,9 +4156,12 @@ def source_browse_failure(error):
         'source_browser_missing':'The source browser runtime is unavailable on this runner.',
         'source_timeout':'The source website did not respond before the request deadline.',
         'source_connection_failed':'The source connection was interrupted.',
+        'source_navigation_interrupted':'The source browser changed pages before its catalog was ready. Retry the page.',
+        'source_browser_closed':'The source browser closed before this request completed. Retry the page.',
     }
     known={
         'The standard browser runtime is required for JOSPorn':'The source browser runtime is unavailable on this runner.',
+        'Provider browser kept navigating before its page was ready':'The source kept changing pages before its catalog became ready.',
         'Provider page did not render its category navigation':'The source page did not render its catalog navigation before the deadline.',
         'Provider returned a different catalog page':'The site returned the wrong page. Duplicate results were discarded.',
         'Provider returned no usable categories':'The source page did not contain recognized categories.',
@@ -4316,8 +4359,7 @@ def _native_verified_response(provider,address,*,cancel_check=None,deadline=None
     from uav_downloader.core import config
     import requests
     keys={'JableTV':'jable','MissAV':'missav','SupJav':'supjav'}
-    defaults={'Hanime1':{'hanime1.me'},'Huangguo':{'huangguoai.com'}}
-    hosts=set(config.MIRRORS.get(keys.get(provider,''),defaults.get(provider,set())))
+    hosts=set(config.MIRRORS.get(keys.get(provider,''),set()))
     def validate(url):
         parts=checked_url(url)
         if parts.scheme!='https' or parts.port not in (None,443) or parts.hostname not in hosts:
@@ -4339,7 +4381,7 @@ def _native_verified_response(provider,address,*,cancel_check=None,deadline=None
         response=_source_goto(page,address,timeout=budget())
         if response is None:raise ConnectionError('Provider navigation returned no response')
         _hq_wait_for_document(page,response,address,'h1,main,.container,.grid,div.post,a[href]',provider=provider,cancel_check=cancel_check,deadline=deadline)
-        html=page.content()
+        html=_browser_page_read(page,'content',cancel_check=cancel_check,deadline=deadline)
         if len(html.encode('utf-8'))>4000000:raise ValueError('Provider response too large')
         result=requests.Response();result.status_code=200;result.url=validate(page.url)
         result._content=html.encode('utf-8');result.encoding='utf-8';result.headers['Content-Type']='text/html; charset=utf-8'
@@ -4350,7 +4392,7 @@ def _native_listing(provider,browser,url,*,cancel_check=None,deadline=None):
     """Preserve the native fetch; add a browser only for explicit challenge errors."""
     from uav_downloader.sites.base import MirrorsBlockedError
     try:
-        return browser.fetch_page(url,cancel_check=cancel_check,deadline=deadline) if provider=='Huangguo' else browser.fetch_page(url)
+        return browser.fetch_page(url)
     except MirrorsBlockedError:
         if getattr(_VERIFICATION,'worker',None) is None or not custom_playwright_available():raise
     class BrowserFetchFailed(BaseException):
@@ -4360,22 +4402,6 @@ def _native_listing(provider,browser,url,*,cancel_check=None,deadline=None):
     def rendered(address):
         try:return _native_verified_response(provider,address,cancel_check=cancel_check,deadline=deadline)
         except Exception as error:raise BrowserFetchFailed(error) from None
-    if provider=='Huangguo':
-        # Reuse the pinned native episode parsers in a private subclass; only
-        # their public HTML dependency changes after a confirmed challenge.
-        import importlib,types
-        from bs4 import BeautifulSoup
-        module=importlib.import_module(browser.__module__)
-        scope=dict(vars(module))
-        scope['_page_soup']=lambda address:BeautifulSoup(rendered(address).content,'html.parser')
-        attributes={}
-        for name in ('_fetch_page','_fetch_episodes_uncached'):
-            original=getattr(browser,name).__func__
-            method=types.FunctionType(original.__code__,scope,original.__name__,original.__defaults__,original.__closure__)
-            attributes[name]=classmethod(method)
-        adapted=type('Verified'+browser.__name__,(browser,),attributes)
-        try:return adapted.fetch_page(url,cancel_check=cancel_check,deadline=deadline)
-        except BrowserFetchFailed as failure:raise failure.error from None
     class VerifiedSession:
         # The native session constructor can itself be the challenged request.
         # Rendered reads need no second HTTP session or copied credentials.
@@ -4394,12 +4420,12 @@ def browse_listing(task, *, cancel_check=None, deadline=None):
         return custom_browse_listing(task, cancel_check=cancel_check, deadline=deadline)
     from uav_downloader.apps.watch_categories import SITES, find_target, iter_targets
     provider = task['provider']
-    if provider not in SITES:
+    if provider not in {'JableTV','MissAV','SupJav'} or provider not in SITES:
         raise ValueError('Unknown source provider')
     browser = SITES[provider]['browser']
     category = task.get('category', 'latest')
     if category == 'latest':
-        preferred = 'feed:latest' if provider in {'JableTV', 'MissAV', 'SupJav'} else 'sort:latest-upload' if provider == 'Hanime1' else None
+        preferred = 'feed:latest' if provider in {'JableTV', 'MissAV', 'SupJav'} else None
         target = find_target(provider, preferred) if preferred else None
         target = target or next(iter(iter_targets(provider)))
     else:
@@ -5194,9 +5220,10 @@ class Worker:
                     raise ValueError('Watcher category is no longer available at the source')
             else:
                 from uav_downloader.apps.watch_categories import SITES, find_target, iter_targets
+                if provider not in {'JableTV','MissAV','SupJav'}:raise ValueError('Unknown source provider')
                 browser = SITES[provider]['browser']
                 if category == 'latest':
-                    preferred = 'feed:latest' if provider in {'JableTV', 'MissAV', 'SupJav'} else 'sort:latest-upload' if provider == 'Hanime1' else None
+                    preferred = 'feed:latest' if provider in {'JableTV', 'MissAV', 'SupJav'} else None
                     target = find_target(provider, preferred) if preferred else None
                     target = target or next(iter(iter_targets(provider)))
                 else:

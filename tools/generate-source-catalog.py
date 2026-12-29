@@ -66,6 +66,8 @@ def catalog():
     # also contains hundreds of optional title-keyword and sidebar tag filters.
     allowed = {'feeds', 'categories', 'providers', 'genres', 'makers', 'dates', 'durations'}
     for provider, config in SITES.items():
+        if provider not in JAV_PROVIDERS:
+            continue
         groups = [{'id': 'browse', 'name': 'Browse', 'targets': [{'id': 'latest', 'name': 'Latest videos'}]}]
         for group in config['groups']:
             if group['id'] not in allowed:

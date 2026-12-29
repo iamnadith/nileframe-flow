@@ -22,7 +22,7 @@ export type BrowseVideo={id:string;url:string;title:string;thumbnail:string;dura
 type BrowseCategory={id:string;name:string;url:string};
 type Page={id:string;provider:string;category:string;search_query:string;page_number:number;page_offset:number;
   status:string;items:string;has_next:boolean;next_offset:number|null;error:string|null;updated_at:number;fetched_at:number|null};
-const providers=z.enum(['JableTV','MissAV','SupJav','Hanime1','Huangguo','JOSPorn','JoysPorn','RexPorn','FullPorn','HQPorner']);
+const providers=z.enum(['JableTV','MissAV','SupJav','JOSPorn','JoysPorn','RexPorn','FullPorn','HQPorner']);
 const input=z.object({provider:providers,category:z.string().min(1).max(200),query:z.string().trim().max(2048).default(''),
   page:z.number().int().min(1).max(10000).default(1),offset:z.number().int().min(0).max(100000).default(0),refresh:z.boolean().default(false)})
   .superRefine((value,context)=>{
@@ -38,7 +38,7 @@ const video=z.object({url:z.string().url().max(2048),title:z.string().trim().min
       if(value&&value.status!=='available'&&value.options.length)ctx.addIssue({code:'custom',message:'Unavailable quality cannot include options.'});})});
 const providerHosts:Record<string,string[]>={
   JableTV:['jable.tv','fs1.app','jablet.com','jablet.tv'],MissAV:['missav.ws','missav.ai','missav.live','missav123.com'],
-  SupJav:['supjav.com'],Hanime1:['hanime1.me'],Huangguo:['huangguoai.com'],
+  SupJav:['supjav.com'],
   JOSPorn:['josporn.club'],JoysPorn:['joysporn.com'],RexPorn:['rexporn.pro'],FullPorn:['www.fullporn.to','fullporn.to'],HQPorner:['hqporner.com','www.hqporner.com','m.hqporner.com'],
 };
 const nonJavVideoPaths:Record<string,string[]>={
