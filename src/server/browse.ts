@@ -291,7 +291,7 @@ browseWorkerRoutes.post('/browse/claim',async c=>{
   const currentSource=currentSourceWorker(c.req.header(sourceProtocolHeader));
   const incompatible="(s.provider='HQPorner' OR s.category='__details__' OR s.provider IN ('JoysPorn','RexPorn') AND s.category='__quality__')";
   const result=await c.env.DB.prepare(`WITH admission AS (SELECT ${isHosted(c.get('account'))?admittedServerBrowseSql:admittedBrowseRunSql} AS current_run), priority AS (SELECT
-      ${isHosted(c.get('account'))?'false':'true'} AND (SELECT coalesce(sum(max_workers),0) FROM accounts WHERE enabled=1 AND state='ready'
+      ${isHosted(c.get('account'))||c.get('workerShared')?'false':'true'} AND (SELECT coalesce(sum(max_workers),0) FROM accounts WHERE enabled=1 AND state='ready'
         AND repository_id IS NOT NULL AND github_id IS NOT NULL)=1
       AND EXISTS(SELECT 1 FROM jobs WHERE
         (status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?) AND attempts<max_attempts) OR
@@ -313,10 +313,20 @@ browseWorkerRoutes.post('/browse/claim',async c=>{
     .bind(c.get('account'),c.get('workerRun'),isHosted(c.get('account'))?c.get('credential'):desiredWorkerVersion(c.env),now(),now()+90,now(),now(),c.get('account'),c.get('workerRun'),now(),
       await digest(token),c.get('account'),now()+180,now(),c.get('workerRun'),now(),now(),now(),c.get('credential'),now()-10,token,now(),
       c.get('account'),c.get('workerRun'),now(),now()).first<{task:unknown;idleUntil:number}>();
+  // Shared runners may claim pages, but only one stays idle for the next page.
+  if(c.get('workerShared')&&result&&!result.task&&result.idleUntil>now()){
+    const at=now(),hash=c.get('credential');
+    const held=await c.env.DB.prepare(`WITH renewed AS (
+      UPDATE browse_runtime SET browser_hash=?,browser_account=?,browser_run=?,browser_until=?
+      WHERE id=1 AND (browser_until<=? OR browser_hash=? AND browser_until<=?) RETURNING id)
+      SELECT id FROM renewed UNION ALL SELECT id FROM browse_runtime WHERE id=1 AND browser_hash=? AND browser_until>?`)
+      .bind(hash,c.get('account'),c.get('workerRun'),at+45,at,hash,at+20,hash,at).first();
+    if(!held)result.idleUntil=at;
+  }
   // A restart can drop the last /retire POST. Watch the exact GitHub run
   // when instructing it to exit, without freeing capacity early.
   const run=c.get('workerRun');
-  if(run&&result&&!result.task&&result.idleUntil<=now()){
+  if(run&&!c.get('workerShared')&&result&&!result.task&&result.idleUntil<=now()){
     c.header('X-Flow-Retired-Account',c.get('account'));
     c.header('X-Flow-Retired-Run',run);
   }

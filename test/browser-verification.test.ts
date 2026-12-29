@@ -173,7 +173,10 @@ with sync_playwright() as p:
           await delay(150);
           const updated=await body(await call('/verification/'+active.id+'?since='+version,undefined,undefined,true));
           assert.ok(updated.session,'The worker must keep the same verification session after a retryable error');
-          if(updated.session.frame)active=updated.session;
+          if(updated.session.frame){
+            assert.equal(updated.session.id,active.id);
+            active.frame_version=updated.session.frame_version;
+          }
         }
         assert.ok(active.frame_version>version);
       }

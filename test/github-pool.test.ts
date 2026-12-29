@@ -172,6 +172,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   };
   const browseApp=new Hono<ContextEnv>();
   browseApp.use('*',async(c,next)=>{
+    c.set('workerShared',c.req.header('x-shared')==='1');
     c.set('account','1');c.set('workerRun','101');c.set('workerPurpose','browse');c.set('credential','pool-browse-fixture');
     await next();
   });
@@ -182,6 +183,17 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.equal(response.headers.get('X-Flow-Retired-Run'),retiring?'101':null);
     const body=await response.text();assert.equal(response.status,200,body);return JSON.parse(body);
   };
+  await t.test('shared workers prioritize a page at the one-slot limit and keep only one idle owner',async()=>{
+    await reset();await oneSlot();await admitBrowser();await transfer(1);await listing(1);
+    await db.prepare("UPDATE dispatches SET shared_worker=1,purpose='transfer' WHERE run_id='101'").run();
+    const claim=async()=>await (await browseApp.request('https://flow.example.test/browse/claim',{method:'POST',headers:{'x-shared':'1'}},env)).json() as {task:{id:string}|null;idleUntil:number};
+    assert.equal((await claim()).task?.id,'page-1');
+    assert.ok((await claim()).idleUntil>now());
+    await db.prepare("UPDATE browse_runtime SET browser_hash='another' WHERE id=1").run();
+    assert.ok((await claim()).idleUntil<=now());
+    await db.prepare('UPDATE browse_runtime SET browser_until=0 WHERE id=1').run();
+    assert.ok((await claim()).idleUntil>now());
+  });
   await t.test('many listing pages and concurrent requests reserve exactly one browser across accounts',async()=>{
     await reset();for(let i=1;i<=8;i++)await listing(i);
     await pool(env,'inspect','1');
@@ -231,7 +243,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.equal((await browseRunnerState(env)).state,'offline','A warm activity window alone is not a pending dispatch');
     await listing(1);assert.equal((await browseRunnerState(env)).state,'queued');
     await transfer(1);await pool(env,'auto');
-    assert.equal(posts,2);assert.equal(runs.filter(r=>r.purpose==='browse').length,1);assert.equal(runs.filter(r=>r.purpose==='transfer').length,1);
+    assert.equal(posts,1);assert.equal(runs.filter(r=>r.purpose==='browse').length,1);assert.equal(runs.filter(r=>r.purpose==='transfer').length,0);
     assert.deepEqual(await db.prepare('SELECT state,run_id,repository_id FROM dispatches WHERE id=?').bind(old).first(),held);
     assert.equal((await browseRunnerState(env)).state,'starting');
     await db.prepare("UPDATE dispatches SET created_at=? WHERE repository_id='1' AND purpose='browse'").bind(now()-7200).run();
@@ -247,7 +259,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       .bind(verification,String(current.id),now(),now(),now()+300).run();
     const waiting=await browseRunnerState(env);assert.equal(waiting.state,'verification');assert.equal(waiting.verificationId,verification);
     assert.equal(waiting.canStart,false);assert.match(waiting.message,/verify HQPorner/);
-    await pool(env,'auto');assert.equal(posts,2);
+    await pool(env,'auto');assert.equal(posts,1);
     await db.prepare('UPDATE browser_verifications SET updated_at=? WHERE id=?').bind(now()-60,verification).run();
     assert.notEqual((await browseRunnerState(env)).state,'verification');
     await db.prepare('DELETE FROM browser_verifications WHERE id=?').bind(verification).run();
@@ -372,8 +384,8 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       const id=crypto.randomUUID();
       await db.prepare("INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at,repository_id,slot,capacity_protocol,admission_sha,runner_slots) VALUES(?,'1','observed','101','browse',?,?,'1',1,1,'head',2)")
         .bind(id,now()-22000,now()-22000).run();
-      failedAccount=1;failedStatus=status;await pool(env,'auto');assert.equal(posts,status===401?2:1);
-      assert.equal(runs.filter(run=>run.purpose==='transfer').length,1);assert.ok(runs.every(run=>run.account===2));
+      failedAccount=1;failedStatus=status;await pool(env,'auto');assert.equal(posts,1);
+      assert.equal(runs.filter(run=>run.purpose==='transfer').length,status===401?0:1);assert.ok(runs.every(run=>run.account===2));
       assert.equal(runs.filter(run=>run.purpose==='browse').length,status===401?1:0);
       assert.equal(await db.prepare('SELECT state FROM dispatches WHERE id=?').bind(id).first('state'),'observed');
     }
@@ -391,9 +403,9 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     assert.deepEqual(await db.prepare("SELECT state,last_error,token FROM accounts WHERE id='1'").first(),
       {state:'ready',last_error:null,token:replacement});
   });
-  await t.test('a one-slot pool drains files before resuming its durable browsing window',async()=>{
+  await t.test('a one-slot pool prioritizes browsing and can replace a retired shared worker',async()=>{
     await reset();await oneSlot();await listing(1);await transfer(1);await transfer(2);
-    await pool(env,'auto');assert.equal(posts,1);assert.equal(runs[0].purpose,'transfer');
+    await pool(env,'auto');assert.equal(posts,1);assert.equal(runs[0].purpose,'browse');
     await pool(env,'auto');assert.equal(posts,1,'The single pending reservation consumes the only slot');
     const retiring=runs[0];retiring.hidden=false;retiring.status='in_progress';
     await pool(env,'inspect');
@@ -542,11 +554,13 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   });
   await t.test('a definitively rejected dispatch can use a healthy account without duplicating its intent',async()=>{
     await reset();await listing(1);await transfer(1);rejectAccountDispatch=1;
-    await pool(env,'auto');assert.equal(posts,2);assert.ok(runs.every(run=>run.account===2));
+    await db.prepare("UPDATE accounts SET updated_at=0 WHERE id='1'").run();
+    await pool(env,'auto');assert.equal(posts,1);assert.ok(runs.every(run=>run.account===2));
+    assert.equal(await db.prepare("SELECT count(*) AS n FROM dispatches WHERE shared_worker=1 AND state<>'completed'").first('n'),1);
     assert.equal(runs.filter(run=>run.purpose==='browse').length,1);
     assert.equal(await db.prepare("SELECT state FROM accounts WHERE id='1'").first('state'),'reconnect');
     assert.equal(await db.prepare("SELECT count(*) AS n FROM dispatches WHERE account_id='1' AND state<>'completed'").first('n'),0);
-    await pool(env,'auto');assert.equal(posts,2);
+    await pool(env,'auto');assert.equal(posts,1);
     await reset();await transfer(1);rejectAccountDispatch=1;
     await assert.rejects(pool(env,'manual','1'),'An explicit account selection cannot silently use another identity');
     assert.equal(posts,0);
@@ -721,7 +735,18 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     addRun({status:'queued',display_title:'Nileframe Flow worker',head_sha:'obsolete',created_at:new Date((now()-7200)*1000).toISOString()});
     rejectCancellation=true;await transfer(1);await pool(env,'auto');
     assert.equal(posts,1);assert.equal((await runnerOwners(env,'1')).length,2);
-    assert.match(String(await db.prepare("SELECT last_error FROM accounts WHERE id='1'").first('last_error')),/capacity stays reserved/);
+    assert.equal(await db.prepare("SELECT last_error FROM accounts WHERE id='1'").first('last_error'),null);
+    assert.match(String(await db.prepare("SELECT runs FROM accounts WHERE id='1'").first('runs')),/"cancellationFailed":true/);
+    await listing(1);
+    const status=await browseRunnerState(env);
+    assert.notEqual(status.state,'blocked');
+    assert.doesNotMatch(status.message,/cancelled/);
+    await pool(env,'auto');
+    assert.equal(cancellations,1,'Polling must not repeatedly cancel the same queued run');
+    assert.equal(posts,1,'The shared transfer worker can serve browsing');
+    runs.find(r=>r.head_sha==='obsolete')!.status='completed';
+    await pool(env,'inspect');
+    assert.equal((await runnerOwners(env,'1')).length,1,'Completion releases the old hold even during cancellation backoff');
   });
   await t.test('a replaced unconfirmed dispatch reserves capacity without hiding a queued file behind a warm browser',async()=>{
     await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();

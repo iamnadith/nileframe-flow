@@ -241,19 +241,20 @@ app.use('/api/worker/*',async(c,next)=>{
   if(c.req.path==='/api/worker/exchange') return next();
   const token=c.req.header('authorization')?.match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1];
   const hash=token?await digest(token):'';
-  const account=token?await c.env.DB.prepare(`SELECT a.id,w.run_id,w.purpose,
+  const account=token?await c.env.DB.prepare(`SELECT a.id,w.run_id,w.purpose,w.shared_worker,
       CASE WHEN a.id='flow:server' THEN a.enabled=1
       WHEN a.id LIKE 'local:%' THEN a.enabled=1 AND EXISTS(SELECT 1 FROM accounts WHERE id='flow:server' AND state IN ('mixed','local-only')) AND (w.purpose='transfer' OR a.id=(SELECT id FROM accounts
         WHERE id LIKE 'local:%' AND enabled=1 AND checked_at>? ORDER BY updated_at,id LIMIT 1))
       ELSE NOT EXISTS(SELECT 1 FROM accounts WHERE id='flow:server' AND state IN ('paused','local-only','ready'))
         AND (w.purpose='transfer' OR NOT EXISTS(SELECT 1 FROM accounts WHERE id LIKE 'local:%' AND enabled=1 AND checked_at>?)) END AS selected
       FROM worker_credentials w JOIN accounts a ON a.id=w.account_id
-    WHERE w.hash=? AND w.expires_at>? AND (a.enabled=1 OR a.id='flow:server')`).bind(now()-90,now()-90,hash,now()).first<{id:string;selected:boolean;run_id:string|null;purpose:'browse'|'transfer'}>():null;
+    WHERE w.hash=? AND w.expires_at>? AND (a.enabled=1 OR a.id='flow:server')`).bind(now()-90,now()-90,hash,now()).first<{id:string;selected:boolean;run_id:string|null;purpose:'browse'|'transfer';shared_worker:number}>():null;
   if(!account) throw new HTTPException(401,{message:'The worker credential expired or was revoked.'});
   c.set('account',account.id);c.set('workerRun',account.run_id);c.set('workerPurpose',account.purpose);c.set('credential',hash);
+  c.set('workerShared',account.shared_worker===1);
   const browse=c.req.path.startsWith('/api/worker/browse/');
   const verification=c.req.path.startsWith('/api/worker/verification/');
-  if(browse&&account.purpose!=='browse'||!browse&&!verification&&account.purpose==='browse'&&!['/api/worker/work-state','/api/worker/retire'].includes(c.req.path))
+  if(!account.shared_worker&&(browse&&account.purpose!=='browse'||!browse&&!verification&&account.purpose==='browse'&&!['/api/worker/work-state','/api/worker/retire'].includes(c.req.path)))
     throw new HTTPException(403,{message:'This runner is assigned to a different kind of work.'});
   // Drain the old execution backend. Existing checkpoints and results
   // remain valid, while all new claims go to the selected backend.
@@ -273,7 +274,7 @@ app.route('/api/worker',workerTasks);
 app.route('/api/worker',browseWorkerRoutes);
 app.route('/api/worker',verificationWorkerRoutes);
 app.get('/api/worker/work-state',async c=>{
-  if(c.get('workerPurpose')==='browse'){
+  if(!c.get('workerShared')&&c.get('workerPurpose')==='browse'){
     const ready=await c.env.DB.prepare(`SELECT active_until AS "idleUntil",${isHosted(c.get('account'))?admittedServerBrowseSql:admittedBrowseRunSql} AS admitted,active_until>? OR EXISTS(
       SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?)) AS "hasWork",
       EXISTS(SELECT 1 FROM source_pages WHERE attempts<3
@@ -301,7 +302,12 @@ app.get('/api/worker/work-state',async c=>{
       AND ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?))
       AND attempts<max_attempts) AS "browserRequired"`)
     .bind(now(),now()+90,now(),now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now()),now(),now(),now(),now()+90,now()).first<{ready:boolean;browserRequired:boolean}>();
-  return c.json({hasWork:!!ready?.ready,purpose:'transfer',browserRequired:!!ready?.browserRequired});
+  const shared=c.get('workerShared');
+  const browsing=shared?await c.env.DB.prepare(`SELECT active_until AS "idleUntil",active_until>? OR manual_start_pending=1 OR EXISTS(
+    SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?)) AS requested FROM browse_runtime WHERE id=1`)
+    .bind(now(),now()).first<{idleUntil:number;requested:boolean}>():null;
+  return c.json({hasWork:!!ready?.ready||!!browsing?.requested,purpose:c.get('workerPurpose'),sharedWorker:shared,
+    browserRequired:shared||!!ready?.browserRequired,idleSeconds:3600,idleUntil:browsing?.idleUntil});
 });
 app.post('/api/worker/retire',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
@@ -320,6 +326,7 @@ app.post('/api/worker/retire',async c=>{
       claim_hash=NULL,lease_until=NULL,account_id=NULL,run_id=NULL,error=CASE WHEN attempts>=3 THEN 'The browsing runner stopped before returning this page. Reload to retry.' ELSE error END
       WHERE account_id=? AND run_id=? AND status='running'`).bind(c.get('account'),run),
     c.env.DB.prepare('UPDATE watchers SET scan_token=NULL,scan_account=NULL,scan_until=NULL,scan_run_id=NULL WHERE scan_account=? AND scan_run_id=?').bind(c.get('account'),run),
+    c.env.DB.prepare('UPDATE browse_runtime SET browser_until=0,browser_hash=NULL,browser_account=NULL,browser_run=NULL WHERE id=1 AND browser_account=? AND browser_run=?').bind(c.get('account'),run),
     c.env.DB.prepare('DELETE FROM worker_credentials WHERE account_id=? AND run_id=?').bind(c.get('account'),run),
   ]);
   c.header('X-Flow-Retired-Account',c.get('account'));c.header('X-Flow-Retired-Run',run);
@@ -329,6 +336,8 @@ const claimInput=z.object({claimToken:z.string().length(43),generation:z.number(
 app.post('/api/worker/claim',async c=>{
   const {workerId}=z.object({workerId:z.string().min(1).max(150)}).parse(await boundedJson(c.req.raw));
   if(c.get('workerRun')&&workerId!==c.get('workerRun'))throw new HTTPException(403,{message:'The worker identity does not match its GitHub run.'});
+  if(c.get('workerShared')&&await c.env.DB.prepare("SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?) LIMIT 1").bind(now()).first())
+    return c.json({job:null,hasAuxiliary:false,browsePending:true});
   await maintain(c.env);
   const job=await claimJob(c.env,c.get('account'),workerId,c.req.header(sourceProtocolHeader));
   if(job)return c.json({job});

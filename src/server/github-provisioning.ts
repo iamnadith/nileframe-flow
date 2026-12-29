@@ -73,10 +73,8 @@ jobs:
         # exit before installing the downloader and its large dependencies.
         if: steps.probe.outputs.has_work == 'true'
         run: |
-          if [ "$FLOW_WORKER_PURPOSE" != "browse" ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq ffmpeg curl
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg curl
           python -m pip install 'uav-downloader @ git+https://github.com/Alos21750/UAV-Downloader.git@8d3fdda8da310d0dc597991a0bb6b93961d2f7c7' 'curl-cffi==0.15.0' 'psutil==7.2.2'
       - name: Install browser runtime for reusable workers
         if: steps.probe.outputs.browser_required == 'true' || steps.probe.outputs.has_work == 'true'

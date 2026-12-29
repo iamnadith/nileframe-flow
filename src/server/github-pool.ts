@@ -21,7 +21,7 @@ const workflow='/actions/workflows/flow-worker.yml';
 const workerRunWindow=6*3600;
 const absenceRecheckWindow=30*60;
 function servesTransferDemand(owner:Awaited<ReturnType<typeof runnerOwners>>[number],account:Account){
-  if(owner.kind!=='dispatch'||owner.purpose!=='transfer')return false;
+  if(owner.kind!=='dispatch'||owner.purpose!=='transfer'&&owner.shared_worker!==1)return false;
   // A lost receipt from replaced code still owns capacity, but provides no
   // evidence of a runner able to claim the current queue. Claims remain atomic
   // if that old dispatch eventually appears alongside its replacement.
@@ -170,7 +170,8 @@ async function inspect(env:Env,a:Account,key:string){
       .bind(at,a.id,id,a.repository_id!,at-workerRunWindow,at-workerRunWindow,at-60,at,at,at,key,at+16,at,at,at).run();
   }
   await retireConfirmedAbsent(env,a,key,inventories,new Set([...previousRepositories,a.repository_id!]));
-  const runs=observed.map(run=>({id:String(run.id),status:run.status,url:run.html_url}));
+  const runs=observed.map(run=>({id:String(run.id),status:run.status,url:run.html_url,cancellationFailed:queuedCleanup.failedCancellations.has(String(run.id))||undefined,
+    retryCancelAt:queuedCleanup.failedCancellations.get(String(run.id))}));
   const owners=await runnerOwners(env,a.id);
   let occupancy=slotOccupancy(owners,a.repository_id!,a.max_workers,a.runner_slots??5);
   const unknownSource=owners.some(owner=>owner.kind!=='dispatch'&&!owner.admission_sha);
@@ -219,8 +220,8 @@ async function inspect(env:Env,a:Account,key:string){
   const currentScopedCapable=a.capacity_protocol===capacityProtocol&&a.worker_version===desiredWorkerVersion(env)&&!!await env.DB.prepare(`SELECT 1 FROM worker_workflows
     WHERE account_id=? AND repository_id=? AND branch=? AND sha=? AND capacity_protocol=1 AND runner_slots=?
     AND (expires_at IS NULL OR expires_at>?)`).bind(a.id,a.repository_id!,a.branch,a.workflow_sha,a.runner_slots??5,now()).first();
-  await env.DB.prepare("UPDATE accounts SET runs=?,checked_at=?,last_error=CASE WHEN state='ready' AND capacity_protocol=1 THEN ? ELSE last_error END WHERE id=?")
-    .bind(JSON.stringify(runs),now(),queuedCleanup.warning??null,a.id).run();
+  await env.DB.prepare("UPDATE accounts SET runs=?,checked_at=?,last_error=CASE WHEN state='ready' AND capacity_protocol=1 THEN NULL ELSE last_error END WHERE id=?")
+    .bind(JSON.stringify(runs),now(),a.id).run();
   return {account:a,runs,...occupancy,currentScopedCapable,availableSlots:a.capacity_protocol===capacityProtocol?occupancy.availableSlots:[],
     currentScopedTransfers:currentScopedCapable?owners.filter(owner=>servesTransferDemand(owner,a)&&['dispatched','observed'].includes(owner.state)
       &&owner.repository_id===a.repository_id&&owner.admission_sha===a.workflow_sha).length:0,
@@ -241,8 +242,8 @@ async function activateVerifiedWorkflow(env:Env,key:string,a:Account,currentScop
 }
 async function submit(env:Env,a:Account,key:string,purpose:Purpose,slot:number){
   const id=crypto.randomUUID();
-  const reservation=await env.DB.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at,purpose,repository_id,slot,capacity_protocol,admission_sha,runner_slots)
-    SELECT ?,id,'dispatching',?,?,?,repository_id,?,1,workflow_sha,runner_slots FROM accounts WHERE id=? AND enabled=1 AND state='ready' AND max_workers=?
+  const reservation=await env.DB.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at,purpose,repository_id,slot,capacity_protocol,admission_sha,runner_slots,shared_worker)
+    SELECT ?,id,'dispatching',?,?,?,repository_id,?,1,workflow_sha,runner_slots,1 FROM accounts WHERE id=? AND enabled=1 AND state='ready' AND max_workers=?
     AND capacity_protocol=1 AND repository_id=? AND ? BETWEEN 1 AND least(5,max_workers,runner_slots)
     AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)
     AND NOT EXISTS(SELECT 1 FROM dispatches d WHERE d.account_id=accounts.id AND d.state<>'completed'
@@ -359,13 +360,10 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
       AND NOT EXISTS(SELECT 1 FROM dispatches d JOIN accounts a ON a.id=d.account_id
         WHERE ${currentBrowseDispatchSql}) AS needed`)
       .bind(mode==='browse',now()).first<boolean>('needed');
-    // With just one configured slot a warm browser must not monopolize every
-    // replacement. Its durable activity window remains for after files drain.
-    // Explicit manual starts keep their existing semantics.
+    // The first shared runner handles both a pending page and one file.
     const usableCapacity=members.reduce((sum,member)=>sum+
       (member.account.enabled&&member.account.state==='ready'&&member.account.capacity_protocol===capacityProtocol?member.account.max_workers:0),0);
-    const filePriority=mode==='auto'&&usableCapacity===1&&Number(demand?.files??0)>0;
-    const requested:Purpose[]=[...(browse&&!filePriority?['browse' as const]:[]),...Array.from({length:Math.min(usableCapacity,desired)},()=>'transfer' as const)];
+    const requested:Purpose[]=[...(browse?['browse' as const]:[]),...Array.from({length:Math.min(usableCapacity,Math.max(0,desired-(browse?1:0)))},()=>'transfer' as const)];
     const submitted=[];
     let scopedRecoveryPending=scopedRecovery>0;
     const rejected=new Set<string>();

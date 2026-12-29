@@ -1468,6 +1468,25 @@ class BrowseContract(unittest.TestCase):
             with patch.object(runner, 'browse_listing', return_value={'items': [], 'hasNext': False, 'nextOffset': None}):
                 worker.browse(self.task())
 
+    def test_shared_worker_browses_then_transfers(self):
+        with TemporaryDirectory() as root:
+            for purpose in ('browse', 'transfer'):
+                worker = runner.Worker('https://flow.example.test', 'fixture', root)
+                worker.purpose = purpose
+                worker.shared_worker = True
+                events = []
+                def api(path, data):
+                    if path == '/browse/claim' and not events:
+                        return {'task': self.task()}
+                    if path == '/claim' and len(events) < 2:
+                        return {'job': {'id': 'transfer'}}
+                    return {}
+                worker.api = api
+                worker.browse = lambda task: events.append('browse')
+                worker.process = lambda job: events.append(job['id']) or 'completed'
+                self.assertEqual(worker.run()['completed'], 1)
+                self.assertEqual(events, ['browse', 'transfer'])
+
     def test_once_browses_before_other_work_and_never_queues_or_downloads(self):
         with TemporaryDirectory() as root:
             worker = runner.Worker('https://flow.example.test', 'fixture', root)

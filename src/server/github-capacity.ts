@@ -7,7 +7,7 @@ export const workerWorkflowPath='.github/workflows/flow-worker.yml';
 export const workerRunStatuses=['queued','in_progress','waiting','pending','requested'] as const;
 export function isWorkerWorkflowPath(path:string|undefined){return typeof path==='string'&&/^\.github\/workflows\/flow-worker\.yml(?:@[^\s]+)?$/.test(path);}
 export type RunnerOwner={id:string;run_id:string|null;repository_id:string|null;slot:number|null;capacity_protocol:number;created_at?:number;
-  admission_sha?:string|null;runner_slots?:number|null;kind:'dispatch'|'probe'|'external';purpose:'transfer'|'browse';state:string};
+  admission_sha?:string|null;runner_slots?:number|null;shared_worker?:number;kind:'dispatch'|'probe'|'external';purpose:'transfer'|'browse';state:string};
 export type ReadGitHub=<T>(path:string)=>Promise<T>;
 export type WorkerInventory={repositoryId:string;checkedAt:number;workflowPath:string;statusCounts:Record<string,number>;unconfirmedCreatedAt:number|null;complete:true};
 export function dispatchIdentity(title=''){

@@ -7,12 +7,26 @@ import type {Env} from './types';
 // Cancellation does not release capacity: only GitHub's terminal receipt does.
 export async function retireSupersededQueuedRuns(env:Env,account:Account,key:string,runs:GitHubRun[]){
   const remaining:GitHubRun[]=[];
-  let warning:string|undefined;
+  const failedCancellations=new Map<string,number>();
+  const backoff=new Map<string,number>();
+  // Refresh inventory on every pass. Only the failed cancellation POST backs off.
+  try{
+    const cached=JSON.parse(account.runs);
+    if(Array.isArray(cached))for(const row of cached){
+      if(row?.cancellationFailed&&Number.isSafeInteger(row.retryCancelAt)&&row.retryCancelAt>now()&&row.retryCancelAt<=now()+300)
+        backoff.set(String(row.id),row.retryCancelAt);
+    }
+  }catch{/* Missing cache never authorizes cancellation or releases a slot. */}
   let inspected=0;
   for(const run of runs){
     const created=Date.parse(run.created_at??'')/1000;
     if(inspected>=5||!account.enabled||account.state!=='ready'||run.status!=='queued'||!isWorkerWorkflowPath(run.path)||
       run.event!=='workflow_dispatch'||!run.head_sha||run.head_sha===account.workflow_sha||!Number.isFinite(created)||created>now()-3600){
+      remaining.push(run);continue;
+    }
+    const retry=backoff.get(String(run.id));
+    if(retry){
+      failedCancellations.set(String(run.id),retry);
       remaining.push(run);continue;
     }
     const eligible=()=>env.DB.prepare(`SELECT a.id FROM accounts a
@@ -46,8 +60,8 @@ export async function retireSupersededQueuedRuns(env:Env,account:Account,key:str
         .bind(now(),account.id,account.repository_id!,String(run.id)).run();
     }else{
       remaining.push(confirmed);
-      if(cancellationError)warning='An older queued run could not be cancelled. Its capacity stays reserved; remaining verified slots can still be used.';
+      if(cancellationError&&confirmed.status==='queued')failedCancellations.set(String(run.id),now()+300);
     }
   }
-  return {runs:remaining,warning};
+  return {runs:remaining,failedCancellations};
 }

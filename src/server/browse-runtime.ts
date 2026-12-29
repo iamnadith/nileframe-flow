@@ -11,7 +11,7 @@ export async function browseActivity(env:Env){
 }
 export async function browseRunnerState(env:Env){
   const local=await env.DB.prepare(`SELECT a.id,a.enabled,a.state,a.last_error,b.last_activity,b.active_until,w.last_seen,w.run_id
-    FROM accounts a CROSS JOIN browse_runtime b LEFT JOIN worker_credentials w ON w.account_id=a.id AND w.purpose='browse' AND w.expires_at>?
+    FROM accounts a CROSS JOIN browse_runtime b LEFT JOIN worker_credentials w ON w.account_id=a.id AND (w.purpose='browse' OR w.shared_worker=1) AND w.expires_at>?
     WHERE ((a.id='flow:server' AND (a.enabled=1 OR a.state IN ('paused','local-only'))) OR
       (a.id LIKE 'local:%' AND a.enabled=1 AND a.checked_at>?)) AND b.id=1 ORDER BY a.enabled DESC,a.updated_at,a.id,w.last_seen DESC NULLS LAST,w.expires_at DESC LIMIT 1`).bind(now(),now()-90)
     .first<{id:string;enabled:number;state:string;last_error:string|null;last_activity:number;active_until:number;last_seen:number|null;run_id:string|null}>();
@@ -27,23 +27,23 @@ export async function browseRunnerState(env:Env){
     env.DB.prepare(`SELECT last_activity,active_until,(manual_start_pending=1 OR EXISTS(
       SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?))) AS requested
       FROM browse_runtime WHERE id=1`).bind(now()).first<{last_activity:number;active_until:number;requested:boolean}>(),
-    env.DB.prepare("SELECT id,last_error FROM accounts WHERE enabled=1 AND state='ready' AND repository_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1").first<{id:string;last_error:string|null}>(),
+    env.DB.prepare("SELECT id,NULLIF(last_error,?) AS last_error FROM accounts WHERE enabled=1 AND state='ready' AND repository_id IS NOT NULL ORDER BY (capacity_protocol=1 AND runner_slots>0) DESC,2 NULLS FIRST,updated_at DESC LIMIT 1").bind('An older queued run could not be cancelled. Its capacity stays reserved; remaining verified slots can still be used.').first<{id:string;last_error:string|null}>(),
     env.DB.prepare(`SELECT d.id,d.account_id,d.run_id,a.repository,d.created_at,(${browseReleaseSql}) AS current_run,
-      coalesce((SELECT max(w.last_seen) FROM worker_credentials w WHERE w.run_id=d.run_id AND w.account_id=d.account_id AND w.purpose='browse' AND w.expires_at>?),0) AS last_seen
+      coalesce((SELECT max(w.last_seen) FROM worker_credentials w WHERE w.run_id=d.run_id AND w.account_id=d.account_id AND (w.purpose='browse' OR w.shared_worker=1) AND w.expires_at>?),0) AS last_seen
       FROM dispatches d JOIN accounts a ON a.id=d.account_id WHERE ${currentBrowseDispatchSql}
-      ORDER BY d.created_at DESC LIMIT 1`)
+      ORDER BY current_run DESC,last_seen DESC,d.created_at DESC LIMIT 1`)
       .bind(desiredWorkerVersion(env),now()).first<{id:string;account_id:string;current_run:boolean;run_id:string|null;repository:string|null;last_seen:number;created_at:number}>(),
   ]);
   const waiting=!!account&&!!runtime?.requested;
   const replacing=!!dispatch&&!dispatch.current_run;
   const verification=dispatch&&!replacing?await pendingBrowserVerification(env,dispatch.account_id,dispatch.run_id):null;
-  const state=verification?'verification':!replacing&&dispatch?.last_seen&&dispatch.last_seen>now()-45?'running':account?.last_error?'blocked':replacing?'starting':
+  const state=verification?'verification':!replacing&&dispatch?.last_seen&&dispatch.last_seen>now()-45?'running':!dispatch&&account?.last_error?'blocked':replacing?'starting':
     dispatch?(dispatch.created_at<now()-600?'stalled':'starting'):waiting?'queued':'offline';
   const runUrl=dispatch?.run_id&&/^\d+$/.test(dispatch.run_id)&&dispatch.repository&&/^[\w.-]+\/[\w.-]+$/.test(dispatch.repository)
     ?'https://github.com/'+dispatch.repository+'/actions/runs/'+dispatch.run_id:undefined;
   return {state,verificationId:verification?.id,idleSeconds:3600,lastActivityAt:runtime?.last_activity||null,lastSeenAt:verification?.updated_at||dispatch?.last_seen||null,
     idleUntil:runtime?.active_until||null,runUrl,canStart:!!account&&!dispatch,
-    message:verification?'The worker is waiting for you to verify '+verification.provider+'. Open Verify website to continue.':!account?'Connect and sync a GitHub worker in Workers.':account.last_error||
+    message:verification?'The worker is waiting for you to verify '+verification.provider+'. Open Verify website to continue.':!account?'Connect and sync a GitHub worker in Workers.':(state==='blocked'&&account.last_error)||
       (replacing?'The previous browser is finishing. Flow will start the updated runner after GitHub confirms it stopped.':state==='stalled'?'The dispatched runner has not checked in. Check its GitHub run in Workers; its slot remains reserved.':
         state==='queued'?'Browsing requested; waiting for a dispatch.':state==='starting'?'Waiting for GitHub runner capacity and startup.':state==='running'?'Browsing runner ready.':'Start a runner, or browse a page to start one automatically.')};
 }

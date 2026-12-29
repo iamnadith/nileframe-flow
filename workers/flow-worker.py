@@ -4774,6 +4774,7 @@ class Worker:
         self.deadline = time.monotonic() + min(max_seconds, 21000)
         self.stop = threading.Event()
         self.worker_id = os.environ.get('GITHUB_RUN_ID', str(uuid.uuid4()))
+        self.shared_worker = False
         self.purpose = 'browse' if os.environ.get('FLOW_WORKER_PURPOSE') == 'browse' else 'transfer'
         self.browse_idle_seconds = max(0, min(3600, int(os.environ.get('FLOW_BROWSE_IDLE_SECONDS', '3600'))))
         self.browse_idle_until = None
@@ -5150,7 +5151,7 @@ class Worker:
     @_with_worker_verification
     def run(self, once=False):
         outcomes={key:0 for key in ['completed','processing','blocked','failed','retry']}
-        if self.purpose == 'browse':
+        if self.purpose == 'browse' and not self.shared_worker:
             warm_until = time.monotonic() + self.browse_idle_seconds
             if valid_epoch(self.browse_idle_until):
                 warm_until = epoch_deadline(self.browse_idle_until, self.browse_idle_seconds)
@@ -5181,6 +5182,13 @@ class Worker:
             return outcomes
         while not self.stop.is_set() and time.monotonic() < self.deadline - 45:
             try:
+                if self.shared_worker:
+                    page = self.api('/browse/claim', {})
+                    if page.get('task'):
+                        self.browse(page['task'])
+                        if once:
+                            return outcomes
+                        continue
                 metadata = self.api('/metadata/claim', {})
                 if metadata.get('task'):
                     self.lookup_metadata(metadata['task'])
@@ -5205,6 +5213,10 @@ class Worker:
                 if once:
                     return outcomes
                 if metadata.get('task') or scan or result.get('hasAuxiliary'):
+                    continue
+                if self.shared_worker and valid_epoch(page.get('idleUntil')) and page['idleUntil'] > time.time():
+                    close_source_browser(idle_only=True)
+                    self.stop.wait(3)
                     continue
                 if valid_epoch(result.get('nextWakeAt')) and 0 < result['nextWakeAt'] - time.time() <= 300:
                     remaining = min(epoch_deadline(result['nextWakeAt'], 300), self.deadline - 45) - time.monotonic()
@@ -5625,6 +5637,7 @@ def main():
     probe = '--probe' in sys.argv
     try:
         state = worker.initial_state()
+        worker.shared_worker = state.get('sharedWorker') is True
         if state.get('purpose') in {'browse', 'transfer'}:
             worker.purpose = state['purpose']
         if type(state.get('idleSeconds')) is int and state['idleSeconds'] > 0:
