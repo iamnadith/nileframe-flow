@@ -2792,7 +2792,7 @@ def _source_browser(provider,timeout):
             browser=playwright.chromium.launch(**options)
             print('Flow source browser provider='+provider+' mode='+('headless' if options['headless'] else 'private-virtual-display'),file=sys.stderr,flush=True)
             profile=getattr(_SOURCE_BROWSER,'profiles',{}).get(provider)
-            options={'storage_state':profile[1]} if profile and time.monotonic()-profile[0]<300 else {}
+            options={'storage_state':profile[1]} if profile and time.monotonic()-profile[0]<3600 else {}
             context=browser.new_context(accept_downloads=False,**options);page=context.new_page()
             context.on('page',lambda other:other.close() if other is not page else None)
         except BaseException:
@@ -3090,7 +3090,7 @@ def _hq_html(address,*,kind='listing',cancel_check=None,deadline=None):
         except Exception as browser_error:
             if isinstance(browser_error,urllib.error.HTTPError) and browser_error.code in {404,410,429}:raise
             # A broken browser session should not strand a now-working HTTP path.
-            try:soup=http()
+            try:soup=http(30)
             except StopWork:raise
             except Exception:raise browser_error from None
             routes.pop(host,None)

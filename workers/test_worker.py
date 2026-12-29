@@ -2587,9 +2587,10 @@ class HQSourceAdapterContract(unittest.TestCase):
     def test_dual_transport_recovers_http_if_preferred_browser_breaks(self):
         page=self.soup('<h1>Public title</h1>')
         runner._HQ_TRANSPORT.routes={'hqporner.com':runner.time.monotonic()+300}
-        with patch.object(runner,'_hq_http_html',return_value=page),patch.object(runner,'_hq_rendered_html',side_effect=ConnectionError('fixture')),patch.object(runner,'custom_playwright_available',return_value=True):
+        with patch.object(runner,'_hq_http_html',return_value=page) as http,patch.object(runner,'_hq_rendered_html',side_effect=ConnectionError('fixture')),patch.object(runner,'custom_playwright_available',return_value=True):
             self.assertIs(runner._hq_html('https://hqporner.com/'),page)
             self.assertNotIn('hqporner.com',runner._HQ_TRANSPORT.routes)
+            self.assertGreater(http.call_args.kwargs['deadline'],runner.time.monotonic()+25)
 
     def test_dual_transport_detects_http_200_challenge_but_does_not_replay_404_or_429(self):
         challenge=self.soup('<title>Just a moment...</title>Checking your browser')
@@ -2944,9 +2945,14 @@ class HostedSourceParityRegression(unittest.TestCase):
         with patch.dict(sys.modules,{'playwright.sync_api':module}):
             with runner._source_browser('HQPorner',1000):pass
             runner.close_source_browser()
+            runner._SOURCE_BROWSER.profiles['HQPorner']=(runner.time.monotonic()-600,profile)
             with runner._source_browser('HQPorner',1000):pass
             self.assertEqual(browser.new_context.call_args.kwargs['storage_state'],profile)
             with runner._source_browser('JoysPorn',1000):pass
+            self.assertNotIn('storage_state',browser.new_context.call_args.kwargs)
+            runner.close_source_browser()
+            runner._SOURCE_BROWSER.profiles['HQPorner']=(runner.time.monotonic()-3601,profile)
+            with runner._source_browser('HQPorner',1000):pass
             self.assertNotIn('storage_state',browser.new_context.call_args.kwargs)
 
     def test_rendered_sources_never_fall_back_to_plain_http_when_runtime_is_missing(self):
