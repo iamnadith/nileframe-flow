@@ -16,7 +16,7 @@ export function ChromeLink({id,label}:{id:string;label:string}){
 
 export function BrowserVerification(){
   const sessions=useResource<{sessions:{id:string;provider:string}[]}>('/verification',true,3000);
-  return <>{sessions.data?.sessions.map(item=><ChromeLink key={item.id} id={item.id} label={item.provider==='Runner'?'Open runner Chrome':'Verify '+item.provider}/>)}</>;
+  return <>{sessions.data?.sessions.map(item=><ChromeLink key={item.id} id={item.id} label={item.provider==='Runner'?'Open input test':'Verify '+item.provider}/>)}</>;
 }
 
 export function VerificationDesktop({selected}:{selected:string}){
@@ -96,7 +96,7 @@ export function VerificationDesktop({selected}:{selected:string}){
 
   return <main className="mx-auto flex min-h-dvh w-full max-w-6xl flex-col gap-4 p-4 sm:p-6">
     <header className="flex flex-wrap items-center justify-between gap-3">
-      <div><p className="text-xs text-muted-foreground">Nileframe Flow / Remote Chrome</p>
+      <div><p className="text-xs text-muted-foreground">Nileframe Flow / Worker view</p>
       <h1 className="text-lg font-medium" >{ended?'Session ended':session?.provider==='Runner'?'Runner console':'Verify '+(session?.provider??'website')}</h1></div>
       <span role="status" className="text-sm">{status}</span>
     </header>

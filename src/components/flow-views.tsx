@@ -1,4 +1,5 @@
 'use client';
+import {ChromeDesktops} from './chrome-desktops';
 import {BrowsingWorker} from './site-browser';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ArrowDownToLine, Database, GitFork as Github, Link2, LoaderCircle, Play, Plus, RefreshCw, Search, Square, Trash2 } from 'lucide-react';
@@ -377,6 +378,7 @@ export function WorkersView({onChange}:{onChange:()=>void}){
     finally{setPending('');refresh();onChange();}
   }
   return <div className="flex flex-col gap-4">
+    <ChromeDesktops/>
     <BrowsingWorker/>
     <section className="min-w-0 rounded-lg border text-sm">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">

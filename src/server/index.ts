@@ -1,5 +1,6 @@
 import {pollRevision,pollRows} from './polling';
 import {transferDeletionRoutes} from './transfer-deletions';
+import {desktopRoutes} from './chrome-desktops';
 import {verificationRoutes,verificationWorkerRoutes} from './browser-verification';
 import {watcherConfigurationRoutes,watcherMutation} from './watcher-configurations';
 import {metadataMappingRoutes,metadataMappingSnapshot} from './metadata-mappings';
@@ -87,6 +88,7 @@ app.route('/api/server-workers',localAdmin);
 app.route('/api/worker/local',localConnect);
 app.route('/api',browseRoutes);
 app.route('/api',verificationRoutes);
+app.route('/api',desktopRoutes);
 app.route('/api',transferConfigurationRoutes);
 app.route('/api',browseRuntimeRoutes);
 app.route('/api',panelGroupRoutes);
