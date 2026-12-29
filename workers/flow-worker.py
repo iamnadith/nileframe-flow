@@ -2703,23 +2703,62 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
             except Exception:pass
 
 
+def _source_driver_process(manager):
+    process=getattr(getattr(getattr(manager,'_client',None),'_transport',None),'_proc',None)
+    pid=getattr(process,'pid',None)
+    if type(pid) is not int or pid<=0:return None
+    import psutil
+    try:
+        driver=psutil.Process(pid)
+        if driver.ppid()!=os.getpid():raise ValueError('Browser driver is not owned by this worker')
+        return driver
+    except psutil.NoSuchProcess:return None
+
+
+def _stop_source_driver(driver):
+    import psutil
+    try:
+        if not driver.is_running() or driver.ppid()!=os.getpid():return
+        children=driver.children(recursive=True)
+        for process in reversed(children):
+            try:process.kill()
+            except psutil.Error:pass
+        driver.kill()
+    except psutil.Error:pass
+
+
 def close_source_browser(*, idle_only=False):
     close_source_http(idle_only=idle_only)
     state=getattr(_SOURCE_BROWSER,'state',None)
     if not state or idle_only and time.monotonic()-state['last_used']<30:return
     _SOURCE_BROWSER.state=None
+    driver=state.get('driver_process')
+    def recover():
+        print('Flow browser cleanup timed out; resetting this worker browser.',file=sys.stderr,flush=True)
+        _stop_source_driver(driver)
+    guard=threading.Timer(10,recover) if driver is not None else None
+    if guard:guard.daemon=True;guard.start()
     # Keep this worker's per-site browser state in memory across idle shutdowns.
     # It is never logged, persisted to disk or copied into the HTTP client.
     try:
-        profile=state['context'].storage_state()
-        if len(json.dumps(profile).encode())<=256000:
-            if not hasattr(_SOURCE_BROWSER,'profiles'):_SOURCE_BROWSER.profiles={}
-            profiles=_SOURCE_BROWSER.profiles
-            if len(profiles)>=16 and state['provider'] not in profiles:profiles.pop(next(iter(profiles)))
-            profiles[state['provider']]=(time.monotonic(),profile)
-    except Exception:pass
-    try:state['browser'].close()
-    finally:state['manager'].__exit__(None,None,None)
+        try:
+            profile=state['context'].storage_state()
+            if len(json.dumps(profile).encode())<=256000:
+                if not hasattr(_SOURCE_BROWSER,'profiles'):_SOURCE_BROWSER.profiles={}
+                profiles=_SOURCE_BROWSER.profiles
+                if len(profiles)>=16 and state['provider'] not in profiles:profiles.pop(next(iter(profiles)))
+                profiles[state['provider']]=(time.monotonic(),profile)
+        except Exception:pass
+        try:state['browser'].close()
+        except Exception:pass
+        try:state['manager'].__exit__(None,None,None)
+        except Exception:pass
+    finally:
+        if guard:guard.cancel()
+        try:
+            future=state['manager']._client._transport.on_error_future
+            if future.done() and not future.cancelled():future.exception()
+        except Exception:pass
 
 
 @contextmanager
@@ -2740,7 +2779,7 @@ def _source_browser(provider,timeout):
             context.on('page',lambda other:other.close() if other is not page else None)
         except BaseException:
             manager.__exit__(*sys.exc_info());raise
-        state={'provider':provider,'manager':manager,'browser':browser,'context':context,'page':page,'last_used':time.monotonic(),'fresh':True}
+        state={'provider':provider,'manager':manager,'browser':browser,'context':context,'page':page,'last_used':time.monotonic(),'fresh':True,'driver_process':_source_driver_process(manager)}
         _SOURCE_BROWSER.state=state
     state['context'].unroute('**/*')
     try:yield state

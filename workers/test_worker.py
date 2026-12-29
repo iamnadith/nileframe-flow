@@ -2982,6 +2982,27 @@ class HostedSourceParityRegression(unittest.TestCase):
         runner.close_source_browser()
         runner._SOURCE_BROWSER.profiles={}
 
+    def test_browser_driver_recovery_terminates_only_its_owned_process_tree(self):
+        import subprocess,sys
+        from types import SimpleNamespace
+        first=subprocess.Popen([sys.executable,'-I','-c','import time; time.sleep(30)'])
+        sibling=subprocess.Popen([sys.executable,'-I','-c','import time; time.sleep(30)'])
+        manager=SimpleNamespace(_client=SimpleNamespace(_transport=SimpleNamespace(_proc=first)))
+        try:
+            driver=runner._source_driver_process(manager)
+            self.assertEqual(driver.pid,first.pid)
+            runner._stop_source_driver(driver);first.wait(timeout=5)
+            self.assertIsNone(sibling.poll())
+            manager._client._transport._proc=SimpleNamespace(pid=os.getpid())
+            with self.assertRaises(ValueError):runner._source_driver_process(manager)
+        finally:
+            for process in (first,sibling):
+                try:
+                    owned=runner._source_driver_process(SimpleNamespace(_client=SimpleNamespace(_transport=SimpleNamespace(_proc=process))))
+                    if owned:runner._stop_source_driver(owned)
+                    process.wait(timeout=5)
+                except (ProcessLookupError,subprocess.TimeoutExpired):pass
+
     def test_browser_session_is_reused_and_resets_on_site_switch_and_idle(self):
         import types,sys
         from unittest.mock import MagicMock

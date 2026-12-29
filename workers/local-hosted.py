@@ -18,7 +18,7 @@ payload = base64.b64decode('__FLOW_WORKER__')
 version = hashlib.sha256(payload).hexdigest()
 DEPENDENCIES = (
     'https://codeload.github.com/Alos21750/UAV-Downloader/zip/8d3fdda8da310d0dc597991a0bb6b93961d2f7c7',
-    'curl-cffi==0.15.0', 'playwright==1.66.1', 'imageio-ffmpeg==0.6.0',
+    'curl-cffi==0.15.0', 'playwright==1.66.1', 'imageio-ffmpeg==0.6.0', 'psutil==7.2.2',
 )
 RUNTIME_VERSION = hashlib.sha256('\n'.join(DEPENDENCIES).encode()).hexdigest()
 control_opener = urllib.request.build_opener
@@ -162,7 +162,7 @@ def prepare_runtime(home):
     root = home / 'runtime-v1'
     python = root / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     marker = root / 'installed'
-    probe = [str(python), '-I', '-c', 'import uav_downloader, bs4, curl_cffi, playwright.sync_api, imageio_ffmpeg']
+    probe = [str(python), '-I', '-c', 'import uav_downloader, bs4, curl_cffi, playwright.sync_api, imageio_ffmpeg, psutil']
     try:
         ready = (python.is_file() and marker.is_file() and marker.read_text() == RUNTIME_VERSION)
     except (OSError, UnicodeError):

@@ -12,7 +12,7 @@ FROM python:3.12-slim-bookworm
 ENV NODE_ENV=production FLOW_SERVER_PYTHON=/usr/local/bin/python3 PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl wget gnupg git libatomic1 libstdc++6 \
-    && python -m pip install --no-cache-dir 'uav-downloader @ git+https://github.com/Alos21750/UAV-Downloader.git@8d3fdda8da310d0dc597991a0bb6b93961d2f7c7' 'playwright==1.66.1' 'curl-cffi==0.15.0' \
+    && python -m pip install --no-cache-dir 'uav-downloader @ git+https://github.com/Alos21750/UAV-Downloader.git@8d3fdda8da310d0dc597991a0bb6b93961d2f7c7' 'playwright==1.66.1' 'curl-cffi==0.15.0' 'psutil==7.2.2' \
     && python -m playwright install --with-deps chrome \
     && useradd -m -u 10001 flow
 COPY --from=web /usr/local/bin/node /usr/local/bin/node
