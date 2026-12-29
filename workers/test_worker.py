@@ -1978,6 +1978,25 @@ class ProbeDiagnostics(unittest.TestCase):
         self.assertNotIn('<html>', stderr.getvalue())
 
 class CustomSourceAdapterContract(unittest.TestCase):
+    def test_flow_api_prefers_ipv4_without_mutating_the_global_resolver(self):
+        from unittest.mock import MagicMock
+        addresses=[(runner.socket.AF_INET6,runner.socket.SOCK_STREAM,6,'',('::1',443,0,0)),(runner.socket.AF_INET,runner.socket.SOCK_STREAM,6,'',('127.0.0.1',443))]
+        connection=MagicMock()
+        with patch.object(runner.socket,'getaddrinfo',return_value=addresses) as resolve,patch.object(runner.socket,'socket',return_value=connection) as create:
+            self.assertIs(runner._flow_api_connection(('flow.example.test',443),20),connection)
+            create.assert_called_once_with(runner.socket.AF_INET,runner.socket.SOCK_STREAM,6)
+            connection.connect.assert_called_once_with(('127.0.0.1',443))
+            self.assertIs(runner.socket.getaddrinfo,resolve)
+            connection.close.assert_not_called()
+
+    def test_flow_api_retains_ipv6_fallback_and_closes_failed_sockets(self):
+        from unittest.mock import MagicMock
+        addresses=[(runner.socket.AF_INET6,runner.socket.SOCK_STREAM,6,'',('::1',443,0,0)),(runner.socket.AF_INET,runner.socket.SOCK_STREAM,6,'',('127.0.0.1',443))]
+        first,second=MagicMock(),MagicMock();first.connect.side_effect=OSError('Unavailable address')
+        with patch.object(runner.socket,'getaddrinfo',return_value=addresses),patch.object(runner.socket,'socket',side_effect=[first,second]):
+            self.assertIs(runner._flow_api_connection(('flow.example.test',443),20),second)
+        first.close.assert_called_once();second.connect.assert_called_once_with(('::1',443,0,0))
+
     @staticmethod
     def soup(markup):
         from bs4 import BeautifulSoup
@@ -2775,11 +2794,12 @@ class HostedSourceParityRegression(unittest.TestCase):
         def api(path,data):
             calls.append((path,data))
             if path.endswith('/open'):return {'id':'fixture'}
-            if path.endswith('/frame'):return {'active':True,'viewedAt':runner.time.time(),'frameVersion':1,'inputs':[{'id':1,'frame_version':1,'kind':'click','x':12,'y':34}]}
+            if path.endswith('/frame'):return {'active':True,'viewedAt':runner.time.time(),'frameVersion':1,'inputs':[{'id':1,'frame_version':1,'kind':'move','x':12,'y':20},{'id':2,'frame_version':1,'kind':'click','x':12,'y':34}]}
             return {'ok':True}
         worker.api.side_effect=api
         with patch.object(runner._VERIFICATION,'worker',worker,create=True):
             self.assertTrue(runner._manual_source_verification(page,'RexPorn','h1'))
+        page.mouse.move.assert_called_once_with(12,20)
         page.mouse.click.assert_called_once_with(12,34)
         page.goto.assert_not_called();page.reload.assert_not_called()
         self.assertEqual(calls[-1],('/verification/fixture/close',{'completed':True}))

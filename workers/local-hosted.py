@@ -21,6 +21,7 @@ DEPENDENCIES = (
     'curl-cffi==0.15.0', 'playwright==1.66.1', 'imageio-ffmpeg==0.6.0',
 )
 RUNTIME_VERSION = hashlib.sha256('\n'.join(DEPENDENCIES).encode()).hexdigest()
+control_opener = urllib.request.build_opener
 WINDOWS_PLATFORM_FALLBACK = '''# Flow-private fallback for a stalled Windows WMI provider.
 import os
 if os.name == 'nt':
@@ -42,7 +43,7 @@ def request(origin, path, data, token=None):
         headers['Authorization'] = 'Bearer ' + token
     req = urllib.request.Request(origin + '/api/worker/local/' + path,
                                  json.dumps(data).encode(), headers)
-    with urllib.request.build_opener(NoRedirect).open(req, timeout=20) as reply:
+    with control_opener(NoRedirect).open(req, timeout=20) as reply:
         return json.load(reply)
 
 
@@ -60,6 +61,8 @@ def serve(origin, key):
     spec = importlib.util.spec_from_file_location('flow_worker', Path(__file__).with_name('flow-worker.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    global control_opener
+    control_opener = module.flow_api_opener
     os.environ['FLOW_CUSTOM_PLAYWRIGHT_ENABLED'] = '1'
     session = request(origin, 'register', {'key': key, 'version': version})
     stop = threading.Event()

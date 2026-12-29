@@ -75,6 +75,20 @@ test('remote verification is authenticated, isolated, bounded and clears browser
     for(let n=0;n<3;n++)await body(await call('/worker/verification/'+opened.id+'/frame',{...frame,ack},browser));
     await body(await call('/verification/'+opened.id+'/input',{kind:'click',frameVersion:1,x:10,y:10},undefined,true),409);
   });
+  await t.test('pointer input polls are owner-fenced and leave room for clicks without uploading another image',async()=>{
+    const view=await body(await call('/verification/'+opened.id,undefined,undefined,true));
+    const version=view.session.frame_version;
+    await body(await call('/verification/'+opened.id+'/input',{kind:'move',frameVersion:version,x:1280,y:10},undefined,true),409);
+    for(let n=0;n<12;n++)await body(await call('/verification/'+opened.id+'/input',{kind:'move',frameVersion:version,x:20+n,y:30},undefined,true));
+    await body(await call('/verification/'+opened.id+'/input',{kind:'move',frameVersion:version,x:100,y:30},undefined,true),409);
+    await body(await call('/verification/'+opened.id+'/input',{kind:'click',frameVersion:version,x:40,y:50},undefined,true));
+    assert.equal((await body(await call('/worker/verification/'+opened.id+'/events',{ack:100000},other))).active,false);
+    const polled=await body(await call('/worker/verification/'+opened.id+'/events',{ack:0},browser));
+    assert.equal(polled.inputs.length,13);assert.equal(polled.inputs[0].kind,'move');assert.equal(polled.inputs.at(-1).kind,'click');
+    assert.equal(polled.frameVersion,version);assert.equal(polled.image,undefined);
+    const drained=await body(await call('/worker/verification/'+opened.id+'/events',{ack:Number(polled.inputs.at(-1).id)},browser));
+    assert.equal(drained.inputs.length,0);assert.equal(drained.frameVersion,version);
+  });
   await t.test('completion is owner-fenced and deletes the image',async()=>{
     await body(await call('/worker/verification/'+opened.id+'/close',{completed:true},other));
     assert.equal(await db.prepare('SELECT state FROM browser_verifications WHERE id=?').bind(opened.id).first('state'),'waiting');
@@ -97,11 +111,11 @@ test('remote verification is authenticated, isolated, bounded and clears browser
     const server=createServer(async(req,res)=>{
       if(req.url==='/fixture'){
         res.setHeader('Content-Type','text/html');
-        res.end(`<title>Just a moment...</title><script>addEventListener('message',e=>{if(e.data==='fixture-ready'){document.title='Fixture ready';document.body.innerHTML='<h1>Fixture ready</h1>';}})</script><iframe sandbox="allow-scripts" src="/fixture/control" style="position:absolute;left:0;top:0;width:640px;height:360px;border:0"></iframe>`);return;
+        res.end(`<title>Just a moment...</title><script>window.fixtureMoves=[];addEventListener('message',e=>{if(e.data?.type==='move')window.fixtureMoves.push(e.data);if(e.data==='fixture-ready'){document.title='Fixture ready';document.body.innerHTML='<h1>Fixture ready</h1>';}})</script><iframe sandbox="allow-scripts" src="/fixture/control" style="position:absolute;left:0;top:0;width:640px;height:360px;border:0"></iframe>`);return;
       }
       if(req.url==='/fixture/control'){
         res.setHeader('Content-Type','text/html');
-        res.end(`<button style="position:absolute;left:20px;top:20px;width:160px;height:60px" onclick="parent.postMessage('fixture-ready','*')">Finish local test</button>`);return;
+        res.end(`<button style="position:absolute;left:20px;top:20px;width:160px;height:60px" onclick="parent.postMessage('fixture-ready','*')">Finish local test</button><script>addEventListener('mousemove',e=>parent.postMessage({type:'move',x:e.clientX,y:e.clientY},'*'))</script>`);return;
       }
       const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(chunk);
       const response=await app.request(env.PUBLIC_ORIGIN+req.url,{method:req.method,headers:req.headers as Record<string,string>,body:chunks.length?Buffer.concat(chunks):undefined},env);
@@ -121,7 +135,7 @@ with sync_playwright() as p:
   worker=w.Worker(config['origin'],config['token'],'.runtime',allow_loopback=True,max_seconds=90)
   w._VERIFICATION.worker=worker
   result=w._manual_source_verification(page,'LocalFixture','h1',deadline=time.monotonic()+60)
-  print(json.dumps({'completed':result,'title':page.title()}),flush=True)
+  print(json.dumps({'completed':result,'title':page.title(),'observedMove':page.evaluate('window.fixtureMoves.some(p=>p.x===25&&p.y===50)')}),flush=True)
  finally:b.close()
 `;
     const child=spawn(process.env.FLOW_VERIFICATION_TEST_PYTHON!,['-c',script],{cwd:process.cwd(),env:process.env,windowsHide:true,stdio:['pipe','pipe','pipe']});
@@ -137,9 +151,10 @@ with sync_playwright() as p:
         if(!active)await delay(150);
       }
       assert.ok(active,'The actual worker must publish a browser frame. '+errors+output);
+      await body(await call('/verification/'+active.id+'/input',{kind:'move',frameVersion:active.frame_version,x:25,y:50},undefined,true));
       await body(await call('/verification/'+active.id+'/input',{kind:'click',frameVersion:active.frame_version,x:60,y:45},undefined,true));
       const code=await Promise.race([finished,delay(15000).then(()=>{throw Error('The worker did not resume.');})]);
-      assert.equal(code,0,errors);assert.match(output,/"completed": true/);assert.match(output,/Fixture ready/);
+      assert.equal(code,0,errors);assert.match(output,/"completed": true/);assert.match(output,/Fixture ready/);assert.match(output,/"observedMove": true/);
       assert.equal(await db.prepare('SELECT frame FROM browser_verifications WHERE id=?').bind(active.id).first('frame'),null);
     }finally{if(child.exitCode===null)child.kill();await new Promise<void>(resolve=>server.close(()=>resolve()));}
   });

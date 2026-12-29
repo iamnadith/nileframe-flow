@@ -2424,6 +2424,43 @@ def report_failure(error, *, phase=None):
     print('Flow worker failed during ' + (phase or _phase.get()) + ': ' + detail, file=sys.stderr, flush=True)
 
 
+def _flow_api_connection(address, timeout=20, source_address=None):
+    """Prefer reachable IPv4 without globally changing DNS or disabling IPv6."""
+    budget=float(timeout) if isinstance(timeout,(int,float)) else 20.0
+    until=time.monotonic()+budget
+    candidates=socket.getaddrinfo(address[0],address[1],0,socket.SOCK_STREAM)
+    candidates.sort(key=lambda item:item[0]!=socket.AF_INET)
+    error=OSError('No Flow API address was available')
+    for family,kind,protocol,_,endpoint in candidates:
+        remaining=until-time.monotonic()
+        if remaining<=0:raise TimeoutError('Flow API connection deadline expired')
+        connection=socket.socket(family,kind,protocol)
+        try:
+            connection.settimeout(min(4,remaining))
+            if source_address:connection.bind(source_address)
+            connection.connect(endpoint)
+            connection.settimeout(budget)
+            return connection
+        except OSError as failure:
+            error=failure;connection.close()
+    raise error
+
+
+class _FlowHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        self._create_connection=_flow_api_connection
+
+
+class _FlowHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self,request):
+        return self.do_open(_FlowHTTPSConnection,request,context=self._context)
+
+
+def flow_api_opener(*handlers):
+    return urllib.request.build_opener(*handlers,_FlowHTTPSHandler())
+
+
 def json_request(url, token=None, data=None, method=None, headers=None, *, expected_origin=None, timeout=None):
     request_headers = {'Accept': 'application/json', 'User-Agent': 'NileframeFlow/0.1', **(headers or {})}
     if token:
@@ -2437,7 +2474,7 @@ def json_request(url, token=None, data=None, method=None, headers=None, *, expec
         def redirect_request(self, *_args, **_kwargs):
             return None
     try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout if timeout is not None else 60 if url.endswith('/parts') else 20) as response:
+        with flow_api_opener(NoRedirect).open(request, timeout=timeout if timeout is not None else 60 if url.endswith('/parts') else 20) as response:
             payload = response.read(2_000_001)
             if len(payload) > 2_000_000:
                 raise RemoteError(502, 'large_response')
@@ -2616,7 +2653,8 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
     session=None;completed=False;ack=0;started=time.monotonic()
     until=min(started+300,worker.deadline-30,deadline if deadline is not None else float('inf'))
     try:
-        session=worker.api('/verification/open',{'provider':provider})['id']
+        opened=worker.api('/verification/open',{'provider':provider})
+        session=opened['id'];poll_inputs=opened.get('inputPolling') is True;next_frame=0
         while time.monotonic()<until:
             if worker.stop.is_set() or _custom_cancelled(cancel_check,deadline):raise StopWork()
             challenge=challenged()
@@ -2624,13 +2662,18 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
                 if page.locator(selector).count():completed=True;return True
                 page.wait_for_timeout(250);continue
             viewport=page.viewport_size or {'width':1280,'height':720}
-            image=base64.b64encode(page.screenshot(type='jpeg',quality=45,scale='css',timeout=5000)).decode()
-            if len(image)>350000:return False
-            # Never display a normal source page after verification finishes.
-            if not challenged():continue
+            if not poll_inputs or time.monotonic()>=next_frame:
+                image=base64.b64encode(page.screenshot(type='jpeg',quality=45,scale='css',timeout=5000)).decode()
+                if len(image)>350000:return False
+                # Never display a normal source page after verification finishes.
+                if not challenged():continue
+                path='/verification/'+session+'/frame';data={'image':image,**viewport,'ack':ack}
+                next_frame=time.monotonic()+1.5
+            else:
+                path='/verification/'+session+'/events';data={'ack':ack}
             for attempt in range(3):
                 try:
-                    result=worker.api('/verification/'+session+'/frame',{'image':image,**viewport,'ack':ack})
+                    result=worker.api(path,data)
                     break
                 except (OSError,RemoteError) as error:
                     if isinstance(error,RemoteError) and error.status not in {408,500,502,503,504}:raise
@@ -2646,12 +2689,13 @@ def _manual_source_verification(page,provider,selector,*,cancel_check=None,deadl
                 version=int(action.get('frame_version',0))
                 current=int(result.get('frameVersion',0))
                 if current-2<=version<=current:
-                    if action.get('kind')=='click' and 0<=action.get('x',-1)<viewport['width'] and 0<=action.get('y',-1)<viewport['height']:
-                        page.mouse.click(action['x'],action['y'])
+                    if action.get('kind') in {'click','move'} and 0<=action.get('x',-1)<viewport['width'] and 0<=action.get('y',-1)<viewport['height']:
+                        if action['kind']=='move':page.mouse.move(action['x'],action['y'])
+                        else:page.mouse.click(action['x'],action['y'])
                     elif action.get('kind')=='key' and action.get('key') in {'Tab','Enter','Space','Escape'}:
                         page.keyboard.press(action['key'])
                 ack=number
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(250 if poll_inputs and viewed else 1500)
         return False
     finally:
         if session:

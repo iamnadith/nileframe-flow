@@ -68,7 +68,9 @@ localAdmin.post('/pair',async c=>{
     .bind(id,'Local '+id.slice(6,14),now(),await digest(key),expires).first();
   if(!saved)throw new HTTPException(409,{message:'Enable External workers and Local hosted first.'});
   // Only the digest of the one-time code is retained. Never include it in a URL.
-  const program="import sys,hashlib,urllib.request as u;s=u.urlopen(u.Request('"+origin.origin+"/api/worker/local/bootstrap.py',headers={'User-Agent':'NileframeFlow/0.1'}),timeout=60).read();hashlib.sha256(s).hexdigest()=='"+fingerprint+"' or sys.exit('Flow changed. Generate another command.');exec(s)";
+  // Startup has no worker module yet. Order addresses for this single download,
+  // then restore the resolver before executing the verified bootstrap.
+  const program="import sys,hashlib,socket as n,urllib.request as u;g=n.getaddrinfo;n.getaddrinfo=lambda *a,**k:sorted(g(*a,**k),key=lambda r:r[0]!=n.AF_INET);s=u.urlopen(u.Request('"+origin.origin+"/api/worker/local/bootstrap.py',headers={'User-Agent':'NileframeFlow/0.1'}),timeout=60).read();n.getaddrinfo=g;hashlib.sha256(s).hexdigest()=='"+fingerprint+"' or sys.exit('Flow changed. Generate another command.');exec(s)";
   const command='-I -c "'+program+'" '+origin.origin+' '+key;
   c.header('Cache-Control','no-store');
   const launcher=windowsLauncher(command);

@@ -34,13 +34,14 @@ verificationRoutes.get('/verification/:id',async c=>{
 verificationRoutes.post('/verification/:id/input',async c=>{
   const input=z.discriminatedUnion('kind',[
     z.object({kind:z.literal('click'),frameVersion:z.number().int().min(1),x:z.number().int().min(0).max(1919),y:z.number().int().min(0).max(1079)}),
+    z.object({kind:z.literal('move'),frameVersion:z.number().int().min(1),x:z.number().int().min(0).max(1919),y:z.number().int().min(0).max(1079)}),
     z.object({kind:z.literal('key'),frameVersion:z.number().int().min(1),key:z.enum(['Tab','Enter','Space','Escape'])}),
   ]).parse(await boundedJson(c.req.raw));
   const saved=await c.env.DB.prepare(`INSERT INTO browser_verification_inputs(verification_id,frame_version,kind,x,y,key,created_at)
     SELECT id,?,?,?, ?,?,? FROM browser_verifications v WHERE id=? AND state='waiting' AND expires_at>? AND updated_at>?
     AND frame_version>=? AND frame_version<=? AND viewed_at>? AND (?<width AND ?<height)
-    AND (SELECT count(*) FROM browser_verification_inputs WHERE verification_id=v.id)<20 RETURNING id`)
-    .bind(input.frameVersion,input.kind,input.kind==='click'?input.x:null,input.kind==='click'?input.y:null,input.kind==='key'?input.key:null,now(),id.parse(c.req.param('id')),now(),now()-15,input.frameVersion,input.frameVersion+2,now()-15,input.kind==='click'?input.x:0,input.kind==='click'?input.y:0).first();
+    AND (SELECT count(*) FROM browser_verification_inputs WHERE verification_id=v.id)<? RETURNING id`)
+    .bind(input.frameVersion,input.kind,input.kind!=='key'?input.x:null,input.kind!=='key'?input.y:null,input.kind==='key'?input.key:null,now(),id.parse(c.req.param('id')),now(),now()-15,input.frameVersion,input.frameVersion+2,now()-15,input.kind!=='key'?input.x:0,input.kind!=='key'?input.y:0,input.kind==='move'?12:20).first();
   if(!saved)throw new HTTPException(409,{message:'The verification view changed or expired. Wait for the next image.'});
   return c.json({ok:true});
 });
@@ -59,7 +60,19 @@ verificationWorkerRoutes.post('/verification/open',async c=>{
     c.env.DB.prepare("UPDATE source_pages SET lease_until=? WHERE status='running' AND account_id=? AND run_id IS NOT DISTINCT FROM ? AND lease_until>?").bind(stamp+540,account,run,stamp),
     c.env.DB.prepare('UPDATE watchers SET scan_until=? WHERE scan_account=? AND scan_run_id IS NOT DISTINCT FROM ? AND scan_until>?').bind(stamp+540,account,run,stamp),
   ]);
-  return c.json({id:session,expires:stamp+300});
+  return c.json({id:session,expires:stamp+300,inputPolling:true});
+});
+verificationWorkerRoutes.post('/verification/:id/events',async c=>{
+  const {ack}=z.object({ack:z.number().int().min(0)}).parse(await boundedJson(c.req.raw));
+  const row=await c.env.DB.prepare(`WITH owned AS (
+    SELECT id,viewed_at,frame_version FROM browser_verifications WHERE id=? AND account_id=? AND run_id IS NOT DISTINCT FROM ?
+      AND state='waiting' AND expires_at>? AND updated_at>?),
+    drained AS (DELETE FROM browser_verification_inputs WHERE verification_id IN (SELECT id FROM owned) AND id<=?)
+    SELECT viewed_at,frame_version,coalesce((SELECT jsonb_agg(action ORDER BY action.id) FROM
+      (SELECT id,kind,x,y,key,frame_version FROM browser_verification_inputs WHERE verification_id IN (SELECT id FROM owned) AND id>? ORDER BY id LIMIT 20) action),'[]'::jsonb) AS inputs FROM owned`)
+    .bind(id.parse(c.req.param('id')),c.get('account'),c.get('workerRun'),now(),now()-45,ack,ack)
+    .first<{viewed_at:number;frame_version:number;inputs:unknown[]}>();
+  return c.json(row?{active:true,viewedAt:row.viewed_at,frameVersion:row.frame_version,inputs:row.inputs}:{active:false,inputs:[]});
 });
 verificationWorkerRoutes.post('/verification/:id/frame',async c=>{
   const input=frame.parse(await boundedJson(c.req.raw,400000));
