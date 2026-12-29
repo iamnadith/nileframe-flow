@@ -44,8 +44,8 @@ githubRoutes.get('/accounts',async c=>{
         count(*) OVER(PARTITION BY d.account_id)::integer AS retired_count,
         row_number() OVER(PARTITION BY d.account_id ORDER BY d.retired_at DESC,d.id)::integer AS position
       FROM dispatches d JOIN accounts a ON a.id=d.account_id AND a.state<>'removed'
-      WHERE d.retirement_reason IN ('confirmed_absent_after_two_complete_inventories','expired_previous_repository') AND d.retired_at>?
-    ) recent WHERE position<=20 ORDER BY account_id,position`).bind(now()-30*86400).all<RetiredReservationDiagnostic>(),
+      WHERE d.state='completed' AND d.retired_at IS NOT NULL
+    ) recent WHERE position<=5 ORDER BY account_id,position`).all<RetiredReservationDiagnostic>(),
     removedRuns(c.env),
   ]);
   const reservations=new Map<string,ReservationDiagnostic[]>();
@@ -56,13 +56,13 @@ githubRoutes.get('/accounts',async c=>{
     const capacityState=a.capacity_protocol===capacityProtocol?'ready':'draining';
     const canDispatch=!!a.enabled&&a.state==='ready'&&capacityState==='ready'&&Number(a.runner_slots)>0;
     const reserved=Number((a as Account&{reserved_slots?:number}).reserved_slots??0);
-    const capacityNote=reserved?`${reserved} older or unresolved run${reserved===1?'':'s'} reserved; ${a.runner_slots} managed runner slots admitted.`:undefined;
+    const capacityNote=reserved?`${reserved} capacity hold${reserved===1?'':'s'}; ${capacityState==='ready'?`${a.runner_slots} slots admitted for new workers`:`checking admission for ${a.runner_slots} slots`}.`:undefined;
     const rows=reservations.get(a.id)??[];
     const reservationCount=rows[0]?.reservation_count??0;
     const reservationDetails=rows.map(({id,state,run_id,repository_id,slot,kind,purpose,created_at,updated_at,absence_count,absence_first_at,absence_last_at})=>
       ({id,state,run_id,repository_id,slot,kind,purpose,created_at,updated_at,absence_count,absence_first_at,absence_last_at}));
     const retired=retiredReservations.get(a.id)??[];
-    const retiredCount=retired[0]?.retired_count??0;
+    const retiredCount=retired.length;
     const retiredDetails=retired.map(({id,run_id,repository_id,slot,purpose,created_at,retired_at,retirement_reason,absence_count,
       absence_first_at,absence_last_at,retirement_evidence})=>({id,run_id,repository_id,slot,purpose,created_at,retired_at,retirement_reason,
       absence_count,absence_first_at,absence_last_at,retirement_evidence}));

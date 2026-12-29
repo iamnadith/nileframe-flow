@@ -1,5 +1,14 @@
 # Consolidated requirements and acceptance archive
 
+## Capacity reservations and queued transfer repair - 2026-12-29
+
+- A read-only live audit found a new unregistered file queued with zero attempts, an enabled destination and a saved mapping. The sole authenticated runner served browsing. A dispatch from replaced code had no confirmed run ID but still subtracted one file from transfer demand, suppressing its replacement. Physical reservation accounting and demand accounting must remain separate.
+- Unconfirmed dispatches with a known replaced source pin no longer satisfy current transfer demand. Their capacity holds remain intact. Fresh/current dispatches still suppress duplicate starts; exact file claims remain atomic.
+- Reconciliation may cancel a verified superseded queued run only after one hour, with zero GitHub jobs, no unexpired worker credential for that run, unchanged account/source identity and a valid pool lock. A cancellation response does not release capacity; GitHub must report the exact run completed. Current, recent, unverified and job-assigned runs are retained.
+- Capacity UI wording distinguishes holds from running workers and admission checks from a requirement to finish all older runs. Broken middle-dot encoding is repaired. Visible released-reservation history is limited to the five most recent entries; active unresolved reservations and ownership evidence are preserved.
+- Focused PostgreSQL-backed checks passed 157/157, including delayed cancellation confirmation, late receipt safety, shared capacity limits, duplicate-start prevention and the five-entry visible history cap. Full-suite/build/publication/live verification are recorded separately after their results. The broader shared-worker implementation and source-access goal remain incomplete.
+- Final candidate: worker-pool checks passed 87/87, TypeScript and scoped ESLint passed, and the production Turbopack build passed. The broad application run passed 560/562 reported checks: one database recovery subtest timed out (also failing its parent) while a build ran concurrently; its isolated rerun passed 9/9. Evidence is under `E:/.nileframe-flow/verification-tests/pg-audit-f0a8f317-9960-4653-87bb-9dcf37653378`, `pg-audit-41dd8e6f-8531-4ef5-8ccf-02d87898b4bd`, `pg-audit-8d96a7f2-1e3d-4388-b866-5466d53eca0b`, and `E:/.nileframe-flow/verification-temp/capacity-repair-build.log`. No source pages were opened on the user's desktop.
+
 This records the user's requested end state. Passing a local check is not a claim of live completion. The active goal remains open until the unfinished items below are verified.
 
 ## Transfer recovery audit - 2026-12-25

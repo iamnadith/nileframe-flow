@@ -20,6 +20,7 @@ import type {Account} from '../src/server/github-oauth';
 import {setWorkerWorkflowState} from '../src/server/github-workflow-state';
 import {browseRunnerState,browseRuntimeRoutes} from '../src/server/browse-runtime';
 import {observeWorkerRun,runnerOwners,slotOccupancy} from '../src/server/github-capacity';
+import {githubRoutes} from '../src/server/github';
 
 test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to an isolated PostgreSQL database.');
@@ -39,13 +40,13 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     await migrate.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
   const env={DB:db,ENCRYPTION_KEY:'c'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test'} as Env;
   type FixtureRun={id:number;account:number;display_title:string;status:string;html_url:string;hidden:boolean;purpose:string;
-    slot:number;event:string;path:string;head_sha:string;run_attempt:number;repository_id?:number};
+    slot:number;event:string;path:string;head_sha:string;run_attempt:number;repository_id?:number;created_at?:string;jobCount?:number};
   const runs:FixtureRun[]=[],workflowEvents:string[]=[],repositoryLifecycle:string[]=[];
   const repositoryNames:Record<number,string>={1:'worker',2:'worker'},disabled=new Set<number>();
   const workflowDisabledState=new Map<number,string>();
   const actionsPermissionsEnabled=new Map<number,boolean>();
   let allowedActions='selected';
-  let cancellations=0,delayedCancellation=false,previousMarkerMismatch=false,extraWorkflows:string[]=[],forkNeedsSync=false;
+  let cancellations=0,delayedCancellation=false,rejectCancellation=false,previousMarkerMismatch=false,extraWorkflows:string[]=[],forkNeedsSync=false;
   const legacyRoots=new Set<number>();let wrongCanonical=false,editedLegacy=false;
   let posts=0,rejectDispatch=false,rejectAccountDispatch=0,uncertainDispatch=false,mismatchedLookup=false,failedLookup=false,runLookups=0,failedAccount=0,failedStatus=401,provisions=0;
   let beforeSource:(()=>Promise<void>)|undefined;
@@ -102,8 +103,13 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
       const page=Number(url.searchParams.get('page')||1);return Response.json({total_count:matching.length,workflow_runs:matching.slice((page-1)*100,page*100)});
     }
     if(path[2].startsWith('/actions/runs/')){
+      if(path[2].endsWith('/jobs')){
+        const run=runs.find(run=>run.id===Number(path[2].split('/').at(-2)));
+        assert.ok(run);return Response.json({total_count:run.jobCount??0,jobs:run.jobCount?[{id:1}]:[]});
+      }
       if(path[2].endsWith('/cancel')){
         cancellations++;const run=runs.find(run=>run.id===Number(path[2].split('/').at(-2))&&(run.repository_id??run.account)===repositoryId);assert.ok(run);
+        if(rejectCancellation)return Response.json({},{status:409});
         if(!delayedCancellation)run.status='completed';return new Response(null,{status:202});
       }
       runLookups++;
@@ -132,7 +138,7 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
   async function reset(){
     returnRunDetails=false;
     legacyRoots.clear();legacyRoots.add(1);legacyRoots.add(2);legacyRoots.add(3);wrongCanonical=false;editedLegacy=false;
-    disabled.clear();workflowDisabledState.clear();actionsPermissionsEnabled.clear();allowedActions='selected';repositoryNames[1]='worker';repositoryNames[2]='worker';cancellations=0;delayedCancellation=false;previousMarkerMismatch=false;extraWorkflows=[];forkNeedsSync=false;
+    disabled.clear();workflowDisabledState.clear();actionsPermissionsEnabled.clear();allowedActions='selected';repositoryNames[1]='worker';repositoryNames[2]='worker';cancellations=0;delayedCancellation=false;rejectCancellation=false;previousMarkerMismatch=false;extraWorkflows=[];forkNeedsSync=false;
     runs.splice(0);workflowEvents.splice(0);repositoryLifecycle.splice(0);posts=0;rejectDispatch=false;rejectAccountDispatch=0;uncertainDispatch=false;mismatchedLookup=false;failedLookup=false;runLookups=0;failedAccount=0;failedStatus=401;provisions=0;beforeSource=undefined;
     await db.prepare('DELETE FROM source_pages').run();await db.prepare('DELETE FROM metadata_tasks').run();
     await db.prepare('DELETE FROM dispatches').run();await db.prepare('DELETE FROM jobs').run();await db.prepare('DELETE FROM worker_workflows').run();
@@ -687,6 +693,66 @@ test('purpose-aware GitHub pool with real PostgreSQL and delayed GitHub listings
     }
     return runs.filter(run=>run.account===account&&run.status==='in_progress').length;
   }
+  await t.test('a superseded queued run with no jobs is cancelled and released only on a terminal receipt',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol,runner_slots) VALUES('1','1','main','obsolete',?,1,5)").bind(now()-7200).run();
+    const old=addRun({status:'queued',display_title:'Nileframe Flow worker',head_sha:'obsolete',created_at:new Date((now()-7200)*1000).toISOString()});
+    delayedCancellation=true;await pool(env,'inspect','1');
+    assert.equal(cancellations,1);assert.equal((await runnerOwners(env,'1')).length,1,'Accepted cancellation alone must retain the hold');
+    delayedCancellation=false;await pool(env,'inspect','1');
+    assert.equal(old.status,'completed');assert.equal((await runnerOwners(env,'1')).length,0);
+    assert.equal(await db.prepare('SELECT retirement_reason FROM dispatches WHERE run_id=?').bind(String(old.id)).first('retirement_reason'),'superseded_queued_run');
+  });
+  await t.test('current, recently queued, unverified and job-assigned runs are never auto-cancelled',async()=>{
+    for(const variant of ['current','recent','unverified','job-assigned','authenticated'] as const){
+      await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+      if(variant!=='unverified')await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol,runner_slots) VALUES('1','1','main','obsolete',?,1,5)").bind(now()-7200).run();
+      const run=addRun({status:'queued',head_sha:variant==='current'?'head':'obsolete',jobCount:variant==='job-assigned'?1:0,
+        created_at:new Date((now()-(variant==='recent'?60:7200))*1000).toISOString()});
+      if(variant==='authenticated')await db.prepare("INSERT INTO worker_credentials(hash,account_id,run_id,expires_at) VALUES('queued-admission-test','1',?,?)")
+        .bind(String(run.id),now()+3600).run();
+      await pool(env,'inspect','1');assert.equal(cancellations,0,variant);assert.equal((await runnerOwners(env,'1')).length,1,variant);
+      await db.prepare("DELETE FROM worker_credentials WHERE hash='queued-admission-test'").run();
+    }
+  });
+  await t.test('a rejected queued-run cancellation retains its hold without blocking verified spare capacity',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol,runner_slots) VALUES('1','1','main','obsolete',?,1,5)").bind(now()-7200).run();
+    addRun({status:'queued',display_title:'Nileframe Flow worker',head_sha:'obsolete',created_at:new Date((now()-7200)*1000).toISOString()});
+    rejectCancellation=true;await transfer(1);await pool(env,'auto');
+    assert.equal(posts,1);assert.equal((await runnerOwners(env,'1')).length,2);
+    assert.match(String(await db.prepare("SELECT last_error FROM accounts WHERE id='1'").first('last_error')),/capacity stays reserved/);
+  });
+  await t.test('a replaced unconfirmed dispatch reserves capacity without hiding a queued file behind a warm browser',async()=>{
+    await reset();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
+    await db.prepare("UPDATE accounts SET max_workers=5,runner_slots=3 WHERE id='1'").run();
+    await db.prepare("UPDATE worker_workflows SET runner_slots=3 WHERE account_id='1' AND sha='head'").run();
+    await db.prepare("INSERT INTO worker_workflows(account_id,repository_id,branch,sha,verified_at,capacity_protocol,runner_slots) VALUES('1','1','main','obsolete',?,1,5)").bind(now()-7200).run();
+    const lost=await legacyReservation('1',{sha:'obsolete',budget:5,slot:1});
+    addRun({status:'queued',display_title:'Nileframe Flow worker',head_sha:'obsolete'});
+    const browserId=crypto.randomUUID(),browser=addRun({purpose:'browse',slot:2,display_title:'Flow '+browserId+' slot 2'});
+    await db.prepare(`INSERT INTO dispatches(id,account_id,state,run_id,purpose,created_at,updated_at,repository_id,slot,capacity_protocol,admission_sha,runner_slots)
+      VALUES(?,'1','observed',?,'browse',?,?,'1',2,1,'head',3)`).bind(browserId,String(browser.id),now(),now()).run();
+    await transfer(1);await pool(env,'auto');
+    assert.equal(posts,1,'A real queued file needs a transfer worker despite the missing old receipt');
+    assert.equal(runs.at(-1)?.slot,3);assert.equal(runs.at(-1)?.purpose,'transfer');
+    assert.notEqual(await db.prepare('SELECT state FROM dispatches WHERE id=?').bind(lost).first('state'),'completed');
+    await pool(env,'auto');assert.equal(posts,1,'The new current reservation prevents duplicate starts');
+    assert.ok(slotOccupancy(await runnerOwners(env,'1'),'1',5,3).used<=5);
+  });
+  await t.test('capacity diagnostics retain all active holds and show at most five recent releases',async()=>{
+    await reset();
+    for(let index=0;index<7;index++){
+      await db.prepare(`INSERT INTO dispatches(id,account_id,state,created_at,updated_at,retired_at,retirement_reason)
+        VALUES(?,'1','completed',?,?,?,'superseded_queued_run')`).bind('finished-'+index,now()-100-index,now()-index,now()-index).run();
+      await legacyReservation();
+    }
+    const response=await githubRoutes.request('/accounts',{},env),body=await response.json();
+    assert.equal(response.status,200);const account=body.accounts.find((a:{id:string})=>a.id==='1');
+    assert.equal(account.reservationCount,7);assert.equal(account.reservations.length,7);
+    assert.equal(account.retiredReservationCount,5);assert.equal(account.retiredReservations.length,5);
+    assert.deepEqual(account.retiredReservations.map((r:{id:string})=>r.id),Array.from({length:5},(_,i)=>'finished-'+i));
+  });
   await t.test('a scheduled probe and five reservations share five actual runner groups including browsing',async()=>{
     await reset();await db.prepare("UPDATE accounts SET max_workers=5 WHERE id='1'").run();await db.prepare("UPDATE accounts SET enabled=0 WHERE id='2'").run();
     addRun({event:'schedule',purpose:'probe',display_title:'Flow 900 slot 1'});

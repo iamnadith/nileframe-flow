@@ -11,6 +11,7 @@ import {GitHubAuthenticationError} from './github-token';
 import {DatabaseConnectionError,DatabaseTimeoutError} from './database';
 import {currentBrowseDispatchSql} from './browse-admission';
 import {setWorkerWorkflowState} from './github-workflow-state';
+import {retireSupersededQueuedRuns} from './github-queued-runs';
 import {metadataRetryLimit} from './metadata-policy';
 import {resumeInterruptedRefreshes} from './metadata-source-recovery';
 import {metadataScopes} from './metadata-scope';
@@ -19,6 +20,14 @@ import {capacityProtocol,knownWorkerRepositories,reconcileWorkerRuns,runnerOwner
 const workflow='/actions/workflows/flow-worker.yml';
 const workerRunWindow=6*3600;
 const absenceRecheckWindow=30*60;
+function servesTransferDemand(owner:Awaited<ReturnType<typeof runnerOwners>>[number],account:Account){
+  if(owner.kind!=='dispatch'||owner.purpose!=='transfer')return false;
+  // A lost receipt from replaced code still owns capacity, but provides no
+  // evidence of a runner able to claim the current queue. Claims remain atomic
+  // if that old dispatch eventually appears alongside its replacement.
+  if(!owner.run_id&&owner.admission_sha&&owner.admission_sha!==account.workflow_sha)return false;
+  return !(owner.state==='uncertain'&&!owner.run_id&&owner.created_at!==undefined&&owner.created_at<=now()-workerRunWindow);
+}
 type Run={id:string;status:string;url:string};
 type Purpose='transfer'|'browse';
 type PoolAccount=Account&{sync_until:number|null};
@@ -79,7 +88,7 @@ async function reserved(env:Env,a:Account){
   const known=new Set(dispatches.map(dispatch=>dispatch.run_id));
   const extra=runs.filter(run=>!known.has(run.id)).length;
   return {used:slotOccupancy(dispatches,a.repository_id??'',a.max_workers).used+extra,
-    transfers:dispatches.filter(dispatch=>dispatch.kind==='dispatch'&&dispatch.purpose==='transfer').length};
+    transfers:dispatches.filter(dispatch=>servesTransferDemand(dispatch,a)).length};
 }
 async function inspect(env:Env,a:Account,key:string){
   const repo=await github<GitHubRepository>(env,a,'/repositories/'+a.repository_id);
@@ -127,7 +136,9 @@ async function inspect(env:Env,a:Account,key:string){
     await setWorkerWorkflowState(env,a,previous.full_name,false);
     await reconcileWorkerRuns(env,a,repositoryId!,previous.full_name,path=>github(env,a,path),inventories);
   }
-  const observed=await reconcileWorkerRuns(env,a,a.repository_id!,a.repository!,path=>github(env,a,path),inventories);
+  const queuedCleanup=await retireSupersededQueuedRuns(env,a,key,
+    await reconcileWorkerRuns(env,a,a.repository_id!,a.repository!,path=>github(env,a,path),inventories));
+  const observed=queuedCleanup.runs;
   // A deleted repository cannot supply a terminal run receipt. Release only
   // observed, pinned runs from a previous enrollment after authorization has
   // expired and two separate checks agree. Never infer completion for a lost POST.
@@ -208,15 +219,15 @@ async function inspect(env:Env,a:Account,key:string){
   const currentScopedCapable=a.capacity_protocol===capacityProtocol&&a.worker_version===desiredWorkerVersion(env)&&!!await env.DB.prepare(`SELECT 1 FROM worker_workflows
     WHERE account_id=? AND repository_id=? AND branch=? AND sha=? AND capacity_protocol=1 AND runner_slots=?
     AND (expires_at IS NULL OR expires_at>?)`).bind(a.id,a.repository_id!,a.branch,a.workflow_sha,a.runner_slots??5,now()).first();
-  await env.DB.prepare("UPDATE accounts SET runs=?,checked_at=?,last_error=CASE WHEN state='ready' AND capacity_protocol=1 THEN NULL ELSE last_error END WHERE id=?").bind(JSON.stringify(runs),now(),a.id).run();
+  await env.DB.prepare("UPDATE accounts SET runs=?,checked_at=?,last_error=CASE WHEN state='ready' AND capacity_protocol=1 THEN ? ELSE last_error END WHERE id=?")
+    .bind(JSON.stringify(runs),now(),queuedCleanup.warning??null,a.id).run();
   return {account:a,runs,...occupancy,currentScopedCapable,availableSlots:a.capacity_protocol===capacityProtocol?occupancy.availableSlots:[],
-    currentScopedTransfers:currentScopedCapable?owners.filter(owner=>owner.kind==='dispatch'&&owner.purpose==='transfer'&&['dispatched','observed'].includes(owner.state)
+    currentScopedTransfers:currentScopedCapable?owners.filter(owner=>servesTransferDemand(owner,a)&&['dispatched','observed'].includes(owner.state)
       &&owner.repository_id===a.repository_id&&owner.admission_sha===a.workflow_sha).length:0,
-    drainingTransfers:owners.filter(owner=>owner.kind==='dispatch'&&owner.purpose==='transfer'&&owner.state!=='uncertain').length,
+    drainingTransfers:owners.filter(owner=>servesTransferDemand(owner,a)&&owner.state!=='uncertain').length,
     // Keep the physical slot reserved indefinitely. After a full runner window
     // an unacknowledged POST cannot be relied on to consume new file demand.
-    transfers:owners.filter(owner=>owner.kind==='dispatch'&&owner.purpose==='transfer'&&
-      !(owner.state==='uncertain'&&!owner.run_id&&owner.created_at!==undefined&&owner.created_at<=now()-6*3600)).length};
+    transfers:owners.filter(owner=>servesTransferDemand(owner,a)).length};
 }
 async function activateVerifiedWorkflow(env:Env,key:string,a:Account,currentScopedCapable:boolean){
   await setWorkerWorkflowState(env,a,a.repository!,true,async()=>{
