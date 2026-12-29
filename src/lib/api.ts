@@ -1,10 +1,24 @@
 'use client';
 import { useCallback, useEffect, useState } from 'react';
 export class ApiError extends Error { constructor(message:string,readonly status:number){super(message);} }
+async function pageReadRecovery(path:string,request:RequestInit):Promise<Response>{
+  const started=Date.now();
+  try{return await fetch('/api'+path,request);}catch(error){
+    if(request.signal?.aborted)throw request.signal.reason;
+    if(request.method!=='GET'||!/^\/browse\/pages\/[^/?]+$/.test(path)||Date.now()-started>=3000)throw error;
+    await new Promise<void>((resolve,reject)=>{
+      const aborted=()=>{clearTimeout(timer);reject(request.signal!.reason);};
+      const timer=setTimeout(()=>{request.signal?.removeEventListener('abort',aborted);resolve();},300);
+      request.signal?.addEventListener('abort',aborted,{once:true});
+      if(request.signal?.aborted)aborted();
+    });
+    return fetch('/api'+path,request);
+  }
+}
 export async function api<T=Record<string,unknown>>(path:string,data?:unknown,method=data?'POST':'GET',signal?:AbortSignal):Promise<T> {
   let response:Response;
   try{
-    response=await fetch('/api'+path,{method,headers:data?{'Content-Type':'application/json'}:undefined,body:data?JSON.stringify(data):undefined,signal:signal?AbortSignal.any([signal,AbortSignal.timeout(25000)]):AbortSignal.timeout(120000),cache:'no-store'});
+    response=await pageReadRecovery(path,{method,headers:data?{'Content-Type':'application/json'}:undefined,body:data?JSON.stringify(data):undefined,signal:signal?AbortSignal.any([signal,AbortSignal.timeout(25000)]):AbortSignal.timeout(120000),cache:'no-store'});
   }catch(error){
     if(signal?.aborted)throw error;
     throw new ApiError((error as Error).name==='TimeoutError'?'Flow timed out on '+path.split('?')[0]+'.':'Network connection interrupted while requesting '+path.split('?')[0]+'.',0);
