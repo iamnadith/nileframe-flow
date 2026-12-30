@@ -3,10 +3,12 @@ import {Hono} from 'hono';
 import {z} from 'zod';
 import type {ContextEnv} from './types';
 import {nonContentTagKeys,tagKey} from '../lib/metadata-tags';
+import {panelScope} from './member-routes';
 
 const input=z.object({q:z.string().trim().max(200).default(''),tag:z.string().max(255).default(''),performer:z.string().max(255).default(''),studio:z.string().max(255).default(''),year:z.string().regex(/^(?:\d{4})?$/).default(''),panel:z.string().max(255).default(''),status:z.string().max(80).default(''),sort:z.enum(['updated_desc','title_asc','reference_asc','year_desc']).default('updated_desc'),page:z.coerce.number().int().min(1).max(10000).default(1),limit:z.coerce.number().int().min(1).max(100).default(30)});
 export const metadataVideoRoutes=new Hono<ContextEnv>();
 metadataVideoRoutes.get('/library/videos',async c=>{
+  const scope=panelScope(c,'j.panel_id');
   const filter=input.parse(c.req.query()),values:(string|number)[]=[JSON.stringify(nonContentTagKeys)],where:string[]=[];
   const add=(clause:string,value:string|number)=>{where.push(clause);values.push(value);};
   if(filter.q)add("(title ILIKE ? ESCAPE '!' OR reference_code ILIKE ? ESCAPE '!' OR studio ILIKE ? ESCAPE '!' OR EXISTS(SELECT 1 FROM unnest(performers||tags) value WHERE value ILIKE ? ESCAPE '!'))",'%'+filter.q.replaceAll('!','!!').replaceAll('%','!%').replaceAll('_','!_')+'%');
@@ -28,7 +30,7 @@ metadataVideoRoutes.get('/library/videos',async c=>{
       CASE WHEN m.value#>>'{projectData,releaseDate}' ~ '^\\d{4}-' THEN left(m.value#>>'{projectData,releaseDate}',4)::integer END AS release_year,
       j.status,j.stage,j.metadata_status,j.updated_at
     FROM jobs j JOIN panels p ON p.id=j.panel_id
-    CROSS JOIN LATERAL(SELECT CASE WHEN j.metadata IS JSON OBJECT THEN j.metadata::jsonb ELSE '{}'::jsonb END AS value) m WHERE j.panel_deleted_at=0
+    CROSS JOIN LATERAL(SELECT CASE WHEN j.metadata IS JSON OBJECT THEN j.metadata::jsonb ELSE '{}'::jsonb END AS value) m WHERE j.panel_deleted_at=0 ${scope.sql}
   ),tag_values AS MATERIALIZED (
     SELECT r.id,r.automatic,trim(label) label,
       trim(regexp_replace(regexp_replace(regexp_replace(lower(normalize(label,NFKC)),'[\u2010-\u2015\u2212]','-','g'),'[[:space:]]+',' ','g'),'[[:space:]]*-[[:space:]]*','-','g')) tag_key,
@@ -51,6 +53,7 @@ metadataVideoRoutes.get('/library/videos',async c=>{
       'panels',coalesce((SELECT jsonb_agg(jsonb_build_object('id',panel_id,'name',panel_name)) FROM(SELECT DISTINCT panel_id,panel_name FROM catalog ORDER BY panel_name,panel_id LIMIT 500) f),'[]'::jsonb),
       'statuses',coalesce((SELECT jsonb_agg(status) FROM(SELECT DISTINCT status FROM catalog ORDER BY status LIMIT 30) f),'[]'::jsonb))) AS result`;
   const revision=pollRevision(c.req.query('revision'));
+  values.splice(1,0,...scope.values);
   const query=c.env.DB.prepare(sql).bind(...values,filter.limit,(filter.page-1)*filter.limit,filter.page,filter.limit);
   if(revision===undefined)return c.json(await query.first('result'));
   const snapshot=await query.poll(revision).first<{revision:string;payload:{result:Record<string,unknown>}[]|null}>();

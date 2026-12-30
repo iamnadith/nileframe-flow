@@ -1,10 +1,10 @@
 # Deploy Nileframe Flow
 
-Flow is a single-operator Next.js application. It serves the UI and API together. The installation key authorizes one-time administrator creation. Use separate installations and databases for separate operators.
+Flow serves the UI and API together. The installation key creates one local administrator. Dashboard accounts can sign in with panel-specific access. See [Dashboard sign-in and panel access](dashboard-access.md) for grants, application approvals, revocation and recovery.
 
 ## Runtime
 
-Use Node 22.9 or later and pnpm 10.20.0. Set the following seven server-side variables in your hosting provider or in a local .env.local copied from .env.example. Never prefix them with NEXT_PUBLIC.
+Use Node 22.9 or later and pnpm 10.20.0. Set the applicable server-side variables in your hosting provider or in a local .env.local copied from .env.example. Never prefix them with NEXT_PUBLIC.
 
 | Variable | Value |
 | --- | --- |
@@ -13,8 +13,8 @@ Use Node 22.9 or later and pnpm 10.20.0. Set the following seven server-side var
 | NILEFRAME_DASHBOARD_URL | The HTTPS origin of the central Dashboard |
 | SETUP_KEY | A random one-time installation key, 24 to 256 characters |
 | ENCRYPTION_KEY | 64 random hexadecimal characters. Back it up separately |
-| GITHUB_CLIENT_ID | The GitHub OAuth App client ID |
-| GITHUB_CLIENT_SECRET | The GitHub OAuth App client secret |
+| GITHUB_CLIENT_ID | GitHub OAuth App client ID for GitHub workers |
+| GITHUB_CLIENT_SECRET | GitHub OAuth App client secret for GitHub workers |
 
 Run this twice for separate setup and encryption keys.
 
@@ -72,11 +72,11 @@ Install the companion Dashboard and Media Panel integrations with their own data
 
 Open Connections. Select Connect Nileframe and sign in at the configured Dashboard. Grant selected panels or all accessible panels, including future eligible memberships. Check the requesting origin before approving. Flow exchanges the one-time code automatically. No client secret needs to be copied. Choose Verify access on each destination and approve the project under its local Media Panel account. Sync panels after membership changes.
 
-1. Open Transfers, then Browse sites. Choose a site and category or search for a title or reference code. Load videos to request a listing from a GitHub worker. Select up to 50 videos across pages and sites, choose a destination and quality, and use Transfer selected. This is a manual selection workflow and includes older pages. The Transfer queue tab tracks the chosen files. Listings are cached for ten minutes, and Refresh updates a page. No transfer is created by merely browsing.
+1. Open Browse. Choose a site and category or search for a title or reference code. Load videos to request a listing from a GitHub worker. Select up to 50 videos across pages and sites, choose a destination and quality, and use Transfer selected. This is a manual selection workflow and includes older pages. The Transfers page tracks the chosen files. Listings are cached for ten minutes, and Refresh updates a page. No transfer is created by merely browsing.
 2. Use New transfer for a supported URL or a local file. For browser uploads, storage CORS must permit PUT from the exact Flow origin, allow signed headers and expose ETag for multipart uploads. The file travels directly to storage. Keep the tab open. On interruption, choose the same file, destination, title and code to retry under the original asset ID. A runner still needs to register the upload through Media Panel.
 3. Start watchers explicitly. The initial baseline is midnight UTC on the start date. Unknown dates are held for review. Use Browse sites or individual URL transfers for older items. Scheduled GitHub runs can start late. Dispatch manually when immediate polling is needed. Use only sources and hosting resources you are authorized to use.
 4. Reference codes are inferred from common release filenames, titles and URLs when not provided. Metadata workers aggregate exact-code R18.dev, LibreDMM, JavTrailers, JAVLibrary and JavDB records, with JavBus as a final fallback. Automatic initial metadata is off by default. Open Metadata, select the media and choose Fetch selected, or open Review and choose Fetch. Compare the source evidence, edit the proposed fields and choose Apply and sync. Manual fetches never apply before that action. You may opt in to Fetch and sync new media automatically; enabling it does not refresh existing records. Applied fields synchronize through the exact bound upload and media ID, including after registration. Source genres synchronize as tags only; Flow does not send category updates to Media Panel, including from older approvals. Original provider taxonomy remains available in project metadata. Actual titles and performer names remain separate from reference codes and provider IDs; unavailable English aliases stay flagged. See [provider coverage](metadata-providers.md). Ambiguous results and manual Flow edits stay in Review. Add or correct a missing code in Metadata > Review, then choose Fetch. Provider failures can be retried. A successful code-only update does not mark actors or other enrichment complete. A panel-side manual edit is preserved as a conflict. Reference-code indexing must be enabled in Media Panel for its dedicated field to be populated.
-5. Create custom groups in Media Panel, then open Metadata groups on the destination in Flow Connections. Map source fields such as director, series, label or release year to those existing groups and save. Each panel has its own mappings. Approved media receive the updated assignments on the next sync; group definitions and independent panel edits remain controlled in Media Panel.
+5. Open **Metadata map** and choose a destination. Select **Add mapping** or edit an existing map. Map common and site-specific fields to supported panel fields or existing library groups. The group management link opens Media Panel. Return to Flow and sync the panel after editing groups.
 
 ## Recovery
 

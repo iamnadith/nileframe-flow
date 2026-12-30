@@ -1,13 +1,14 @@
 import { scrypt, timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
-import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
+import { deleteCookie } from 'hono/cookie';
+import { cookie,currentSession,issueSession } from './sessions';
+import { sessionMember } from './dashboard-access';
 import { z } from 'zod';
 import { boundedJson, digest, now, random, seal } from './security';
 import type { ContextEnv } from './types';
 
 type Ctx = Context<ContextEnv>;
-const cookie = (c:Ctx) => c.env.PUBLIC_ORIGIN.startsWith('https:') ? '__Host-nileframe-flow' : 'nileframe-flow';
 const credentials = z.object({
   username:z.string().trim().min(3).max(64).regex(/^[a-zA-Z0-9_.-]+$/).transform(v=>v.toLowerCase()),
   password:z.string().min(12).max(256),
@@ -18,20 +19,8 @@ function hash(password:string, salt:string) {
   });
 }
 
-export async function currentSession(c:Ctx) {
-  const session=getCookie(c,cookie(c));
-  if(!session)return null;
-  return c.env.DB.prepare('SELECT hash FROM sessions WHERE hash=? AND expires_at>?')
-    .bind(await digest(session),now()).first<string>('hash');
-}
 async function signIn(c:Ctx) {
-  const value=random();
-  await c.env.DB.batch([
-    c.env.DB.prepare('DELETE FROM sessions WHERE expires_at<=? OR hash=?').bind(now(),await digest(getCookie(c,cookie(c))??'')),
-    c.env.DB.prepare('INSERT INTO sessions(hash,expires_at) VALUES(?,?)').bind(await digest(value),now()+8*3600),
-    c.env.DB.prepare('DELETE FROM flow_login_limit WHERE id=1'),
-  ]);
-  setCookie(c,cookie(c),value,{httpOnly:true,secure:c.env.PUBLIC_ORIGIN.startsWith('https:'),sameSite:'Lax',path:'/',maxAge:8*3600});
+  await issueSession(c);
   return c.json({ok:true});
 }
 async function limit(c:Ctx) {
@@ -46,7 +35,10 @@ async function limit(c:Ctx) {
 export const operator=new Hono<ContextEnv>();
 operator.get('/auth/status',async c=>{
   const initialized=!!await c.env.DB.prepare('SELECT id FROM flow_operator WHERE id=1').first();
-  return c.json({initialized,authenticated:initialized&&!!await currentSession(c)});
+  const session=initialized?await currentSession(c):null;
+  if(!session?.dashboard_connection)return c.json({initialized,authenticated:!!session});
+  const member=await sessionMember(c.env,session);
+  return c.json({initialized,authenticated:!!member,...(member?{member}:{})});
 });
 operator.post('/setup',async c=>{
   if(await c.env.DB.prepare('SELECT id FROM flow_operator WHERE id=1').first())

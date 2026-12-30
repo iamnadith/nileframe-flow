@@ -225,3 +225,67 @@
   }
   .flow-page article[data-job-id] > dl dd { text-align: end; }
 }
+
+/* Use the same sign-in palette as Nileframe Dashboard, including recovery. */
+@font-face {
+  font-family: "Instrument Sans";
+  src: url("/InstrumentSans-variable.ttf") format("truetype");
+  font-weight: 400 700;
+  font-display: swap;
+}
+.flow-auth h1 { font-family: "Instrument Sans", var(--font-geist-sans), system-ui, sans-serif; }
+.flow-auth :is([data-slot="input"], [data-slot="input-group"], [data-slot="button"]:not([data-size^="icon"])) {
+  border-radius: var(--radius);
+}
+.flow-auth [data-slot="button"]:not([data-size^="icon"], [data-variant="link"]) {
+  font-size: .875rem;
+  line-height: 1.25rem;
+}
+.flow-auth [data-slot="button"][data-variant="outline"] {
+  background-color: var(--background);
+  border-color: var(--border);
+}
+.flow-auth [data-slot="button"][data-variant="outline"]:hover { background-color: var(--muted); }
+.flow-auth [data-slot="input"], .flow-auth [data-slot="input-group"] {
+  min-height: 2rem;
+  height: 2rem;
+  padding-block: .25rem;
+  background-color: transparent;
+}
+.flow-auth [data-slot="field-label"] { color: var(--foreground); line-height: 1.4; letter-spacing: 0; }
+.flow-auth :where(button, a, input):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+.flow-auth {
+  --background: #fff;
+  --foreground: #19191b;
+  --primary: #1d1d20;
+  --primary-foreground: #fff;
+  --muted: #f5f5f6;
+  --muted-foreground: #686970;
+  --border: #e6e6e9;
+  --input: #d9dade;
+  --ring: #5a71c2;
+  --radius: .625rem;
+  background: var(--background);
+  color: var(--foreground);
+}
+.dark .flow-auth {
+  --background: #141416;
+  --foreground: #f1f1f2;
+  --primary: #f0f0f2;
+  --primary-foreground: #18181b;
+  --muted: #232326;
+  --muted-foreground: #a6a6ae;
+  --border: #303034;
+  --input: #404047;
+  --ring: #91aaff;
+}
+.flow-auth :is([data-slot="field-label"], [data-slot="field-description"], [data-slot="field-separator-content"]) {
+  font-size: .8125rem;
+}
+@media (max-width: 640px) {
+  .flow-auth :is([data-slot="input"], [data-slot="input-group"], [data-slot="button"]:not([data-size^="icon"])) { min-height: 2.5rem; }
+  .flow-auth input { font-size: 1rem; }
+}

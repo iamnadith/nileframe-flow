@@ -3,6 +3,7 @@ import {useEffect,useRef,useState} from 'react';
 import {toast} from 'sonner';
 import {api,useResource} from '@/lib/api';
 import {verificationPoint,type VerificationFrame} from '@/lib/browser-verification-input';
+import Link from 'next/link';
 import {ArrowUpRight} from 'lucide-react';
 import {Button} from './ui/button';
 
@@ -129,6 +130,6 @@ export function VerificationDesktop({selected}:{selected:string}){
         <Button variant="ghost" onClick={()=>void api('/verification/'+selected+'/cancel',{}).catch(()=>toast.error('Could not cancel verification.'))}>{session?.provider==='Runner'?'Close console':'Cancel verification'}</Button>
       </div>
     </>}
-    <a className="text-sm underline" href="/">Return to Flow</a>
+    <Link className="text-sm underline" href="/">Return to Flow</Link>
   </main>;
 }

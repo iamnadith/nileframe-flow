@@ -1,5 +1,6 @@
 import {serverAccount,runOnServer} from './server-workers';
 import {workerTransferDue} from './jobs';
+import {workerPanelEnabled} from './connections';
 import { github,conflict,source,sourceId,type Account,type GitHubRepository,type GitHubContent } from './github-oauth';
 import { now,random } from './security';
 import type { Env } from './types';
@@ -32,7 +33,7 @@ type Run={id:string;status:string;url:string};
 type Purpose='transfer'|'browse';
 type PoolAccount=Account&{sync_until:number|null};
 const scopedMetadataProviders=metadataScopes('jav321,saved-text,avdanyu,release-cohort').map(scope=>"'"+scope+"'").join(',');
-const metadataDemand=`j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested')
+const metadataDemand=`j.panel_deleted_at=0 AND ${workerPanelEnabled('lookup')} AND j.status NOT IN ('cancelled','cancel_requested')
   AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
   AND (t.provider_scope IS NULL OR t.provider_scope IN (${scopedMetadataProviders}))
   AND (t.provider_scope IS DISTINCT FROM 'avdanyu' AND t.provider_scope IS DISTINCT FROM 'release-cohort' OR
@@ -284,7 +285,7 @@ async function workerDemand(env:Env){
         AND ${workerTransferDue} AND attempts<max_attempts
         AND (status='queued' AND available_at<=? OR status='running' AND lease_until<?)) OR
       EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE ${metadataDemand}) OR
-      EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND metadata_mapping_id IS NOT NULL AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS auxiliary,
+      EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND ${workerPanelEnabled('scan')} AND metadata_mapping_id IS NOT NULL AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS auxiliary,
       EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
         WHERE t.provider_scope IN (${scopedMetadataProviders}) AND ${metadataDemand}) AS scoped_metadata`)
       .bind(now(),now()+90,now(),now(),now(),now(),now(),now(),now(),now(),now()).first<{files:number;auxiliary:boolean;scoped_metadata:boolean}>();

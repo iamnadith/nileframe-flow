@@ -120,6 +120,41 @@ test('mapping profiles preserve immutable job snapshots, hold missing mappings a
  globalThis.fetch=async(address,init)=>String(address).endsWith('/groups')?new Response(null,{status:503}):normalFetch(address,init);
  try{const partial=await metadataMappingOptions(env,'panel');assert.ok(partial.targets.some(target=>target.id==='title'));assert.ok(partial.warnings.length>0);}
  finally{globalThis.fetch=normalFetch;}
+ // The page saves field assignments and only fills unassigned sites. Exercise
+ // real panel lookup, fresh reads, revisions and worker-side field resolution.
+ const website={creationId:crypto.randomUUID(),name:'Two websites',system:'source',panelId:'panel',platformMode:'selected',providers:[],
+   platforms:['JAVGuru','FullPorner'],assignIfEmpty:['JAVGuru','FullPorner'],groupCatalogRevision:7,
+   mappings:[{source:'title',target:'title',platform:'common'},
+     {source:'director',target:'group:custom-director',platform:'JAVGuru'},
+     {source:'originalTitle',target:'title',platform:'FullPorner'}]};
+ assert.equal((await call('/metadata-mappings',{...website,assignIfEmpty:['local']})).status,409);
+ const write=await call('/metadata-mappings',website);
+ assert.equal(write.status,201);
+ const savedId=write.data.profile.id;
+ const fresh=async()=> (await call('/metadata-mappings?panelId=panel')).data.profiles.find((profile:{id:string})=>profile.id===savedId);
+ assert.deepEqual((await fresh()).defaultSites.sort(),['FullPorner','JAVGuru']);
+ const replay=await call('/metadata-mappings',website);
+ assert.equal(replay.data.profile.id,savedId);
+ assert.equal((await call('/metadata-mappings',{...website,name:'Conflicting draft'})).status,409);
+ const another=await call('/metadata-mappings',{...website,creationId:crypto.randomUUID(),name:'Other mapping'});
+ assert.equal(another.status,201);
+ const sourceJob=(url:string)=>jobMetadataMapping(env,{panelId:'panel',sourceUrl:url});
+ const assigned=await sourceJob('https://jav.guru/31/sample/');
+ assert.equal(assigned.id,savedId);
+ assert.equal(Object.hasOwn(assigned,'assignIfEmpty'),false);
+ await db.prepare('UPDATE jobs SET metadata_mapping_snapshot=?::jsonb WHERE id=?').bind(JSON.stringify(assigned),jobId).run();
+ const data={patch:{title:'Shared'},projectData:{director:'A director',originalTitle:'Specific'}};
+ assert.deepEqual((await applyMetadataMapping(env,{...job,source_url:'https://jav.guru/31/sample/'},data)).patch,
+   {title:'Shared',customGroups:{'custom-director':['A director']}});
+ assert.deepEqual((await applyMetadataMapping(env,{...job,source_url:'https://fullporner.com/watch/example'},data)).patch,{title:'Specific'});
+ const editing={...website,creationId:undefined};
+ const narrower={...editing,platforms:['FullPorner'],assignIfEmpty:[],mappings:[website.mappings[0]],revision:1};
+ assert.equal((await call('/metadata-mappings/'+savedId,narrower,'PUT')).status,200);
+ assert.equal((await call('/metadata-mappings/'+savedId,{...editing,revision:1},'PUT')).status,409);
+ assert.deepEqual((await fresh()).defaultSites,['FullPorner']);
+ assert.equal((await sourceJob('https://fullporner.com/watch/example')).revision,2);
+ await assert.rejects(()=>sourceJob('https://jav.guru/31/sample/'),/mapping_required/);
+ assert.equal((await applyMetadataMapping(env,{...job,source_url:'https://fullporner.com/watch/example'},data)).patch.title,'Specific');
  const retained=(await call('/metadata-mappings',value)).data.profile;
  await db.prepare("INSERT INTO sessions(hash,expires_at) VALUES('reset-session',?)").bind(now()+3600).run();
  await db.prepare("INSERT INTO flow_operator(id,username,password_hash,salt) VALUES(1,'fixture','reset-password','salt')").run();

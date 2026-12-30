@@ -14,9 +14,9 @@ import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import { appendEvent, createJob, jobInput, requireClaim,updateReferenceCode } from './jobs';
 import {normalizeReferenceCode} from '../lib/reference-code';
-import { destination } from './connections';
+import { DashboardAuthorizationError, destination, panelAuthorization, workerPanelEnabled } from './connections';
 import { boundedJson, digest, now, random, externalJson } from './security';
-import type { ContextEnv } from './types';
+import type { ContextEnv, Env } from './types';
 import {indexMetadata} from './metadata-library';
 import {applyMetadataMapping,assertMetadataMappingSnapshot} from './metadata-mappings';
 import {automaticFields,editorialPatch,metadataCandidate as candidate,metadataProvenance as provenance,verifiedCandidate,preserveVerifiedEnglish,mergeAutomaticMetadata,englishSupplement} from './metadata-auto-policy';
@@ -86,20 +86,42 @@ metadataRoutes.post('/jobs/:id/metadata/approve',async c=>{
   await appendEvent(c.env,job.id,'metadata_approved',{fields:Object.keys(input.patch),candidateId:input.candidateId},crypto.randomUUID());
   await indexMetadata(c.env,job.id).catch(()=>console.warn('Metadata library indexing deferred'));return c.json({ok:true});
 });
+// A scheduled lookup can outlive its user's browser session. Check the current
+// grant before handing data to a worker and again before applying its result.
+// Release only the exact lease we checked. A temporary outage must not consume
+// a retry, change a watcher's baseline or overwrite a newer worker's claim.
+async function auxiliaryAccess(env:Env,kind:'metadata'|'scan',panelId:string,id:string,hash:string){
+  try{
+    await panelAuthorization(env,panelId,kind==='metadata'?'lookup':'scan');
+    return true;
+  }catch(error){
+    if(!(error instanceof DashboardAuthorizationError))console.warn('Background work deferred while checking Dashboard access.');
+    if(kind==='metadata'){
+      await env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN provider_scope IS NULL THEN 'queued' ELSE 'scoped_queued' END,
+        attempts=greatest(0,attempts-1),next_retry_at=?,claim_hash=NULL,account_id=NULL,lease_until=NULL,run_id=NULL
+        WHERE id=? AND claim_hash=? AND status IN ('running','scoped_running')`).bind(now()+30,id,hash).run();
+    }else{
+      await env.DB.prepare(`UPDATE watchers SET scan_token=NULL,scan_account=NULL,scan_until=NULL,scan_run_id=NULL,next_scan=?
+        WHERE id=? AND scan_token=? AND enabled=1`).bind(now()+30,id,hash).run();
+    }
+    return false;
+  }
+}
 export const workerTasks=new Hono<ContextEnv>();
 workerTasks.post('/metadata/claim',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
   const token=random();
   const task=await c.env.DB.prepare(`UPDATE metadata_tasks SET status=CASE WHEN provider_scope IS NULL THEN 'running' ELSE 'scoped_running' END,claim_hash=?,account_id=?,lease_until=?,attempts=attempts+1,run_id=?
-    WHERE id=(SELECT t.id FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE j.panel_deleted_at=0 AND t.attempts<${metadataRetryLimit} AND t.next_retry_at<=? AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested'))
+    WHERE id=(SELECT t.id FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE j.panel_deleted_at=0 AND ${workerPanelEnabled('lookup')} AND t.attempts<${metadataRetryLimit} AND t.next_retry_at<=? AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested'))
       AND ((t.provider_scope IS DISTINCT FROM 'avdanyu' AND t.provider_scope IS DISTINCT FROM 'release-cohort') OR (t.require_review=0 AND j.status='completed' AND j.metadata_status IN ('synced','partial') AND j.metadata_version=j.metadata_synced_version AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed') AND j.metadata::jsonb->>'automatic'='true' AND EXISTS(SELECT 1 FROM metadata_preferences WHERE id=1 AND auto_fetch_new=1)))
       AND ${supportsSourceMetadata(c.req.header(metadataScopeHeader))?'true':`NOT (${sourceMetadataUrlSql})`}
       AND ${sourceMetadataCompatibleSql(c.req.header(sourceProtocolHeader))}
       AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))} ORDER BY t.created_at LIMIT 1 FOR UPDATE OF t SKIP LOCKED) RETURNING *`)
     .bind(await digest(token),c.get('account'),now()+240,c.get('workerRun'),now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now())).first<{id:string;job_id:string;provider_scope:string|null;cohort_snapshot:string|null}>();
   if(!task)return c.json({task:null});
-  const job=await c.env.DB.prepare('SELECT id,metadata_mapping_snapshot,reference_code,title,source_url,metadata_version,metadata,avdanyu_lookup_hash,cohort_lookup_hash,asset_id,upload_id,media_id,generation FROM jobs WHERE id=?').bind(task.job_id).first<{id:string;metadata_mapping_snapshot:unknown;reference_code:string;title:string;source_url:string;metadata_version:number;metadata:string;avdanyu_lookup_hash:string|null;cohort_lookup_hash:string|null;asset_id:string;upload_id:string;media_id:string|null;generation:number}>();
-  const selectedMapping=job!.metadata_mapping_snapshot?metadataMappingSnapshotInput.parse(job!.metadata_mapping_snapshot):null;
+  const job=await c.env.DB.prepare('SELECT id,panel_id,metadata_mapping_snapshot,reference_code,title,source_url,metadata_version,metadata,avdanyu_lookup_hash,cohort_lookup_hash,asset_id,upload_id,media_id,generation FROM jobs WHERE id=?').bind(task.job_id).first<{id:string;panel_id:string;metadata_mapping_snapshot:unknown;reference_code:string;title:string;source_url:string;metadata_version:number;metadata:string;avdanyu_lookup_hash:string|null;cohort_lookup_hash:string|null;asset_id:string;upload_id:string;media_id:string|null;generation:number}>();
+  if(!job||!await auxiliaryAccess(c.env,'metadata',job.panel_id,task.id,await digest(token)))return c.json({task:null});
+  const selectedMapping=job.metadata_mapping_snapshot?metadataMappingSnapshotInput.parse(job.metadata_mapping_snapshot):null;
   const contentIdentity=metadataContentIdentity(job!.metadata,job!.reference_code);
   if(task.provider_scope==='avdanyu'&&(!contentIdentity||await metadataContentIdentityHash(contentIdentity)!==job!.avdanyu_lookup_hash)||task.provider_scope==='release-cohort'&&!await currentCohortSnapshot(job!,task.cohort_snapshot)){
     await c.env.DB.batch([
@@ -122,8 +144,10 @@ workerTasks.post('/metadata/:id/reference',async c=>{
   const input=z.object({claimToken:z.string().length(43),sourceUrl:z.string().url().max(2048),referenceCode:z.string().regex(catalogCode),expectedReferenceCode:z.string().max(255),expectedVersion:z.number().int().nonnegative(),evidence:z.array(z.string().min(1).max(120)).min(1).max(20)}).strict().parse(await boundedJson(c.req.raw));
   const route=sourceReferenceCode(input.sourceUrl);
   if((route||input.evidence.includes('source-route.missav'))&&route!==input.referenceCode)throw new HTTPException(409,{message:'Release conflicts with the source address.'});
-  const task=await c.env.DB.prepare("SELECT j.id,j.reference_code,j.metadata_version,j.source_url FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND t.provider_scope IS NULL AND t.status='running' AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?").bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{id:string;reference_code:string;metadata_version:number;source_url:string}>();
+  const task=await c.env.DB.prepare("SELECT j.id,j.panel_id,j.reference_code,j.metadata_version,j.source_url FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND t.provider_scope IS NULL AND t.status='running' AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?").bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{id:string;panel_id:string;reference_code:string;metadata_version:number;source_url:string}>();
   if(!task||task.source_url!==input.sourceUrl||task.reference_code!==input.expectedReferenceCode||task.metadata_version!==input.expectedVersion)throw new HTTPException(409,{message:'The source identifier claim changed.'});
+  if(!await auxiliaryAccess(c.env,'metadata',task.panel_id,c.req.param('id'),await digest(input.claimToken)))
+    throw new HTTPException(409,{message:'The metadata destination is unavailable.'});
   if(normalized(task.reference_code)===input.referenceCode)return c.json({referenceCode:task.reference_code,changed:false});
   if(task.metadata_version!==0)throw new HTTPException(409,{message:'The source identifier differs from reviewed metadata. Review the code before applying.'});
   const metadata=JSON.stringify({requestId:crypto.randomUUID(),referenceOnly:true,projectData:{sourceReference:{referenceCode:input.referenceCode,sourceUrl:input.sourceUrl,evidence:input.evidence}}});
@@ -136,9 +160,11 @@ workerTasks.post('/metadata/:id/reference',async c=>{
 });
 workerTasks.post('/metadata/:id/result',async c=>{
   const input=z.object({claimToken:z.string().length(43),candidates:z.array(candidate).max(10),errors:z.array(z.object({provider:z.string().max(100),error:z.string().max(200)})).max(16).default([])}).parse(await boundedJson(c.req.raw,1_000_000));
-  const task=await c.env.DB.prepare(`SELECT t.job_id,t.attempts,t.require_review,t.provider_scope,t.cohort_snapshot,t.created_at,j.metadata_mapping_snapshot,j.source_url,j.reference_code,j.metadata,j.metadata_version,j.avdanyu_lookup_hash,j.cohort_lookup_hash,j.asset_id,j.upload_id,j.media_id,j.generation FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND ${metadataRunningSql(c.req.header(metadataScopeHeader))} AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?`)
-    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;metadata_mapping_snapshot:unknown;reference_code:string;attempts:number;source_url:string;metadata:string;metadata_version:number;require_review:number;provider_scope:string|null;avdanyu_lookup_hash:string|null;cohort_lookup_hash:string|null;cohort_snapshot:string|null;created_at:number;asset_id:string;upload_id:string;media_id:string|null;generation:number}>();
+  const task=await c.env.DB.prepare(`SELECT t.job_id,j.panel_id,t.attempts,t.require_review,t.provider_scope,t.cohort_snapshot,t.created_at,j.metadata_mapping_snapshot,j.source_url,j.reference_code,j.metadata,j.metadata_version,j.avdanyu_lookup_hash,j.cohort_lookup_hash,j.asset_id,j.upload_id,j.media_id,j.generation FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id WHERE t.id=? AND ${metadataRunningSql(c.req.header(metadataScopeHeader))} AND t.account_id=? AND t.claim_hash=? AND t.lease_until>?`)
+    .bind(c.req.param('id'),c.get('account'),await digest(input.claimToken),now()).first<{job_id:string;panel_id:string;metadata_mapping_snapshot:unknown;reference_code:string;attempts:number;source_url:string;metadata:string;metadata_version:number;require_review:number;provider_scope:string|null;avdanyu_lookup_hash:string|null;cohort_lookup_hash:string|null;cohort_snapshot:string|null;created_at:number;asset_id:string;upload_id:string;media_id:string|null;generation:number}>();
   if(!task)throw new HTTPException(409,{message:'The metadata claim expired.'});
+  if(!await auxiliaryAccess(c.env,'metadata',task.panel_id,c.req.param('id'),await digest(input.claimToken)))
+    throw new HTTPException(409,{message:'The metadata destination is unavailable.'});
   // The preference controls initiating lookups. A requested full lookup always
   // merges verified fields, even if automatic first fetch is disabled.
   const explicitFetch=task.provider_scope===null&&task.require_review===1;
@@ -302,10 +328,14 @@ workerTasks.post('/scans/claim',async c=>{
   if(c.req.raw.body)await boundedJson(c.req.raw);
   const token=random();
   const watcher=await c.env.DB.prepare(`WITH claimed AS (UPDATE watchers SET scan_token=?,scan_account=?,scan_until=?,scan_run_id=? WHERE id=(SELECT id FROM watchers
-    WHERE enabled=1 AND ${sourceScanCompatibleSql(c.req.header(sourceProtocolHeader))} AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?) ORDER BY next_scan LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,provider,category,baseline)
+    WHERE enabled=1 AND ${workerPanelEnabled('scan')} AND ${sourceScanCompatibleSql(c.req.header(sourceProtocolHeader))} AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?) ORDER BY next_scan LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,panel_id,provider,category,baseline)
     SELECT claimed.*,ARRAY(SELECT source_url FROM discoveries WHERE watcher_id=claimed.id ORDER BY first_seen DESC,source_url LIMIT 200) AS "knownUrls" FROM claimed`)
-    .bind(await digest(token),c.get('account'),now()+120,c.get('workerRun'),now(),now()).first();
-  return c.json({scan:watcher?{...watcher,claimToken:token}:null});
+    .bind(await digest(token),c.get('account'),now()+120,c.get('workerRun'),now(),now())
+    .first<{id:string;panel_id:string;provider:string;category:string;baseline:number;knownUrls:string[]}>();
+  if(!watcher)return c.json({scan:null});
+  const {panel_id,...scan}=watcher;
+  if(!await auxiliaryAccess(c.env,'scan',panel_id,scan.id,await digest(token)))return c.json({scan:null});
+  return c.json({scan:{...scan,claimToken:token}});
 });
 const scanItem=z.object({url:z.string().url().max(2048),title:z.string().min(1).max(200),referenceCode:z.string().max(255).default(''),publishedAt:z.number().int().nonnegative().nullable()});
 workerTasks.post('/scans/:id/result',async c=>{
@@ -318,6 +348,8 @@ workerTasks.post('/scans/:id/result',async c=>{
     WHERE w.id=? AND w.enabled=1 AND w.scan_account=? AND w.scan_token=? AND w.scan_until>?`)
     .bind(c.req.param('id'),c.get('account'),scanHash,now()).first<{id:string;panel_id:string;baseline:number;interval_minutes:number;quality:string;provider:string;category:string;arrivals:boolean|null;first_page_urls:string[]|null}>();
   if(!watcher)throw new HTTPException(409,{message:'The watcher stopped or its scan claim expired.'});
+  if(!await auxiliaryAccess(c.env,'scan',watcher.panel_id,watcher.id,scanHash))
+    throw new HTTPException(409,{message:'The watcher destination is unavailable.'});
   const custom=sourceCatalog.find(site=>site.id===watcher.provider)?.type==='other';
   const arrivals=watcher.arrivals===true&&custom&&['HQPorner','JOSPorn','JoysPorn','RexPorn','FullPorn'].includes(watcher.provider)&&
     (watcher.category==='feed:latest'||watcher.category.startsWith('category:'));

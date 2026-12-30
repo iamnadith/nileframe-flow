@@ -7,6 +7,10 @@ import {mappingCoversSite} from '../lib/metadata-platforms';
 import {boundedJson,now} from './security';
 import {metadataMappingSnapshot} from './metadata-mappings';
 import type {ContextEnv,Env} from './types';
+import {panelScope} from './member-routes';
+
+// Keep worker leases and private runner identities out of member responses.
+export const memberWatcherFields='id,name,provider,category,panel_id,enabled,baseline,interval_minutes,created_at,last_scan,next_scan,scan_error,metadata_mapping_id,quality';
 
 export const watcherConfigurationInput=z.object({
   name:z.string().trim().min(1).max(100),panelId:z.string().min(1).max(200),
@@ -69,12 +73,17 @@ export async function watcherMutation<T>(work:()=>Promise<T>):Promise<T>{
 }
 export const watcherConfigurationRoutes=new Hono<ContextEnv>();
 watcherConfigurationRoutes.get('/watcher-configurations',async c=>{
+  const configScope=panelScope(c,"c.settings->>'panelId'"),watcherScope=panelScope(c,'w.panel_id');
+  // A configuration can retain inactive targets from a previous destination.
+  // Filter those independently from the currently selected panel.
   const [configurations,legacy]=await c.env.DB.batch([
     c.env.DB.prepare(`SELECT c.*,coalesce((SELECT jsonb_agg(jsonb_build_object('watcherId',w.id,'provider',w.provider,'category',w.category,
       'active',t.active,'baseline',w.baseline,'arrivalBaseline',t.first_page_urls IS NOT NULL,'enabled',w.enabled,'lastScan',w.last_scan,'nextScan',w.next_scan,'scanError',w.scan_error)
       ORDER BY w.provider,w.category) FROM watcher_configuration_targets t JOIN watchers w ON w.id=t.watcher_id
-      WHERE t.configuration_id=c.id),'[]'::jsonb) AS targets FROM watcher_configurations c ORDER BY c.updated_at DESC,c.id`),
-    c.env.DB.prepare('SELECT w.* FROM watchers w WHERE NOT EXISTS(SELECT 1 FROM watcher_configuration_targets t WHERE t.watcher_id=w.id) ORDER BY w.created_at DESC,w.id'),
+      WHERE t.configuration_id=c.id ${watcherScope.sql}),'[]'::jsonb) AS targets FROM watcher_configurations c WHERE true ${configScope.sql} ORDER BY c.updated_at DESC,c.id`).bind(...watcherScope.values,...configScope.values),
+    c.env.DB.prepare(`SELECT ${c.get('member')?memberWatcherFields:'w.*'} FROM watchers w
+      WHERE NOT EXISTS(SELECT 1 FROM watcher_configuration_targets t WHERE t.watcher_id=w.id)${watcherScope.sql}
+      ORDER BY w.created_at DESC,w.id`).bind(...watcherScope.values),
   ]);
   return c.json({configurations:configurations.results,legacy:legacy.results});
 });

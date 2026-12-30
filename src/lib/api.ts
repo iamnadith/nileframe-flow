@@ -34,8 +34,13 @@ export async function api<T=Record<string,unknown>>(path:string,data?:unknown,me
     throw new ApiError((error as Error).name==='TimeoutError'?'Flow timed out on '+path.split('?')[0]+'.':'Network connection interrupted while requesting '+path.split('?')[0]+'.',0);
   }
   if(response.status===401&&response.headers.get('X-Flow-Session')==='expired')window.dispatchEvent(new Event('flow-session-expired'));
+  if(response.status===403&&path!=='/auth/status'&&path!=='/auth/options')window.dispatchEvent(new Event('flow-access-changed'));
   const output=await response.json().catch(()=>null);
-  if(!output||!response.ok)throw new ApiError(typeof output?.error==='string'?output.error:'Unexpected response from '+path.split('?')[0]+' (HTTP '+response.status+').',response.status);
+  if(!output||!response.ok){
+    const field=path.startsWith('/metadata-mappings')&&Array.isArray(output?.fields)?output.fields[0]:undefined;
+    if(typeof field?.message==='string')throw new ApiError(field.message,response.status);
+    throw new ApiError(typeof output?.error==='string'?output.error:'Unexpected response from '+path.split('?')[0]+' (HTTP '+response.status+').',response.status);
+  }
   return output;
 }
 type PollSnapshot={revision?:string;unchanged?:boolean;jobs?:unknown[]|null};

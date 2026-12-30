@@ -2,7 +2,7 @@ import {jobMetadataMapping} from './metadata-job-mapping';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import type { Env, Job } from './types';
-import { destination } from './connections';
+import { DashboardAuthorizationError, destination, panelAuthorization, workerPanelEnabled } from './connections';
 import { digest, now, random, externalJson } from './security';
 import {referenceCode,normalizeReferenceCode} from '../lib/reference-code';
 import {queueInitialMetadata} from './metadata-preferences';
@@ -98,10 +98,10 @@ export async function updateReferenceCode(env:Env,id:string,code:string,version:
   await appendEvent(env,id,'reference_code_updated',{referenceCode:code},crypto.randomUUID());
   return changed.results[0] as unknown as Job;
 }
-export function publicJob<T extends object>(job:T) {
-  const {claim_hash:_claim,cohort_repair_audit:_audit,cohort_lookup_hash:_cohort,cohort_checked_at:_checked,...safe}=job as T&{
-    claim_hash?:unknown;cohort_repair_audit?:unknown;cohort_lookup_hash?:unknown;cohort_checked_at?:unknown;
-  };
+const internalJobFields=['claim_hash','cohort_repair_audit','cohort_lookup_hash','cohort_checked_at'] as const;
+export function publicJob<T extends object>(job:T):Omit<T,typeof internalJobFields[number]> {
+  const safe={...job};
+  for(const key of internalJobFields)Reflect.deleteProperty(safe,key);
   return safe;
 }
 export async function appendEvent(env: Env, jobId: string, kind: string, data: unknown, dedupe: string) {
@@ -109,8 +109,14 @@ export async function appendEvent(env: Env, jobId: string, kind: string, data: u
     .bind(jobId,kind,JSON.stringify(data),dedupe,now()).run();
 }
 // Registered media processing is observed by Flow, not by idle Actions runs.
-export const workerTransferDue="panel_deleted_at=0 AND (media_id IS NULL OR stage NOT IN ('registered','processing','completed') OR (metadata_mapping_snapshot IS NOT NULL AND metadata_status<>'mapping_required' AND metadata_version>0 AND metadata_version<>metadata_synced_version AND NOT EXISTS(SELECT 1 FROM metadata_tasks review WHERE review.job_id=jobs.id AND review.require_review=1)))";
+export const workerTransferDue=`panel_deleted_at=0 AND ${workerPanelEnabled('transfer')} AND (media_id IS NULL OR stage NOT IN ('registered','processing','completed') OR (metadata_mapping_snapshot IS NOT NULL AND metadata_status<>'mapping_required' AND metadata_version>0 AND metadata_version<>metadata_synced_version AND NOT EXISTS(SELECT 1 FROM metadata_tasks review WHERE review.job_id=jobs.id AND review.require_review=1)))`;
 export async function claimJob(env: Env, account: string, worker: string,sourceProtocol?:string) {
+  // Let a healthy destination proceed when the first grant is no longer valid.
+  const result=await reserveJob(env,account,worker,sourceProtocol);
+  if(result!==undefined)return result;
+  return await reserveJob(env,account,worker,sourceProtocol)??null;
+}
+async function reserveJob(env: Env,account:string,worker:string,sourceProtocol?:string){
   const claim=random(), hash=await digest(claim);
   // Serialize claim admission across worker hosts. Registered follow-up jobs
   // do not occupy one of the four media transfer slots.
@@ -127,6 +133,20 @@ export async function claimJob(env: Env, account: string, worker: string,sourceP
     ORDER BY priority DESC,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now(),now())]);
   const job=claimed.results[0] as unknown as Job|undefined;
   if(!job) return null;
+  // Validate outside the admission lock and before handing out source details.
+  // A transient outage should neither exhaust retries nor disconnect an account.
+  try{
+    await panelAuthorization(env,job.panel_id);
+  }catch(error){
+    const denied=error instanceof DashboardAuthorizationError;
+    await env.DB.prepare(`UPDATE jobs SET status=?,error=?,available_at=?,updated_at=?,
+      attempts=greatest(0,attempts-1),claim_hash=NULL,lease_until=NULL,worker_id=NULL,account_id=NULL
+      WHERE id=? AND generation=? AND claim_hash=? AND status='running'`)
+      .bind(denied?'blocked':'queued',denied?'dashboard_authorization_required':null,
+        now()+(denied?0:30),now(),job.id,job.generation,hash).run();
+    if(!denied)console.warn('Transfer deferred while checking Dashboard access.');
+    return undefined;
+  }
   await appendEvent(env,job.id,'claimed',{generation:job.generation,worker},`claim:${job.id}:${job.generation}`);
   return {...publicJob(job),claimToken:claim};
 }

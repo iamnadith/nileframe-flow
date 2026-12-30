@@ -5,10 +5,11 @@ import type {Env} from './types';
 // advance media identity, re-upload a file, or take an active worker's claim.
 export async function blockUnavailableConnections(env:Env){
   return env.DB.prepare(`UPDATE jobs j SET status='blocked',error='dashboard_authorization_required',updated_at=?
-    WHERE j.status IN ('queued','failed') AND (j.error IS NULL OR j.error IN ('request_failed','dashboard_authorization_required'))
+    WHERE (j.status IN ('queued','failed') OR (j.status='running' AND j.lease_until<?))
+      AND (j.error IS NULL OR j.error IN ('request_failed','dashboard_authorization_required'))
     AND EXISTS(SELECT 1 FROM panels p JOIN connections c ON c.id=p.connection_id
-      WHERE p.id=j.panel_id AND c.status='reauthorize')`)
-    .bind(now()).run();
+      WHERE p.id=j.panel_id AND (c.status<>'connected' OR p.enabled=0))`)
+    .bind(now(),now()).run();
 }
 
 export async function resumeConnectionJobs(env:Env,connectionId:string){

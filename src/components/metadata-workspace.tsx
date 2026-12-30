@@ -2,6 +2,7 @@
 import {useMemo,useState} from 'react';
 import {RefreshCw} from 'lucide-react';
 import {toast} from 'sonner';
+import {useMember} from './sign-in';
 import {api,type Job,useResource} from '@/lib/api';
 import {MetadataReview} from './metadata-review';
 import {Button} from './ui/button';
@@ -19,7 +20,8 @@ export function MetadataWorkspace({jobs:initialJobs,onTrace,onChange:notify}:{jo
  const jobs=(media.data?.jobs??initialJobs).filter(job=>!!job.media_id&&['registered','processing','completed'].includes(job.stage));
  const onChange=()=>{media.refresh();notify();};
  const [query,setQuery]=useState(''),[filter,setFilter]=useState('all'),[selected,setSelected]=useState<string[]>([]),[busy,setBusy]=useState(false);
- const preferences=useResource<{autoFetchNew:boolean}>('/metadata/preferences',true,30000);
+ const member=useMember();
+ const preferences=useResource<{autoFetchNew:boolean}>('/metadata/preferences',!member,30000);
  const [settingBusy,setSettingBusy]=useState(false);
  const rows=useMemo(()=>jobs.filter(job=>(filter==='all'||metadataState(job)===filter||filter==='missing_title'&&!job.metadata_title||filter==='missing_code'&&!job.reference_code)&&[job.reference_code,job.metadata_title,job.title,job.asset_id,job.media_id].join(' ').toLowerCase().includes(query.toLowerCase())),[jobs,query,filter]);
  const eligible=rows.filter(job=>!!job.reference_code||/^https?:\/\//.test(job.source_url)),selectedJobs=jobs.filter(job=>selected.includes(job.id)&&(!!job.reference_code||/^https?:\/\//.test(job.source_url)));
@@ -40,6 +42,6 @@ export function MetadataWorkspace({jobs:initialJobs,onTrace,onChange:notify}:{jo
   <div className="flex flex-col divide-y rounded-md border lg:hidden">{rows.map(job=><article key={job.id} className="flex min-w-0 flex-col gap-2 p-3"><div className="flex items-center gap-2"><Checkbox aria-label={'Select '+(job.reference_code||job.title)} disabled={(!job.reference_code&&!/^https?:\/\//.test(job.source_url))||busy} checked={selected.includes(job.id)} onCheckedChange={value=>toggle(job.id,value===true)}/><code className="text-xs">{job.reference_code||'Code needed'}</code><Badge variant="outline" className="ml-auto">{state(job)}</Badge></div><button className="text-left text-sm font-medium" onClick={()=>onTrace(job.id)}>{job.metadata_title||job.title}</button><div className="flex justify-end"><MetadataReview job={job} onChange={onChange}/></div></article>)}</div>
   {!rows.length&&<p className="py-8 text-center text-sm text-muted-foreground">{jobs.length?'No media match these filters.':'Registered videos from connected panels will appear here.'}</p>}
   <p className="text-xs text-muted-foreground">Metadata sync preserves manual edits. Fields unavailable from verified sources stay explicitly missing for optional review.</p>
-  <Field orientation="horizontal" className="rounded-md border p-3"><Checkbox id="metadata-auto-new" checked={preferences.data?.autoFetchNew??true} disabled={!preferences.data||settingBusy} onCheckedChange={async value=>{setSettingBusy(true);try{await api('/metadata/preferences',{autoFetchNew:value===true},'PUT');preferences.refresh();onChange();}catch(error){toast.error(error instanceof Error?error.message:'Could not save metadata preference.');}finally{setSettingBusy(false);}}}/><div><FieldLabel htmlFor="metadata-auto-new">Fetch metadata once for new media</FieldLabel><p className="text-xs text-muted-foreground">Use Fetch selected for later updates. Verified results and saved edits sync automatically, even with this setting off.</p></div></Field>
+  {!member&&<Field orientation="horizontal" className="rounded-md border p-3"><Checkbox id="metadata-auto-new" checked={preferences.data?.autoFetchNew??true} disabled={!preferences.data||settingBusy} onCheckedChange={async value=>{setSettingBusy(true);try{await api('/metadata/preferences',{autoFetchNew:value===true},'PUT');preferences.refresh();onChange();}catch(error){toast.error(error instanceof Error?error.message:'Could not save metadata preference.');}finally{setSettingBusy(false);}}}/><div><FieldLabel htmlFor="metadata-auto-new">Fetch metadata once for new media</FieldLabel><p className="text-xs text-muted-foreground">Use Fetch selected for later updates. Verified results and saved edits sync automatically, even with this setting off.</p></div></Field>}
  </section>;
 }

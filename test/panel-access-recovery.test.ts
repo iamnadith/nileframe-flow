@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
 import {connect,database} from '../src/server/database';
 import {getSettings,saveSettings} from '../src/server/connections';
+import {authorizePanel} from '../src/server/uploads';
 import {reconcilePanelAccess} from '../src/server/panel-access-recovery';
 import {wakeWorkerPool} from '../src/server/worker-wakeup';
 import {now,seal} from '../src/server/security';
@@ -43,6 +44,28 @@ test('saved consent recovery keeps exact assets and serializes live checks',asyn
    assert.equal(await reconcilePanelAccess(env),1);const after=await read(pending);assert.equal(after?.status,'queued');assert.equal(after?.error,null);
    for(const field of ['asset_id','upload_id','media_id','stage','metadata','metadata_version','bytes','uploaded_bytes','total_bytes','generation'])assert.deepEqual(after?.[field],before?.[field],field);
    assert.equal((await read(unrelated))?.error,'source_unavailable');assert.equal((await read(paused))?.status,'paused');
+  }finally{globalThis.fetch=original;}
+ });
+ await t.test('access diagnostics distinguish connector, installation and storage failures without reflecting remote messages',async()=>{
+  const original=globalThis.fetch;
+  try{
+   for(const [status,code,expected] of [
+    [404,'integration_unavailable',/active Dashboard connection/],
+    [404,'unknown',/endpoint/],
+    [409,'storage_unavailable',/storage destination/],
+    [409,'destination_mismatch',/different panel/],
+    [403,'access_revoked',/Access denied/],
+    [503,'request_failed',/could not verify/],
+    [428,'panel_approval_required',/valid approval/],
+    [200,'unexpected',/valid approval/],
+   ] as const){
+    globalThis.fetch=async()=>Response.json({code,error:'sensitive',authorized:'true',installationId:installation,approvalUrl:'bad url'},{status});
+    await assert.rejects(()=>authorizePanel(env,'panel'),(error:Error)=>expected.test(error.message)&&!error.message.includes('sensitive'));
+   }
+   globalThis.fetch=async()=>new Response('<html>sensitive</html>',{status:404});
+   await assert.rejects(()=>authorizePanel(env,'panel'),/endpoint/);
+   globalThis.fetch=async()=>{throw new Error('sensitive');};
+   await assert.rejects(()=>authorizePanel(env,'panel'),/could not be reached/);
   }finally{globalThis.fetch=original;}
  });
  await t.test('pending consent, outages and mismatched installations never grant or resume access',async()=>{

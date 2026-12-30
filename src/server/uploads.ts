@@ -13,9 +13,15 @@ export const uploadRoutes=new Hono<ContextEnv>();
 export async function authorizePanel(env:Env,id:string){
   const panel=await destination(env,id);
   const response=await fetch(panel.url+'/api/v1/integrations/session',{headers:{authorization:'Bearer '+panel.token,
-    'X-Nileframe-Installation':panel.installationId},signal:AbortSignal.timeout(15000),redirect:'manual'});
-  const result=await response.json() as {authorized?:boolean;approvalUrl?:string;installationId?:string};
-  if(response.ok&&result.authorized&&result.installationId===panel.installationId){
+    'X-Nileframe-Installation':panel.installationId},signal:AbortSignal.timeout(15000),redirect:'manual'}).catch(()=>{
+    throw new HTTPException(502,{message:'Media Panel could not be reached. Check its address and try again.'});
+  });
+  // Only surface known connector errors. Never forward remote HTML, credentials
+  // or database errors into the Flow UI.
+  const result=await response.json().catch(()=>null) as {
+    authorized?:boolean;approvalUrl?:string;installationId?:string;code?:string;
+  }|null;
+  if(response.ok&&result?.authorized===true&&result.installationId===panel.installationId){
     // Consent belongs to Media Panel. Only its verified session can resume these
     // jobs, keeping their asset, upload, registration and metadata identities.
     const recovered=await env.DB.prepare(`WITH recovered AS (
@@ -27,12 +33,18 @@ export async function authorizePanel(env:Env,id:string){
       .bind(now(),now(),id,'panel-access:'+crypto.randomUUID()+':',now()).all();
     return {authorized:true as const,recoveredJobs:recovered.results.length};
   }
-  if(response.status===428&&result.approvalUrl){
+  if(response.status===428&&typeof result?.approvalUrl==='string'&&URL.canParse(result.approvalUrl)){
     const url=new URL(result.approvalUrl);
     if(url.origin===panel.url&&url.pathname==='/integrations/approve'&&!url.username&&!url.password)
       return {authorized:false as const,approvalUrl:url.href};
   }
-  throw new HTTPException(409,{message:'Check panel permissions and sync your connection.'});
+  if(response.status>=500)throw new HTTPException(502,{message:'Media Panel could not verify access. Try again when the panel and Dashboard are available.'});
+  if(result?.code==='integration_unavailable')throw new HTTPException(409,{message:'Media Panel has no active Dashboard connection. Check the panel URL and resume sync in Nileframe Access.'});
+  if(result?.code==='storage_unavailable')throw new HTTPException(409,{message:'Media Panel needs an upload storage destination. Check the panel’s storage settings.'});
+  if(result?.code==='destination_mismatch'||result?.authorized===true)throw new HTTPException(409,{message:'This address belongs to a different panel installation. Check its Dashboard connection and sync panels.'});
+  if(response.status===404)throw new HTTPException(409,{message:'This panel address has no application access endpoint. Check the Media Panel version and URL.'});
+  if(response.status===401||response.status===403)throw new HTTPException(409,{message:'Access denied. Check your Dashboard permissions and the application settings in Media Panel.'});
+  throw new HTTPException(409,{message:'Media Panel did not return a valid approval. Check the panel URL and sync your connection.'});
 }
 type FileJob=Job & {upload_input:string};
 const fileInput=jobInput.omit({sourceUrl:true,quality:true}).extend({

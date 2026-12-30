@@ -80,6 +80,7 @@ test('Dashboard rotating grants preserve authorization boundaries through failur
   };
   const callback=(target:URL)=>call('callback?'+new URLSearchParams({iss:hub,state:target.searchParams.get('state')!,code:'c'.repeat(43)}));
   let client=previous.clientId,scope=elevated,redemptions=0,identityReads=0;
+  const revoked:string[]=[];
   globalThis.fetch=async(input,init)=>{
    const url=String(input);
    if(url===hub+'/.well-known/oauth-authorization-server')return Response.json({issuer:hub,token_endpoint:hub+'/api/v1/oauth/token'});
@@ -88,7 +89,11 @@ test('Dashboard rotating grants preserve authorization boundaries through failur
     const form=new URLSearchParams(String(init?.body));
     assert.equal(form.get('code_verifier')?.length,43);
     assert.equal(form.has('client_secret'),url.endsWith('/token'));
-    return Response.json({clientId:client,clientSecret:'r'.repeat(43),dashboardUrl:hub,scope,access_token:'access',refresh_token:'refresh',expires_in:900});
+    return Response.json({clientId:client,clientSecret:'r'.repeat(43),dashboardUrl:hub,scope,access_token:'access-'+redemptions,refresh_token:'refresh-'+redemptions,expires_in:900});
+   }
+   if(url===hub+'/api/v1/oauth/revoke'){
+    revoked.push(new URLSearchParams(String(init?.body)).get('token')??'');
+    return new Response(null,{status:200});
    }
    if(url===hub+'/api/v1/me'){identityReads++;return Response.json({sub:'connected-user',name:'Account'});}
    if(url===hub+'/api/v1/panels')return Response.json({panels:[]});
@@ -120,6 +125,7 @@ test('Dashboard rotating grants preserve authorization boundaries through failur
   const reconnect=await begin();
   assert.equal(reconnect.searchParams.get('scope'),baseline);
   assert.equal((await callback(reconnect)).status,302);
+  assert.deepEqual(revoked,['refresh-3'],'replacing an operator grant must retire only the previous authorization');
   const stale=await begin('?permission=media-delete');
   await saveSettings(env,{...previous,clientId:'nf_client_'+'f'.repeat(32)});
   assert.equal((await callback(stale)).status,400);

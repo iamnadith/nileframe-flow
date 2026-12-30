@@ -74,7 +74,27 @@ export function metadataPlatformForUrl(value:string):MetadataPlatform{
 }
 export function metadataPlatformForSite(site:string):MetadataPlatform{return metadataPlatformIds.includes(site as MetadataPlatform)?site as MetadataPlatform:'jav';}
 export function mappingCoversSite(mapping:{platforms?:readonly string[];system:string},site:string){
+  if(site==='local')site='JableTV';
   if(!metadataPlatformIds.includes(site as MetadataPlatform)&&!['JableTV','MissAV','SupJav'].includes(site))return !mapping.platforms&&mapping.system==='by-source';
   const platform=metadataPlatformForSite(site);
   return mapping.platforms?mapping.platforms.includes(platform):mapping.system==='by-source'||mapping.system===(platform==='jav'?'jav':'source');
+}
+
+export type MappingRule={source:string;target:string;platform?:MetadataPlatform|'common'};
+
+/** A site replaces only the shared rule for the same destination. Keep previews
+ * and the actual job patch in sync, including unscoped legacy snapshots. */
+export function effectiveMapping<T extends MappingRule>(rules:readonly T[],platform:MetadataPlatform){
+  const overridden=new Set(rules.filter(rule=>rule.platform===platform).map(rule=>rule.target));
+  return rules.filter(rule=>!rule.platform||rule.platform===platform||rule.platform==='common'&&!overridden.has(rule.target));
+}
+
+/** Keep partial intersections visible under each website that supplies them. */
+export function mappingSections(platforms:readonly MetadataPlatform[],providers:readonly string[]=[]){
+  const shared=commonMetadataFields(platforms,providers);
+  const sharedIds=new Set(shared.map(field=>field.id));
+  return {shared,sites:platforms.map(platform=>{
+    const fields=fieldsForMetadataPlatform(platform,providers);
+    return {platform,extra:fields.filter(field=>!sharedIds.has(field.id)),shared:fields.filter(field=>sharedIds.has(field.id))};
+  })};
 }

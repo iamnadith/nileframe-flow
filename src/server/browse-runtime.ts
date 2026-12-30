@@ -48,21 +48,29 @@ export async function browseRunnerState(env:Env){
         state==='queued'?'Browsing requested; waiting for a dispatch.':state==='starting'?'Waiting for GitHub runner capacity and startup.':state==='running'?'Browsing runner ready.':'Start a runner, or browse a page to start one automatically.')};
 }
 export const browseRuntimeRoutes=new Hono<ContextEnv>();
+function memberRunner({state,idleSeconds,idleUntil,canStart}:Awaited<ReturnType<typeof browseRunnerState>>){
+  const message=state==='verification'?'A workspace administrator must review this site.':
+    state==='running'?'The browsing worker is ready.':
+    state==='blocked'?'Ask your workspace administrator to check worker availability.':
+    state==='offline'?'Start a browsing worker to load new pages.':'Waiting for a browsing worker.';
+  return {state,idleSeconds,idleUntil,canStart,message};
+}
 browseRuntimeRoutes.get('/browse/runner',async c=>{
   const state=await browseRunnerState(c.env);
   if((state.idleUntil??0)>now()&&['starting','stalled','queued'].includes(state.state))
     c.header('X-Flow-Browse-Pending','1');
-  return c.json(state);
+  return c.json(c.get('member')?memberRunner(state):state);
 });
 browseRuntimeRoutes.post('/browse/runner',async c=>{
   const body=c.req.raw.body?await boundedJson(c.req.raw) as {desktop?:boolean}:null;
   const state=await browseRunnerState(c.env);
-  if(['offline','blocked'].includes(state.state)&&!state.canStart)throw new HTTPException(409,{message:state.message});
+  if(['offline','blocked'].includes(state.state)&&!state.canStart)throw new HTTPException(409,{message:c.get('member')?memberRunner(state).message:state.message});
   await browseActivity(c.env);
   if(body?.desktop===true&&!state.verificationId){
     await c.env.DB.prepare("UPDATE browse_runtime SET console_until=?,manual_start_pending=CASE WHEN ? THEN 1 ELSE manual_start_pending END WHERE id=1 AND console_until<=? AND NOT EXISTS(SELECT 1 FROM browser_verifications WHERE provider='Runner' AND state='waiting' AND expires_at>? AND updated_at>?)")
       .bind(now()+300,state.canStart,now(),now(),now()-45).run();
   }else if(state.canStart)await c.env.DB.prepare('UPDATE browse_runtime SET manual_start_pending=1 WHERE id=1').run();
   // The HTTP adapter schedules provisioning/dispatch after this fast response.
-  return c.json(await browseRunnerState(c.env));
+  const next=await browseRunnerState(c.env);
+  return c.json(c.get('member')?memberRunner(next):next);
 });

@@ -3,6 +3,7 @@ import type {Context} from 'hono';
 import {z} from 'zod';
 import type {ContextEnv} from './types';
 import {metadataPublicStatusSql} from './metadata-scope';
+import {panelScope} from './member-routes';
 
 // Keep the queue's grouping identical to lib/transfer-state: registration ends
 // the transfer even when processing or metadata work continues in Media Panel.
@@ -16,8 +17,9 @@ const parameters=z.object({configurationId:z.uuid().optional(),page:z.coerce.num
   search:z.string().trim().max(200).default('')});
 export async function transferList(c:Context<ContextEnv>){
   const input=parameters.parse(c.req.query());
-  const scope='j.panel_deleted_at=0'+(input.configurationId?' AND EXISTS(SELECT 1 FROM transfer_configuration_jobs membership WHERE membership.job_id=j.id AND membership.configuration_id=?)':'');
-  const scopeValues:string[]=input.configurationId?[input.configurationId]:[];
+  const allowed=panelScope(c,'j.panel_id');
+  const scope='j.panel_deleted_at=0'+allowed.sql+(input.configurationId?' AND EXISTS(SELECT 1 FROM transfer_configuration_jobs membership WHERE membership.job_id=j.id AND membership.configuration_id=?)':'');
+  const scopeValues=[...allowed.values,...(input.configurationId?[input.configurationId]:[])];
   const filters=[scope],values=[...scopeValues];
   if(input.status!=='all')filters.push(input.status==='pending'?pending:input.status==='attention'?attention:`(${group})='${input.status}'`);
   if(input.search){filters.push("strpos(lower(concat_ws(' ',j.title,j.reference_code,j.media_id,j.id,j.asset_id,j.upload_id,j.metadata::jsonb #>> '{patch,title}')),lower(?))>0");values.push(input.search);}

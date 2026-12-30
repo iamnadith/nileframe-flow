@@ -1,5 +1,5 @@
 import {sourceCatalog} from '../lib/source-catalog';
-import {mappingCoversSite} from '../lib/metadata-platforms';
+import {mappingCoversSite,effectiveMapping} from '../lib/metadata-platforms';
 import {Hono} from 'hono';
 import {HTTPException} from 'hono/http-exception';
 import {z} from 'zod';
@@ -26,7 +26,7 @@ export const metadataMappingDefinition=z.object({
   name:z.string().trim().min(1).max(120),panelId:z.string().min(1).max(200),
   system:z.enum(['jav','source','by-source']),providers:z.array(z.enum(metadataProviderIds)).max(metadataProviderIds.length),
   contentType:z.literal('porn').optional(),platforms:z.array(z.enum(metadataPlatformIds)).min(1).max(metadataPlatformIds.length).optional(),platformMode:z.enum(['all','selected']).optional(),
-  mappings:z.array(z.object({source,target,platform:z.enum(['common',...metadataPlatformIds]).optional()}).strict()).min(1).max(100),groupCatalogRevision:z.number().int().nonnegative().nullable(),
+  mappings:z.array(z.object({source,target,platform:z.enum(['common',...metadataPlatformIds]).optional()}).strict()).min(1).max(500),groupCatalogRevision:z.number().int().nonnegative().nullable(),
 }).strict().superRefine((value,ctx)=>{
   if(value.system!=='source'&&!value.providers.length)ctx.addIssue({code:'custom',message:'Select JAV providers.',path:['providers']});
   if(value.system==='source'&&value.providers.length)ctx.addIssue({code:'custom',message:'Source-page metadata does not use JAV providers.',path:['providers']});
@@ -99,9 +99,7 @@ export async function applyMetadataMapping(env:Env,job:{id:string;panel_id:strin
   const snapshot=parsed.data;
   const platform=metadataPlatformForUrl(job.source_url??'');
   if(snapshot.platforms&&!snapshot.platforms.includes(platform))hold('mapping_required: This preset does not cover the media source platform.');
-  const activeMappings=snapshot.mappings.filter(row=>!row.platform||row.platform==='common'||row.platform===platform);
-  const overrides=new Set(activeMappings.filter(row=>row.platform===platform).map(row=>row.target));
-  const mappings=activeMappings.filter(row=>row.platform!=='common'||!overrides.has(row.target));
+  const mappings=effectiveMapping(snapshot.mappings,platform);
   const explicit=metadata.patch?.customGroups;
   if(explicit&&typeof explicit==='object'&&!Array.isArray(explicit)){
     const selected=new Set(mappings.filter(row=>row.target.startsWith('group:')).map(row=>row.target.slice(6)));
@@ -164,17 +162,50 @@ metadataMappingRoutes.put('/metadata-mappings/:id/default',async c=>{
   if(!result)hold('This mapping changed. Refresh the map before assigning it.');
   return c.json({ok:true});
 });
-metadataMappingRoutes.post('/metadata-mappings',async c=>{
-  const value=metadataMappingDefinition.parse(await boundedJson(c.req.raw));await validateLive(c.env,value);
-  const id=crypto.randomUUID();await c.env.DB.prepare('INSERT INTO metadata_mapping_profiles(id,panel_id,name,definition,created_at,updated_at) VALUES(?,?,?,?::jsonb,?,?)').bind(id,value.panelId,value.name,JSON.stringify(value),now(),now()).run();
-  return c.json({profile:{...value,id,revision:1}},201);
-});
-metadataMappingRoutes.put('/metadata-mappings/:id',async c=>{
-  const value=metadataMappingDefinition.safeExtend({revision:z.number().int().positive()}).parse(await boundedJson(c.req.raw));await validateLive(c.env,value);
-  const {revision,...definition}=value;
-  const changed=await c.env.DB.prepare('UPDATE metadata_mapping_profiles SET name=?,definition=?::jsonb,revision=revision+1,updated_at=? WHERE id=? AND panel_id=? AND revision=? RETURNING id').bind(value.name,JSON.stringify(definition),now(),c.req.param('id'),value.panelId,revision).first();
-  if(!changed)hold('This mapping changed. Reload before saving.');return c.json({profile:{...definition,id:c.req.param('id'),revision:revision+1}});
-});
+// Defaults are routing state. Never copy them into an immutable job snapshot.
+const assignmentRequest=z.array(z.string().min(1).max(100)).max(sourceCatalog.length+1).optional();
+const draft=metadataMappingDefinition.safeExtend({assignIfEmpty:assignmentRequest});
+const createMapping=draft.safeExtend({creationId:z.uuid().optional()});
+const updateMapping=draft.safeExtend({revision:z.number().int().positive()});
+async function saveMapping(env:Env,input:unknown,existingId?:string){
+  const value=existingId?{...updateMapping.parse(input),creationId:undefined}:{...createMapping.parse(input),revision:undefined};
+  const {revision,creationId,assignIfEmpty=[],...definition}=value;
+  const sites=[...sourceCatalog.map(item=>item.id),'local'].filter(site=>mappingCoversSite(definition,site));
+  if(assignIfEmpty.some(site=>!sites.includes(site)))hold('Choose only source websites this mapping covers.');
+  const id=existingId??creationId??crypto.randomUUID();
+  if(existingId){
+    const watcher=await env.DB.prepare(`SELECT provider FROM watchers WHERE metadata_mapping_id=?
+      AND provider NOT IN (SELECT jsonb_array_elements_text(?::jsonb)) LIMIT 1`).bind(id,JSON.stringify(sites)).first();
+    if(watcher)hold('A watcher still uses this mapping for a website you removed. Reassign it before saving.');
+  }
+  await validateLive(env,definition);
+  const write=existingId
+    ? 'UPDATE metadata_mapping_profiles SET name=?,definition=?::jsonb,revision=revision+1,updated_at=? WHERE id=? AND panel_id=? AND revision=?'
+    : 'INSERT INTO metadata_mapping_profiles(id,panel_id,name,definition,created_at,updated_at) VALUES(?,?,?,?::jsonb,?,?) ON CONFLICT(id) DO NOTHING';
+  const params=existingId
+    ? [value.name,JSON.stringify(definition),now(),id,value.panelId,revision!]
+    : [id,value.panelId,value.name,JSON.stringify(definition),now(),now()];
+  // Both modifications depend on the optimistic write succeeding. Concurrent
+  // assignments always win over an automatic assignment from this editor.
+  const changed=await env.DB.prepare(`WITH saved AS (${write} RETURNING id,panel_id,revision),
+    removed AS (DELETE FROM metadata_site_defaults d USING saved s WHERE d.profile_id=s.id
+      AND d.site NOT IN (SELECT jsonb_array_elements_text(?::jsonb))),
+    assigned AS (INSERT INTO metadata_site_defaults(panel_id,site,profile_id)
+      SELECT panel_id,requested.site,id FROM saved CROSS JOIN jsonb_array_elements_text(?::jsonb) requested(site)
+      ON CONFLICT(panel_id,site) DO NOTHING)
+    SELECT revision FROM saved`).bind(...params,JSON.stringify(sites),JSON.stringify(assignIfEmpty)).first<{revision:number}>();
+  // A response may disappear after COMMIT. The same creation token with the
+  // same definition is a replay, never a second profile or a new assignment.
+  if(!changed&&creationId){
+    const first=await env.DB.prepare('SELECT revision FROM metadata_mapping_profiles WHERE id=? AND panel_id=? AND definition=?::jsonb')
+      .bind(id,value.panelId,JSON.stringify(definition)).first<{revision:number}>();
+    if(first)return {...definition,id,revision:first.revision};
+  }
+  if(!changed)hold('This mapping changed in another session. Reload before saving, or save your draft as a copy.');
+  return {...definition,id,revision:changed.revision};
+}
+metadataMappingRoutes.post('/metadata-mappings',async c=>c.json({profile:await saveMapping(c.env,await boundedJson(c.req.raw,98304))},201));
+metadataMappingRoutes.put('/metadata-mappings/:id',async c=>c.json({profile:await saveMapping(c.env,await boundedJson(c.req.raw,98304),c.req.param('id'))}));
 metadataMappingRoutes.delete('/metadata-mappings/:id',async c=>{
   const value=z.object({revision:z.number().int().positive()}).strict().parse(await boundedJson(c.req.raw));
   if(await c.env.DB.prepare('SELECT id FROM watchers WHERE metadata_mapping_id=? LIMIT 1').bind(c.req.param('id')).first())hold('This mapping is selected by a watcher. Choose another mapping there before deleting.');

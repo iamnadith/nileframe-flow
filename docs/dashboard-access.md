@@ -1,0 +1,43 @@
+# Dashboard sign-in and panel access
+
+Flow has one local administrator for setup, recovery and infrastructure. People using Dashboard sign in with their own Nileframe identity. A Dashboard administrator who signs in this way still gets a panel-scoped Flow account.
+
+## Connect an installation
+
+1. Set up Dashboard with its own authentication URL, session secret and database URL. Follow the variable names in the installed Dashboard release. The standard release uses `AUTH_URL`, `AUTH_SECRET` and `DATABASE_URL`. The isolated configuration release uses `DASHBOARD_AUTH_URL`, `DASHBOARD_AUTH_SECRET` and `DASHBOARD_DATABASE_URL`. Keep the secret stable across replicas. Configure mail delivery and Google in Dashboard if you use them. Register the Google callback at the Dashboard origin plus `/api/auth/callback/google`. Passkeys are registered and verified on Dashboard.
+2. Configure Media Panel and Flow with the same `NILEFRAME_DASHBOARD_URL`. Give each service its own database and secrets. Use the public HTTPS Flow origin for `PUBLIC_ORIGIN`. Internal hostnames and alternate callback domains will fail the origin checks.
+3. In Media Panel, set the canonical **Panel URL** before building. For a URL change, rebuild the panel, verify its Dashboard connection and sync again. In **Nileframe Access**, connect the panel and sync users. In Dashboard, verify the installation and each user's matching or linked panel identity. Users can review their links in **My Panels**.
+4. In Flow, create the local administrator using the installation key. Open **Connections** and choose **Connect Nileframe**. Check the application, origin and panel selection in Dashboard, then approve. Flow handles registration and stores its credential encrypted. Keep the existing encryption key and database across upgrades.
+5. A Dashboard owner or administrator opens **Flow access** at `/?view=flow`, selects the installation, then allows a single user on one panel, one user on all eligible panels, or all eligible users of a panel. Confirm the Flow domain before granting access. Only registered server applications with the expected permissions and a single exact `/api/connect/callback` qualify.
+6. On Flow’s sign-in page, enter your email and choose **Continue**, use one of the enabled providers or choose **Use an existing Dashboard session**. Select the panels you want to authorize, or choose **All accessible panels** to include future qualifying memberships. Open **Connections → Verify access** and approve the requested permissions in the local panel. You can also open **Profile → Connections → Connected applications** in Media Panel to review or revoke this approval later.
+
+## Sign-in and recovery
+
+The email form opens directly in Flow. **Continue** uses the same account lookup as Dashboard. **Use an email code** requests the email path explicitly when delivery is configured. Dashboard receives the browser form directly and handles passwords, code verification, password recovery, Google and the passkey prompt. Passwords and codes for Dashboard accounts never go to Flow. Flow asks Dashboard which providers are enabled and hides passkey sign-in in unsupported browsers.
+
+**Connections** shows whether you authorized selected panels or all accessible panels. Open **Panel sign-in methods** under a panel to see the intersection of its enabled methods and your enrolled methods. Each site keeps its credentials. A panel that has not synced method availability reports that explicitly. Unchanged membership syncs use a conditional request when both services support it. Forward the `ETag` and `If-Match` headers through your proxy.
+
+Allow top-level form navigation to the trusted Dashboard origin if you apply a custom Content Security Policy. Forward the original host, protocol and Origin headers. Keep the exact callback path on Flow. The browser must be able to reach the public origins of all three services. Older Dashboard releases without direct form support can still show a separate sign-in step.
+
+When no installation or grant exists, use the local administrator, complete steps 4 and 5, then select **Check Dashboard sign-in**. On a connected installation, **Local administrator** opens the recovery form.
+
+## How access changes
+
+- Each Flow request checks the current Dashboard grant, account and eligible panel memberships. Concurrent checks for the same grant share one in-flight request. A matching block overrides all allows. Changing a rule for the same user and panel replaces that rule. Removing a block can expose another matching allow.
+- Flow rechecks grants when a worker claims a transfer, watcher scan or metadata lookup. A disconnected destination stops requesting workers for member work. The local administrator can still run source-only metadata lookups offline. A temporary access check failure defers work without charging a transfer or lookup attempt. Use **Sync panels** after restoring a missing membership.
+- A usable panel needs an enabled, synced installation, an unambiguous verified membership, a local admin or superadmin role, a matching Flow allow, no matching block, and inclusion in the user's authorization. A Flow rule cannot create a panel account or elevate a role. A panel administrator can block an application on that panel for everyone.
+- Local panel approval belongs to the Dashboard origin, installation, client and local account. New permissions require approval. The Dashboard installation link is shared by the whole panel and survives individual sign-out, disconnection and revocation. Verified panel members can see the system connection. Administrators can manage panel applications and connector settings.
+- The local Flow administrator manages infrastructure, credentials and workers. Member sign-in never grants worker desktop access, reset, application configuration or destructive media deletion privileges.
+- **Sign out** ends a Flow browser session. A fresh sign-in replaces that account’s prior Flow grant for this installation. Other browsers using the earlier grant must sign in again. **Disconnect** also removes that Flow account's local credentials, disables its destinations and requests revocation in Dashboard. If Dashboard is unreachable, verify revocation in Dashboard account settings. **Revoke access** in Media Panel removes the personal approval on that panel. **Block on this panel** suspends access there for every account using that application.
+
+## Lifetimes and recovery
+
+Server applications with offline panel permissions use a persistent grant and rotating refresh credentials. Authorized connections do not have a calendar cutoff. Access tokens still expire after 15 minutes, Flow browser sessions after eight hours, and unused Media Panel approval requests after 30 minutes. Account suspension, security changes, revoked grants, lost permissions or changed credentials can still require sign-in or approval.
+
+During upgrade, valid offline server connections with an unused, unexpired refresh credential are migrated. Expired and revoked credentials stay invalid. Deploy compatible Dashboard and Media Panel versions before enabling member sign-in in Flow. Flow's existing build migration runs `0061_dashboard_sessions.sql`. Dashboard and Media Panel upgrade their integration tables using their existing initialization paths.
+
+If Dashboard is unavailable, the local administrator can still sign in. Member operations require live access. An interrupted rotation can require reconnecting because retrying a used refresh credential would revoke the grant. A status outage leaves local consent intact. Verify access again after recovery.
+
+## Metadata
+
+Open **Metadata map**, select a destination, and use **Add mapping** when no mapping exists. For a multi-site map, use shared fields for all selected sites and site-specific fields for the sites that supply them. Site overrides apply only to the matching source. Assign a default for each site to use that mapping when choosing a panel for transfers and watchers. Manage library groups in the linked Media Panel settings with an authorized account, then sync the panel in Flow.

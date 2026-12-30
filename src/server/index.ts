@@ -2,7 +2,7 @@ import {pollRevision,pollRows} from './polling';
 import {transferDeletionRoutes} from './transfer-deletions';
 import {desktopRoutes} from './chrome-desktops';
 import {verificationRoutes,verificationWorkerRoutes} from './browser-verification';
-import {watcherConfigurationRoutes,watcherMutation} from './watcher-configurations';
+import {memberWatcherFields,watcherConfigurationRoutes,watcherMutation} from './watcher-configurations';
 import {metadataMappingRoutes,metadataMappingSnapshot} from './metadata-mappings';
 import {metadataJobMappingRoutes} from './metadata-job-mapping';
 import {transferConfigurationRoutes} from './transfer-configurations';
@@ -10,12 +10,16 @@ import {transferList} from './transfer-list';
 import {metadataScopeHeader,metadataClaimableSql,metadataClaimableTimes,metadataPublicStatusSql} from './metadata-scope';
 import {workerTransferDue} from './jobs';
 import { Hono } from 'hono';
-import { currentSession, operator } from './operator';
+import { operator } from './operator';
+import {currentSession} from './sessions';
+import {finishDashboardLogin,loginOptions,startDashboardLogin} from './dashboard-login';
+import {connectionReplacement,revokeConnectionToken,sessionMember} from './dashboard-access';
+import {authorizeMember,panelScope} from './member-routes';
 import { HTTPException } from 'hono/http-exception';
 import { z, ZodError } from 'zod';
 import type { ContextEnv } from './types';
 import { boundedJson, digest, externalJson, now, random, seal } from './security';
-import { DashboardAuthorizationError,destination, getSettings, getSettingsRecord, saveSettings, settingsInput, syncPanels } from './connections';
+import { DashboardAuthorizationError,destination, getSettings, getSettingsRecord, saveSettings, settingsInput, syncPanels, workerPanelEnabled } from './connections';
 import {resumeConnectionJobs} from './connection-recovery';
 import { appendEvent, checkpoint, checkpointInput, claimJob, controlJob, createJob, jobInput, requireClaim,publicJob } from './jobs';
 import {localAdmin,localConnect} from './local-hosted';
@@ -66,15 +70,26 @@ app.use('/api/*',async(c,next)=>{
   const operation=changing?crypto.randomUUID():null;
   if(operation)await c.env.DB.prepare('INSERT INTO flow_operations(id,expires_at) VALUES(?,?)').bind(operation,now()+300).run();
   try{
-    if(['/api/setup','/api/login','/api/auth/status'].includes(path))return await next();
-    const hash=await currentSession(c);
-    if(!hash){c.header('X-Flow-Session','expired');return c.json({error:'Sign in to Flow.'},401);}
-    c.set('session',hash); await next();
+    if(['/api/setup','/api/login','/api/auth/status','/api/auth/options','/api/auth/dashboard'].includes(path))return await next();
+    if(path==='/api/connect/callback'&&c.req.method==='GET'&&/^f_.{43}$/.test(c.req.query('state')??''))
+      return await finishDashboardLogin(c);
+    const session=await currentSession(c);
+    if(!session){c.header('X-Flow-Session','expired');return c.json({error:'Sign in to Flow.'},401);}
+    c.set('session',session.hash);
+    if(session.dashboard_connection!==null&&path!=='/api/logout'){
+      const member=await sessionMember(c.env,session);
+      if(!member){c.header('X-Flow-Session','expired');return c.json({error:'Dashboard access has changed. Sign in again.'},401);}
+      c.set('member',member);
+      await authorizeMember(c,member);
+    }
+    await next();
   }finally{if(operation){
     try{await c.env.DB.prepare('DELETE FROM flow_operations WHERE id=?').bind(operation).run();}
     catch{console.warn('Flow operation cleanup deferred; its safety lease expires automatically.',{path});}
   }}
 });
+app.get('/api/auth/options',loginOptions);
+app.post('/api/auth/dashboard',startDashboardLogin);
 app.route('/api',operator);
 app.route('/api',watcherConfigurationRoutes);
 app.route('/api',transferDeletionRoutes);
@@ -120,7 +135,7 @@ app.get('/api/connect/start',async c=>{
 });
 app.get('/api/connect/callback',async c=>{
   const state=c.req.query('state')??'',code=c.req.query('code')??'';
-  const entry=await c.env.DB.prepare('DELETE FROM oauth_states WHERE hash=? AND session_hash=? AND expires_at>? RETURNING verifier,dashboard,enrollment,media_delete,expected_client,instance_id')
+  const entry=await c.env.DB.prepare('DELETE FROM oauth_states WHERE NOT sign_in AND hash=? AND session_hash=? AND expires_at>? RETURNING verifier,dashboard,enrollment,media_delete,expected_client,instance_id')
     .bind(await digest(state),c.get('session'),now()).first<{verifier:string;dashboard:string;enrollment:number;media_delete:boolean;expected_client:string|null;instance_id:string|null}>();
   const record=await getSettingsRecord(c.env),settings=record?.settings;
   if(!entry || !record || !settings || entry.dashboard!==settings.dashboard || entry.instance_id!==settings.instanceId ||
@@ -145,27 +160,49 @@ app.get('/api/connect/callback',async c=>{
   const me=await externalJson(settings.dashboard+'/api/v1/me',{headers:{authorization:'Bearer '+tokens.access_token}});
   if(!me.sub || !tokens.refresh_token) throw new HTTPException(502,{message:'The dashboard returned an incomplete connection.'});
   const id=await digest(settings.dashboard+'\n'+me.sub);
-  await c.env.DB.prepare(`INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES(?,?,?,?,?,?)
+  const [,old]=await c.env.DB.batch([
+    ...connectionReplacement(c.env,id),
+    c.env.DB.prepare(`INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES(?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET tokens=excluded.tokens,expires_at=excluded.expires_at,name=excluded.name,status='connected',refresh_lock=NULL,refresh_until=NULL`)
-    .bind(id,settings.dashboard,me.sub,me.name||me.email||'Nileframe account',await seal(c.env,tokens,'connection:'+id),now()+tokens.expires_in).run();
+    .bind(id,settings.dashboard,me.sub,me.name||me.email||'Nileframe account',await seal(c.env,tokens,'connection:'+id),now()+tokens.expires_in),
+  ]);
+  const previous=old.results[0];
+  if(previous?.tokens)await revokeConnectionToken(c.env,id,settings.dashboard,String(previous.tokens)).catch(()=>false);
   await syncPanels(c.env,id); await resumeConnectionJobs(c.env,id); return c.redirect('/?view=connections&connected=1');
 });
-app.get('/api/connections',async c=>c.json({connections:(await c.env.DB.prepare('SELECT id,dashboard,name,status FROM connections').all()).results,
-  panels:(await c.env.DB.prepare('SELECT id,connection_id,name,origin,role,enabled,installation_id FROM panels ORDER BY name').all()).results}));
+app.get('/api/connections',async c=>{
+  const member=c.get('member');
+  if(member)return c.json({connections:[{id:member.connectionId,name:member.name,dashboard:member.dashboard,status:'connected'}],panels:member.panels});
+  return c.json({
+    connections:(await c.env.DB.prepare('SELECT id,dashboard,name,status,(flow_grant_id IS NOT NULL) AS delegated FROM connections').all()).results,
+    panels:(await c.env.DB.prepare('SELECT id,connection_id,name,origin,role,enabled,installation_id FROM panels ORDER BY name').all()).results,
+  });
+});
 app.post('/api/connections/:id/sync',async c=>{
-  const id=c.req.param('id'),panels=await syncPanels(c.env,id);await resumeConnectionJobs(c.env,id);return c.json({panels});
+  const id=c.req.param('id'),member=c.get('member');
+  const panels=member?member.panels.length:await syncPanels(c.env,id);
+  await resumeConnectionJobs(c.env,id);return c.json({panels});
 });
 app.delete('/api/connections/:id',async c=>{
-  await c.env.DB.batch([c.env.DB.prepare("UPDATE connections SET status='disconnected',tokens='',refresh_lock=NULL,refresh_until=NULL WHERE id=?").bind(c.req.param('id')),
-    c.env.DB.prepare('UPDATE panels SET enabled=0 WHERE connection_id=?').bind(c.req.param('id'))]); return c.json({ok:true});
+  const id=c.req.param('id');
+  const [,result]=await c.env.DB.batch([
+    ...connectionReplacement(c.env,id),
+    c.env.DB.prepare("UPDATE connections SET status='disconnected',tokens='',refresh_lock=NULL,refresh_until=NULL,flow_catalog_hash=NULL WHERE id=?").bind(id),
+    c.env.DB.prepare('UPDATE panels SET enabled=0 WHERE connection_id=?').bind(id),
+    c.env.DB.prepare('DELETE FROM sessions WHERE dashboard_connection=?').bind(id),
+  ]);
+  const row=result.results[0];
+  const revoked=!!row&&await revokeConnectionToken(c.env,id,String(row.dashboard),String(row.tokens)).catch(()=>false);
+  return c.json({ok:true,revoked});
 });
 app.get('/api/overview',async c=>{
+  const scope=panelScope(c);
   const [counts,recent,workers,watchers]=await c.env.DB.batch([
-    c.env.DB.prepare(`SELECT CASE WHEN media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' THEN 'transferred' ELSE status END AS status,count(*) AS total,sum(bytes) AS bytes,sum(uploaded_bytes) AS uploaded_bytes FROM jobs WHERE panel_deleted_at=0 GROUP BY 1
-      UNION ALL SELECT 'followup_attention',count(*),0,0 FROM jobs WHERE media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' AND panel_deleted_at=0 AND (error IS NOT NULL OR status IN ('failed','blocked'))`),
-    c.env.DB.prepare('SELECT id,title,status,stage,bytes,uploaded_bytes,total_bytes,segments_done,segments_total,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id,error,panel_id FROM jobs WHERE panel_deleted_at=0 ORDER BY updated_at DESC LIMIT 12'),
-    c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed' AND (id NOT LIKE 'local:%' OR enabled=1 AND checked_at>?)").bind(now()-90),
-    c.env.DB.prepare('SELECT count(*) AS total,sum(enabled) AS enabled FROM watchers')]);
+    c.env.DB.prepare(`SELECT CASE WHEN media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' THEN 'transferred' ELSE status END AS status,count(*) AS total,sum(bytes) AS bytes,sum(uploaded_bytes) AS uploaded_bytes FROM jobs WHERE panel_deleted_at=0 ${scope.sql} GROUP BY 1
+      UNION ALL SELECT 'followup_attention',count(*),0,0 FROM jobs WHERE media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' AND panel_deleted_at=0 ${scope.sql} AND (error IS NOT NULL OR status IN ('failed','blocked'))`).bind(...scope.values,...scope.values),
+    c.env.DB.prepare(`SELECT id,title,status,stage,bytes,uploaded_bytes,total_bytes,segments_done,segments_total,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id,error,panel_id FROM jobs WHERE panel_deleted_at=0 ${scope.sql} ORDER BY updated_at DESC LIMIT 12`).bind(...scope.values),
+    c.get('member')?c.env.DB.prepare('SELECT 1 WHERE false'):c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed' AND (id NOT LIKE 'local:%' OR enabled=1 AND checked_at>?)").bind(now()-90),
+    c.env.DB.prepare(`SELECT count(*) AS total,coalesce(sum(enabled),0) AS enabled FROM watchers WHERE true ${scope.sql}`).bind(...scope.values)]);
   return c.json({counts:counts.results,recent:recent.results,workers:workers.results,watchers:watchers.results[0]});
 });
 app.get('/api/jobs',async c=>{
@@ -173,11 +210,12 @@ app.get('/api/jobs',async c=>{
   const configurationId=c.req.query('configurationId');
   if(configurationId)z.uuid().parse(configurationId);
   const page=z.coerce.number().int().min(1).max(100000).parse(c.req.query('page')??1);
+  const scope=panelScope(c,'j.panel_id');
   const configurationSql=configurationId?'AND EXISTS(SELECT 1 FROM transfer_configuration_jobs membership WHERE membership.job_id=j.id AND membership.configuration_id=?)':'';
   const total=configurationId?await c.env.DB.prepare('SELECT count(*)::int n FROM jobs j WHERE j.panel_deleted_at=0 '+configurationSql).bind(configurationId).first<number>('n'):undefined;
   const cursor=Number(c.req.query('before')??Number.MAX_SAFE_INTEGER); if(!Number.isSafeInteger(cursor)) throw new HTTPException(400,{message:'Invalid cursor.'});
   const revision=pollRevision(c.req.query('revision'));
-  return c.json({...(configurationId?{total,page,pageSize:100}:{}),...pollRows((await c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,CASE WHEN j.metadata_status IN ('approved','synced','partial','conflict') THEN nullif(j.metadata::jsonb #>> '{patch,title}','') ELSE NULL END AS metadata_title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.segments_done,j.segments_total,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,${metadataPublicStatusSql('t.status')} AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE j.panel_deleted_at=0 ${c.req.query('scope')==='metadata'?"AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed')":''} ${configurationSql} AND j.created_at<=? ORDER BY j.created_at DESC,j.id LIMIT 100 OFFSET ?`).bind(...(configurationId?[configurationId]:[]),cursor,configurationId?(page-1)*100:0).poll(revision).all()).results,revision)});
+  return c.json({...(configurationId?{total,page,pageSize:100}:{}),...pollRows((await c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,CASE WHEN j.metadata_status IN ('approved','synced','partial','conflict') THEN nullif(j.metadata::jsonb #>> '{patch,title}','') ELSE NULL END AS metadata_title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.segments_done,j.segments_total,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,${metadataPublicStatusSql('t.status')} AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE j.panel_deleted_at=0 ${scope.sql} ${c.req.query('scope')==='metadata'?"AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed')":''} ${configurationSql} AND j.created_at<=? ORDER BY j.created_at DESC,j.id LIMIT 100 OFFSET ?`).bind(...scope.values,...(configurationId?[configurationId]:[]),cursor,configurationId?(page-1)*100:0).poll(revision).all()).results,revision)});
 });
 app.post('/api/jobs',async c=>{ const job=await createJob(c.env,jobInput.parse(await boundedJson(c.req.raw))); return c.json({job},201); });
 app.get('/api/jobs/:id',async c=>{
@@ -197,7 +235,10 @@ app.get('/api/jobs/:id',async c=>{
 });
 app.post('/api/jobs/:id/control',async c=>{ const {operation}=z.object({operation:z.enum(['pause','retry','cancel'])}).parse(await boundedJson(c.req.raw)); await controlJob(c.env,c.req.param('id'),operation); return c.json({ok:true}); });
 const watcherInput=z.object({metadataMappingId:z.uuid(),name:z.string().trim().min(1).max(100),provider:z.string().trim().min(1).max(100),category:z.string().min(1).max(200),panelId:z.string().min(1).max(200),intervalMinutes:z.number().int().min(15).max(10080).default(1440)});
-app.get('/api/watchers',async c=>c.json({watchers:(await c.env.DB.prepare('SELECT * FROM watchers ORDER BY created_at DESC').all()).results}));
+app.get('/api/watchers',async c=>{
+  const scope=panelScope(c);
+  return c.json({watchers:(await c.env.DB.prepare(`SELECT ${c.get('member')?memberWatcherFields:'*'} FROM watchers WHERE true${scope.sql} ORDER BY created_at DESC`).bind(...scope.values).all()).results});
+});
 app.post('/api/watchers',async c=>{
   const input=watcherInput.parse(await boundedJson(c.req.raw));
   const source=sourceCatalog.find(site=>site.id===input.provider);
@@ -297,9 +338,9 @@ app.get('/api/worker/work-state',async c=>{
   const ready=await c.env.DB.prepare(`SELECT
     EXISTS(SELECT 1 FROM jobs WHERE ${workerTransferDue} AND ${sourceTransferCompatibleSql(c.req.header(sourceProtocolHeader))} AND ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?)) AND attempts<max_attempts) OR
     EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
-      WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
+      WHERE j.panel_deleted_at=0 AND ${workerPanelEnabled('lookup')} AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
       AND t.next_retry_at<=? AND ${sourceMetadataCompatibleSql(c.req.header(sourceProtocolHeader))} AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))}) OR
-    EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND ${sourceScanCompatibleSql(c.req.header(sourceProtocolHeader))} AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready,
+    EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND ${workerPanelEnabled('scan')} AND ${sourceScanCompatibleSql(c.req.header(sourceProtocolHeader))} AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS ready,
     EXISTS(SELECT 1 FROM jobs WHERE ${workerTransferDue} AND ${sourceTransferCompatibleSql(c.req.header(sourceProtocolHeader))} AND source_url ~ '^https://((www\\.|m\\.){0,1}hqporner\\.com|(www\\.){0,1}josporn\\.club|(www\\.){0,1}joysporn\\.com|(www\\.){0,1}rexporn\\.pro|www\\.fullporn\\.to)/'
       AND ((status='queued' AND (available_at<=? OR stage='processing' AND available_at<=?)) OR (status='running' AND lease_until<?))
       AND attempts<max_attempts) AS "browserRequired"`)
@@ -346,8 +387,8 @@ app.post('/api/worker/claim',async c=>{
   const pending=await c.env.DB.prepare(`SELECT
     (SELECT min(available_at) FROM jobs WHERE ${workerTransferDue} AND ${sourceTransferCompatibleSql(c.req.header(sourceProtocolHeader))} AND status='queued' AND attempts<max_attempts AND available_at>? AND available_at<=?) AS "nextWakeAt",
     EXISTS(SELECT 1 FROM metadata_tasks t JOIN jobs j ON j.id=t.job_id
-      WHERE j.panel_deleted_at=0 AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
-      AND t.next_retry_at<=? AND ${sourceMetadataCompatibleSql(c.req.header(sourceProtocolHeader))} AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))}) OR EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND ${sourceScanCompatibleSql(c.req.header(sourceProtocolHeader))} AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS "hasAuxiliary"`)
+      WHERE j.panel_deleted_at=0 AND ${workerPanelEnabled('lookup')} AND j.status NOT IN ('cancelled','cancel_requested') AND (t.require_review=1 OR j.status NOT IN ('paused','pause_requested')) AND t.attempts<${metadataRetryLimit}
+      AND t.next_retry_at<=? AND ${sourceMetadataCompatibleSql(c.req.header(sourceProtocolHeader))} AND ${metadataClaimableSql(c.req.header(metadataScopeHeader))}) OR EXISTS(SELECT 1 FROM watchers WHERE enabled=1 AND ${workerPanelEnabled('scan')} AND ${sourceScanCompatibleSql(c.req.header(sourceProtocolHeader))} AND coalesce(next_scan,0)<=? AND (scan_until IS NULL OR scan_until<?)) AS "hasAuxiliary"`)
     .bind(now(),now()+300,now(),...metadataClaimableTimes(c.req.header(metadataScopeHeader),now()),now(),now()).first<{nextWakeAt:number|null;hasAuxiliary:boolean}>();
   return c.json({job:null,...pending});
 });
