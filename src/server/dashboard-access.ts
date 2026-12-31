@@ -96,8 +96,11 @@ async function resolveMember(env:Env,connectionId:string,grantId:string){
   const catalog=await memberCatalog(env,connectionId,access);
   if(catalog.hash!==binding.flow_catalog_hash){
     await catalog.statement.run();
-    await resumeConnectionJobs(env,connectionId);
   }
+  // Reconcile stale transfer authorization state even when Dashboard returns
+  // the same panel catalog. A previous failed claim can leave a job blocked
+  // after the user has already restored access to that exact panel.
+  await resumeConnectionJobs(env,connectionId);
   return {member:memberFrom(access,connectionId),token:credential};
 }
 

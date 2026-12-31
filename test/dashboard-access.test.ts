@@ -261,6 +261,9 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
     assert.equal((await claimJob(env,'worker','third','3'))?.id,'inside');
     assert.equal((await destination(env,selected)).url,panel.origin);
     assert.equal((await readJob()).attempts,1);
+    await sql`UPDATE jobs SET status='blocked',error='dashboard_authorization_required',claim_hash=NULL,lease_until=NULL WHERE id='inside'`;
+    assert.equal((await destination(env,selected)).url,panel.origin);
+    assert.deepEqual({...await readJob()},{status:'queued',attempts:0,error:null,claim_hash:null});
   });
   await t.test('scheduled lookups and watchers require live access at claim and result time',async()=>{
     const credential=random();

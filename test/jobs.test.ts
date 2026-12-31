@@ -8,7 +8,7 @@ import { digest, now, seal } from '../src/server/security';
 import type { Env } from '../src/server/types';
 import {desiredWorkerVersion} from '../src/server/github-provisioning';
 import {workerSource} from '../src/server/worker-source';
-import {metadataProviderIds,metadataSourceFields} from '../src/server/metadata-mappings';
+import {metadataProviderIds} from '../src/server/metadata-mappings';
 
 test('durable queue, authorization and recovery with isolated PostgreSQL sample data',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to a disposable PostgreSQL database.');
@@ -73,7 +73,7 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
   await db.prepare('INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES(?,?,?,?,?,?)').bind('connection',env.NILEFRAME_DASHBOARD_URL!,'sample-subject','Sample account',await seal(env,{access_token:'sample-access',refresh_token:'sample-refresh'},'connection:connection'),now()+3600).run();
   await db.prepare('INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES(?,?,?,?,?,?)').bind('panel','connection','Sample panel','https://panel.example.test',crypto.randomUUID(),'admin').run();
   const metadataMappingId=crypto.randomUUID();
-  const releaseField=metadataSourceFields.some(field=>field.id==='release')?'release':'referenceCode';
+  const releaseField='referenceCode' as const;
   const metadataMapping={name:'Explicit sample mapping',panelId:'panel',system:'by-source',providers:[...metadataProviderIds],
     mappings:['title','caption','performers','tags','categories','studio',releaseField].map(source=>({source,target:source})).concat([{source:'description',target:'semanticDescription'}]),groupCatalogRevision:null};
   await db.prepare('INSERT INTO metadata_mapping_profiles(id,panel_id,name,definition,created_at,updated_at) VALUES(?,?,?,?::jsonb,?,?)')
