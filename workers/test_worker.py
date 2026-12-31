@@ -3090,7 +3090,7 @@ class HostedSourceParityRegression(unittest.TestCase):
         first=MagicMock();first.stdout=io.BytesIO(b'HTTP/1.1 302 Found\r\nLocation: https://edge.vstor.top/video.mp4\r\n\r\n');first.poll.return_value=0
         second=MagicMock();second.stdout=io.BytesIO(b'HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 6\r\nContent-Length: 6\r\n\r\nabcdef');second.poll.return_value=0;second.wait.return_value=0
         with patch.object(runner.shutil,'which',return_value='curl'),patch.object(runner,'_public_media_route',return_value='edge.vstor.top:443:1.1.1.1') as pin,patch.object(runner.subprocess,'Popen',side_effect=[first,second]) as launch:
-            with runner._reference_media_open('RexPorn','https://first.vstor.top/video.mp4',timeout=30) as response:
+            with runner._reference_media_open('RexPorn','https://first.vstor.top/video.mp4',referer='https://rexporn.pro/watch/123/',timeout=30) as response:
                 self.assertEqual(response.geturl(),'https://edge.vstor.top/video.mp4')
                 self.assertEqual(runner._source_media_length(response.headers),6)
                 self.assertEqual(response.read1(6),b'abcdef')
@@ -3099,11 +3099,23 @@ class HostedSourceParityRegression(unittest.TestCase):
             command=launch.call_args.args[0]
             self.assertIn('--resolve',command)
             self.assertIn('--noproxy',command)
-            self.assertIn('Referer: https://rexporn.pro/',command)
+            self.assertIn('Referer: https://rexporn.pro/watch/123/',command)
             self.assertNotIn('--insecure',command)
             self.assertFalse(launch.call_args.kwargs.get('shell',False))
             self.assertTrue(first.stdout.closed)
             self.assertTrue(second.stdout.closed)
+
+    def test_media_stream_preserves_the_exact_source_detail_referer(self):
+        detail='https://joysporn.com/view/9416/'
+        media='https://first.vstor.top/video.mp4?signature=fixture'
+        with patch.object(runner,'_reference_media_open',return_value='opened') as open_media:
+            self.assertEqual(runner._curl_media_open('JoysPorn',media,referer=detail,timeout=12),'opened')
+        self.assertEqual(open_media.call_args.args,('JoysPorn',media))
+        self.assertEqual(open_media.call_args.kwargs['referer'],detail)
+
+        with patch.object(runner,'_hq_open',return_value='opened') as open_hq:
+            self.assertEqual(runner._curl_media_open('HQPorner','https://cdn.example/video.mp4',referer='https://hqporner.com/hdporn/123-example.html',timeout=12),'opened')
+        self.assertEqual(open_hq.call_args.kwargs['referer'],'https://hqporner.com/hdporn/123-example.html')
 
     def test_download_completion_waits_for_eof_and_honors_late_cancellation(self):
         import threading
@@ -3125,7 +3137,7 @@ class HostedSourceParityRegression(unittest.TestCase):
                 yield b''
             response.read1.side_effect=pieces()
             progress=MagicMock()
-            with self.subTest(case=case),TemporaryDirectory() as root,patch.object(runner,'resolve_custom_media_source',return_value=resolved),patch.object(runner,'_curl_media_open',return_value=response):
+            with self.subTest(case=case),TemporaryDirectory() as root,patch.object(runner,'resolve_custom_media_source',return_value=resolved),patch.object(runner,'_curl_media_open',return_value=response) as open_media:
                 def download():
                     return runner.download_custom_media_source('JoysPorn',resolved['referer'],'720',root,cancel,progress)
                 if case=='unknown':
@@ -3136,6 +3148,7 @@ class HostedSourceParityRegression(unittest.TestCase):
                         download()
                     self.assertEqual(list(Path(root).iterdir()),[])
                     progress.assert_not_called()
+                self.assertEqual(open_media.call_args.kwargs['referer'],resolved['referer'])
 
     def test_joys_media_http2_headers_and_invalid_responses(self):
         from unittest.mock import MagicMock

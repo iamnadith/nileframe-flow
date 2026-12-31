@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {checkServerRuntime,serverWorkerInvocation} from '../src/server/server-workers';
+import {checkServerRuntime,serverWorkerInvocation,shouldLaunchDedicatedBrowse} from '../src/server/server-workers';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -23,6 +23,13 @@ test('server preflight uses the same private display command without a credentia
   assert.equal(check.privateDisplay,true);assert.equal(check.args.at(-1),'--check');
   assert.equal(check.args[3],'/fixture/python');assert.equal(check.args[4],'-I');
   assert.match(check.args.at(-2)!,/^[a-f0-9]{64}$/);
+});
+
+test('a local browse process is only added when no shared worker can serve browse work',()=>{
+  assert.equal(shouldLaunchDedicatedBrowse(true,0,0),true);
+  assert.equal(shouldLaunchDedicatedBrowse(true,1,0),false);
+  assert.equal(shouldLaunchDedicatedBrowse(true,0,1),false);
+  assert.equal(shouldLaunchDedicatedBrowse(false,0,0),false);
 });
 
 test('runtime preflight rejects failed or missing processes and accepts a clean exit',async()=>{

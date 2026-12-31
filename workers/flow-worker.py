@@ -3130,9 +3130,12 @@ def _hq_open(address,*,kind='listing',referer='https://hqporner.com/',timeout=12
 
 
 def _curl_media_open(provider,address,*,referer,timeout,deadline=None,cancel_check=None):
-    referer=CUSTOM_SOURCE_SITES[provider]['root']
+    # Many source CDNs bind the signed media URL to the exact video page that
+    # produced it. Replacing that with the site root makes an otherwise valid
+    # link look like a hotlink and commonly returns 403.
+    referer=custom_source_url(provider,referer,kind='detail')
     if provider=='HQPorner':return _hq_open(address,kind='media',referer=referer,timeout=timeout)
-    return _reference_media_open(provider,address,timeout=timeout,deadline=deadline,cancel_check=cancel_check)
+    return _reference_media_open(provider,address,referer=referer,timeout=timeout,deadline=deadline,cancel_check=cancel_check)
 
 
 class _CurlMediaResponse:
@@ -3158,11 +3161,12 @@ class _CurlMediaResponse:
         self.process.stdout.close()
 
 
-def _reference_media_open(provider,address,*,timeout,deadline=None,cancel_check=None):
+def _reference_media_open(provider,address,*,timeout,referer=None,deadline=None,cancel_check=None):
     # Match jos.py's ordinary curl stream. Validate and pin each redirect here
     # rather than giving curl permission to follow an unvalidated destination.
     binary=shutil.which('curl.exe' if os.name=='nt' else 'curl')
     if not binary:raise ValueError('The standard curl media runtime is not installed')
+    referer=custom_source_url(provider,referer,kind='detail') if referer else CUSTOM_SOURCE_SITES[provider]['root']
     for hop in range(5):
         if _custom_cancelled(cancel_check,deadline):raise StopWork()
         address=custom_source_url(provider,address,kind='media')
@@ -3170,7 +3174,7 @@ def _reference_media_open(provider,address,*,timeout,deadline=None,cancel_check=
         command=[binary,'-q','-sS','--proto','=https','--max-redirs','0','--noproxy','*',
                  '--connect-timeout',str(min(12,timeout)),'--speed-limit','1','--speed-time',str(max(1,int(timeout))),
                  '--resolve',route,'--suppress-connect-headers','-i',
-                 '-H','Referer: '+CUSTOM_SOURCE_SITES[provider]['root'],'-H','User-Agent: Mozilla/5.0']
+                 '-H','Referer: '+referer,'-H','User-Agent: Mozilla/5.0']
         if deadline is not None:
             remaining=deadline-time.monotonic()
             if remaining<=0:raise StopWork()

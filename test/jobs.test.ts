@@ -8,7 +8,7 @@ import { digest, now, seal } from '../src/server/security';
 import type { Env } from '../src/server/types';
 import {desiredWorkerVersion} from '../src/server/github-provisioning';
 import {workerSource} from '../src/server/worker-source';
-import {metadataProviderIds} from '../src/server/metadata-mappings';
+import {metadataProviderIds,metadataSourceFields} from '../src/server/metadata-mappings';
 
 test('durable queue, authorization and recovery with isolated PostgreSQL sample data',async t=>{
   assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to a disposable PostgreSQL database.');
@@ -73,8 +73,9 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
   await db.prepare('INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES(?,?,?,?,?,?)').bind('connection',env.NILEFRAME_DASHBOARD_URL!,'sample-subject','Sample account',await seal(env,{access_token:'sample-access',refresh_token:'sample-refresh'},'connection:connection'),now()+3600).run();
   await db.prepare('INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES(?,?,?,?,?,?)').bind('panel','connection','Sample panel','https://panel.example.test',crypto.randomUUID(),'admin').run();
   const metadataMappingId=crypto.randomUUID();
+  const releaseField=metadataSourceFields.some(field=>field.id==='release')?'release':'referenceCode';
   const metadataMapping={name:'Explicit sample mapping',panelId:'panel',system:'by-source',providers:[...metadataProviderIds],
-    mappings:['title','caption','performers','tags','categories','studio','referenceCode'].map(source=>({source,target:source})).concat([{source:'description',target:'semanticDescription'}]),groupCatalogRevision:null};
+    mappings:['title','caption','performers','tags','categories','studio',releaseField].map(source=>({source,target:source})).concat([{source:'description',target:'semanticDescription'}]),groupCatalogRevision:null};
   await db.prepare('INSERT INTO metadata_mapping_profiles(id,panel_id,name,definition,created_at,updated_at) VALUES(?,?,?,?::jsonb,?,?)')
     .bind(metadataMappingId,'panel',metadataMapping.name,JSON.stringify(metadataMapping),now(),now()).run();
   const nativeFetch=globalThis.fetch;
@@ -139,6 +140,30 @@ test('durable queue, authorization and recovery with isolated PostgreSQL sample 
     const responses=await Promise.all(Array.from({length:12},(_,i)=>call('/worker/claim',{workerId:'runner-'+i},workerToken)));
     const claimed=[];for(const response of responses){const value=await expect(response,200);if(value.job) claimed.push(value.job);}
     assert.equal(claimed.length,1);claim=claimed[0];assert.equal(claim.id,job.id);assert.equal(claim.generation,1);assert.equal(claim.claim_hash,undefined);
+  });
+  await t.test('active transfer admission follows all five live transfer-capable workers',async()=>{
+    const extraTokens=Array.from({length:4},(_,index)=>'x'.repeat(42)+String(index));
+    const extraJobIds:string[]=[];
+    try{
+      for(let index=0;index<extraTokens.length;index++){
+        const token=extraTokens[index];
+        await db.prepare('INSERT INTO worker_credentials(hash,account_id,expires_at,purpose,shared_worker) VALUES(?,?,?, ?,?)')
+          .bind(await digest(token),'account',now()+3600,index===0?'browse':'transfer',index===0?1:0).run();
+      }
+      for(let index=0;index<5;index++){
+        const response=await expect(await call('/jobs',{sourceUrl:`https://jable.tv/videos/worker-capacity-fixture-${index}/`,panelId:'panel',metadataMappingId,title:`Worker capacity fixture ${index}`}),201);
+        extraJobIds.push(response.job.id);
+      }
+      const responses=await Promise.all(extraTokens.map((token,index)=>call('/worker/claim',{workerId:`capacity-${index}`},token)));
+      const acquired=[];for(const response of responses){const value=await expect(response,200);if(value.job)acquired.push(value.job);}
+      assert.equal(acquired.length,4,'the shared browse/transfer credential and three transfer credentials should fill the four slots beyond the existing claim');
+      assert.equal(await db.prepare("SELECT count(*)::int AS n FROM jobs WHERE media_id IS NULL AND status IN ('running','pause_requested','cancel_requested') AND lease_until>=?").bind(now()).first('n'),5);
+      const blocked=await expect(await call('/worker/claim',{workerId:'capacity-at-limit'},extraTokens[1]),200);
+      assert.equal(blocked.job,null,'a sixth media claim must wait even when another credential requests it');
+    }finally{
+      for(const id of extraJobIds)await db.prepare("UPDATE jobs SET status='cancelled',claim_hash=NULL,lease_until=NULL,updated_at=? WHERE id=?").bind(now(),id).run();
+      for(const token of extraTokens)await db.prepare('DELETE FROM worker_credentials WHERE hash=?').bind(await digest(token)).run();
+    }
   });
   const checkpoint=(values:Record<string,unknown>,current=claim)=>call('/worker/jobs/'+job.id+'/checkpoint',{claimToken:current.claimToken,generation:current.generation,eventId:crypto.randomUUID(),...values},workerToken);
   await t.test('progress validation, expired-claim takeover and stale-worker fencing',async()=>{

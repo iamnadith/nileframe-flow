@@ -25,6 +25,9 @@ export function serverWorkerInvocation(binary:string,check=false,platform:NodeJS
   const privateDisplay=platform==='linux'&&virtual;
   return {command:privateDisplay?'/usr/bin/xvfb-run':binary,args:privateDisplay?['-a','-s','-screen 0 1920x1080x24 -nolisten tcp',binary,...args]:args,privateDisplay};
 }
+export function shouldLaunchDedicatedBrowse(browse:boolean,browsers:number,sharedWorkers:number){
+  return browse&&browsers===0&&sharedWorkers===0;
+}
 function childEnvironment(privateDisplay=false){
   const result:NodeJS.ProcessEnv={NODE_ENV:process.env.NODE_ENV,PYTHONUTF8:'1',PYTHONDONTWRITEBYTECODE:'1'};
   for(const name of ['PATH','HOME','TEMP','TMP','TMPDIR','SystemRoot','USERPROFILE','LOCALAPPDATA','PROGRAMFILES','PROGRAMFILES(X86)','LANG','SSL_CERT_FILE'])
@@ -83,11 +86,11 @@ async function launch(env:Env,key:string,purpose:'browse'|'transfer',limit:numbe
     throw new HTTPException(409,{message:'This deployment lacks the server worker runtime.'});
   }
   const token=random(),hash=await digest(token),run='server-'+crypto.randomUUID();
-  const inserted=await env.DB.prepare(`INSERT INTO worker_credentials(hash,account_id,expires_at,run_id,purpose,last_seen,last_activity)
-    SELECT ?,id,?,?,?,0,0 FROM accounts a WHERE id=? AND enabled=1 AND state='ready'
+  const inserted=await env.DB.prepare(`INSERT INTO worker_credentials(hash,account_id,expires_at,run_id,purpose,last_seen,last_activity,shared_worker)
+    SELECT ?,id,?,?,?,0,0,? FROM accounts a WHERE id=? AND enabled=1 AND state='ready'
       AND EXISTS(SELECT 1 FROM pool_lock WHERE id=1 AND key=? AND expires_at>?)
       AND (SELECT count(*) FROM worker_credentials WHERE account_id=a.id AND purpose=? AND expires_at>?)<?
-      RETURNING hash`).bind(hash,now()+90,run,purpose,id,key,now()+5,purpose,now(),limit).first();
+      RETURNING hash`).bind(hash,now()+90,run,purpose,purpose==='transfer'?1:0,id,key,now()+5,purpose,now(),limit).first();
   if(!inserted)return null;
   const invocation=serverWorkerInvocation(binary);
   const child=spawn(invocation.command,invocation.args,{env:childEnvironment(invocation.privateDisplay),stdio:['pipe','ignore','ignore'],windowsHide:true,detached:invocation.privateDisplay});
@@ -118,16 +121,20 @@ async function launch(env:Env,key:string,purpose:'browse'|'transfer',limit:numbe
 export async function runOnServer(env:Env,key:string,local:Local,demand:{files:number;auxiliary:boolean}|null,manualBrowse:boolean){
   const submitted:string[]=[];
   const counts=await env.DB.prepare(`SELECT count(*) FILTER(WHERE purpose='browse')::int AS browsers,
-      count(*) FILTER(WHERE purpose='transfer')::int AS transfers FROM worker_credentials WHERE account_id=? AND expires_at>?`)
-    .bind(id,now()).first<{browsers:number;transfers:number}>();
+      count(*) FILTER(WHERE purpose='transfer')::int AS transfers,
+      count(*) FILTER(WHERE shared_worker=1)::int AS shared FROM worker_credentials WHERE account_id=? AND expires_at>?`)
+    .bind(id,now()).first<{browsers:number;transfers:number;shared:number}>();
   const browse=manualBrowse||await env.DB.prepare(`SELECT 1 FROM browse_runtime WHERE manual_start_pending=1 OR EXISTS(
     SELECT 1 FROM source_pages WHERE attempts<3 AND (status='queued' OR status='running' AND lease_until<?))`).bind(now()).first();
-  if(browse&&!counts?.browsers){
-    const run=await launch(env,key,'browse',1);if(run)submitted.push(run);
-  }
   const desired=Math.min(local.max_workers,Math.max(Number(demand?.files??0),demand?.auxiliary?1:0));
-  for(let i=counts?.transfers??0;i<desired;i++){
-    const run=await launch(env,key,'transfer',local.max_workers);if(run)submitted.push(run);
+  let transfers=counts?.transfers??0;
+  let shared=counts?.shared??0;
+  for(let i=transfers;i<desired;i++){
+    const run=await launch(env,key,'transfer',local.max_workers);
+    if(run){submitted.push(run);transfers++;shared++;}
+  }
+  if(shouldLaunchDedicatedBrowse(!!browse,counts?.browsers??0,shared)){
+    const run=await launch(env,key,'browse',1);if(run)submitted.push(run);
   }
   return {state:submitted.length?'dispatched':'capacity',submitted,total:submitted.length+(counts?.browsers??0)+(counts?.transfers??0)};
 }

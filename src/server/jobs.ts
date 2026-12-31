@@ -119,7 +119,8 @@ export async function claimJob(env: Env, account: string, worker: string,sourceP
 async function reserveJob(env: Env,account:string,worker:string,sourceProtocol?:string){
   const claim=random(), hash=await digest(claim);
   // Serialize claim admission across worker hosts. Registered follow-up jobs
-  // do not occupy one of the four media transfer slots.
+  // do not occupy a transfer slot; the limit follows currently leased transfer
+  // credentials, including shared browse/transfer runners.
   const [,claimed]=await env.DB.batch([
     env.DB.prepare('SELECT pg_advisory_xact_lock(72814931)'),
     env.DB.prepare(`UPDATE jobs SET status='running',error=NULL,generation=generation+1,uploaded_bytes=CASE WHEN stage='uploading' THEN 0 ELSE uploaded_bytes END,claim_hash=?,worker_id=?,account_id=?,
@@ -128,9 +129,13 @@ async function reserveJob(env: Env,account:string,worker:string,sourceProtocol?:
     segments_done=NULL,segments_total=NULL,lease_until=?,attempts=attempts+1,updated_at=? WHERE id=(SELECT id FROM jobs
     WHERE ((status='queued' AND available_at<=?) OR (status='running' AND lease_until<?)) AND attempts<max_attempts AND ${workerTransferDue}
     AND (media_id IS NOT NULL OR (SELECT count(*) FROM jobs active WHERE active.media_id IS NULL
-      AND active.status IN ('running','pause_requested','cancel_requested') AND active.lease_until>=?)<4)
+      AND active.status IN ('running','pause_requested','cancel_requested') AND active.lease_until>=?) < greatest(1,(
+        SELECT count(*) FROM worker_credentials capacity
+        JOIN accounts capacity_account ON capacity_account.id=capacity.account_id
+        WHERE capacity.expires_at>? AND capacity_account.enabled=1
+          AND (capacity.purpose='transfer' OR capacity.shared_worker=1))) )
     AND ${sourceTransferCompatibleSql(sourceProtocol)}
-    ORDER BY priority DESC,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now(),now())]);
+    ORDER BY priority DESC,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`).bind(hash,worker,account,now()+90,now(),now(),now(),now(),now())]);
   const job=claimed.results[0] as unknown as Job|undefined;
   if(!job) return null;
   // Validate outside the admission lock and before handing out source details.
