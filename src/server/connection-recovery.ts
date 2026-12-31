@@ -22,3 +22,19 @@ export async function resumeConnectionJobs(env:Env,connectionId:string){
     SELECT id,'dashboard_connection_restored',json_build_object('generation',generation)::text,?||id,? FROM recovered`)
     .bind(now(),now(),connectionId,'dashboard-restored:'+crypto.randomUUID()+':',now()).run();
 }
+
+// Manual retry is scoped to one exact destination so a healthy connection can
+// release its stuck transfers without changing any other panel's job state.
+export async function resumePanelJobs(env:Env,panelId:string){
+  const result=await env.DB.prepare(`WITH recovered AS (
+    UPDATE jobs j SET status='queued',error=NULL,attempts=0,available_at=?,updated_at=?,claim_hash=NULL,lease_until=NULL,
+      worker_id=NULL,account_id=NULL
+    WHERE j.status IN ('blocked','failed') AND j.error='dashboard_authorization_required' AND j.panel_id=?
+      AND EXISTS(SELECT 1 FROM panels p JOIN connections c ON c.id=p.connection_id
+        WHERE p.id=j.panel_id AND p.enabled=1 AND c.status='connected') RETURNING id,generation)
+    INSERT INTO events(job_id,kind,data,dedupe,created_at)
+    SELECT id,'dashboard_connection_restored',json_build_object('generation',generation,'manual',true)::text,
+      ?||id,? FROM recovered RETURNING job_id`)
+    .bind(now(),now(),panelId,'dashboard-manual-retry:'+crypto.randomUUID()+':',now()).all<{job_id:string}>();
+  return result.results.length;
+}

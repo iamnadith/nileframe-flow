@@ -50,6 +50,7 @@ export async function authorizeMember(c:RequestContext,member:DashboardMember){
   }
   if(method==='GET'&&/^\/browse\/pages\/[^/]+$/.test(path))return;
   if(method==='POST'&&['/browse/pages','/browse/categories','/browse/quality','/browse/details'].includes(path))return;
+  if(method==='POST'&&path==='/jobs/retry-dashboard-blocked')return;
   if(method==='POST'&&path==='/browse/runner'){
     if(c.req.raw.body&&(await body(c)).desktop)denied();
     return;

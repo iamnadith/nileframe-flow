@@ -62,7 +62,7 @@ function sourceFailureText(code?:string|null){
 function FollowupAttention({job}:{job:Job}){
   if(!hasTransferAttention(job))return null;
   const reconnect=job.error==='dashboard_authorization_required';
-  return <p className="mt-1 max-w-64 break-words text-xs text-destructive">{reconnect?'Dashboard connection needs sign-in':job.error==='processing_failed'?'Media Panel processing failed':job.error==='panel_approval_required'?'Panel access needs confirmation':sourceFailureText(job.error)||job.error||'Follow-up needs attention'} · {reconnect?<Link className="underline" href="/?view=connections" onClick={event=>{if(!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey&&event.button===0){event.preventDefault();history.pushState(null,'','/?view=connections');window.dispatchEvent(new Event('flow-navigation'));}}}>Reconnect Dashboard</Link>:'Open Trace for recovery'}</p>;
+  return <p className="mt-1 max-w-64 break-words text-xs text-destructive">{reconnect?'Flow could not confirm this panel connection':job.error==='processing_failed'?'Media Panel processing failed':job.error==='panel_approval_required'?'Panel access needs confirmation':sourceFailureText(job.error)||job.error||'Follow-up needs attention'} · {reconnect?<Link className="underline" href="/?view=connections" onClick={event=>{if(!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey&&event.button===0){event.preventDefault();history.pushState(null,'','/?view=connections');window.dispatchEvent(new Event('flow-navigation'));}}}>Connections</Link>:'Open Trace for recovery'}</p>;
 }
 export function TransferTable({jobs,onTrace,onChange,title,extra}:{jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void;title:string;extra?:ReactNode}){
   const member=useMember();
@@ -72,8 +72,21 @@ export function TransferTable({jobs,onTrace,onChange,title,extra}:{jobs:Job[];on
     setPending(value=>({...value,[job.id]:true}));
     try{await action('/jobs/'+job.id+'/control',{operation});onChange();}finally{setPending(value=>({...value,[job.id]:false}));}
   }
+  async function retryDashboardBlocked(){
+    if(pending.dashboard)return;
+    setPending(value=>({...value,dashboard:true}));
+    try{
+      const result=await api<{queued:number;checked:number;failures:{panelId:string;error:string}[]}>('/jobs/retry-dashboard-blocked',{});
+      if(result.failures.length)toast.error(`${result.queued?`Requeued ${result.queued}; `:''}${result.failures.length} panel connection${result.failures.length===1?' could':'s could'} not be confirmed. ${result.failures[0].error}`);
+      else if(result.queued)toast.success(`Requeued ${result.queued} transfer${result.queued===1?'':'s'} after checking panel access.`);
+      else toast.message('No blocked Dashboard transfers were found.');
+      onChange();
+    }catch(error){toast.error(error instanceof Error?error.message:'Could not retry blocked transfers.');}
+    finally{setPending(value=>({...value,dashboard:false}));}
+  }
+  const hasDashboardBlocked=jobs.some(job=>['blocked','failed'].includes(job.status)&&job.error==='dashboard_authorization_required');
   return <section aria-label={title} className="min-w-0 overflow-hidden rounded-md border bg-background">
-    <header className="flex min-h-12 flex-wrap items-center justify-between gap-2 border-b px-3 py-2"><div className="flex items-center gap-2"><h2 className="text-sm font-medium">{title}</h2><Badge variant="outline">{jobs.length}</Badge></div>{extra}</header>
+    <header className="flex min-h-12 flex-wrap items-center justify-between gap-2 border-b px-3 py-2"><div className="flex items-center gap-2"><h2 className="text-sm font-medium">{title}</h2><Badge variant="outline">{jobs.length}</Badge></div><div className="flex flex-wrap items-center gap-2">{hasDashboardBlocked&&<Button type="button" variant="outline" size="sm" disabled={pending.dashboard} onClick={()=>void retryDashboardBlocked()}>{pending.dashboard?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<RefreshCw data-icon="inline-start"/>}Retry blocked transfers</Button>}{extra}</div></header>
     {!jobs.length?<Blank title="No transfers to show" description="Add a transfer or adjust your filters to see it here." icon={ArrowDownToLine}/>:<>
     <div className="hidden min-w-0 overflow-hidden xl:block"><Table>
       <TableHeader><TableRow><TableHead className="pl-3">Media</TableHead><TableHead>Status</TableHead><TableHead>Transfer progress</TableHead><TableHead className="hidden xl:table-cell">Metadata</TableHead><TableHead className="hidden lg:table-cell">Updated</TableHead><TableHead className="pr-3 text-right">Actions</TableHead></TableRow></TableHeader>

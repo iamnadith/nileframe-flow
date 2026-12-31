@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
+import {HTTPException} from 'hono/http-exception';
 import {connect,database} from '../src/server/database';
 import {dashboardTokens,DashboardAuthorizationError,getSettings,saveSettings} from '../src/server/connections';
 import {digest,now,seal} from '../src/server/security';
@@ -17,9 +18,9 @@ test('Dashboard rotating grants preserve authorization boundaries through failur
  for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort())await migration.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
  const env={DB:db,ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test',NILEFRAME_DASHBOARD_URL:'https://hub.example.test'} as Env;
  await saveSettings(env,{dashboard:env.NILEFRAME_DASHBOARD_URL!,clientId:'nf_client_'+'b'.repeat(32),clientSecret:'s'.repeat(43)});
- async function install(token='old'){
-  await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('fixture',?,'user','Fixture',?,0) ON CONFLICT(id) DO UPDATE SET status='connected',tokens=excluded.tokens,expires_at=0,refresh_lock=NULL,refresh_until=NULL")
-   .bind(env.NILEFRAME_DASHBOARD_URL!,await seal(env,{access_token:token,refresh_token:'refresh-'+token},'connection:fixture')).run();
+ async function install(token='old',clientId:string|null=null){
+  await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at,flow_client_id) VALUES('fixture',?,'user','Fixture',?,0,?) ON CONFLICT(id) DO UPDATE SET status='connected',tokens=excluded.tokens,expires_at=0,refresh_lock=NULL,refresh_until=NULL,flow_client_id=excluded.flow_client_id")
+   .bind(env.NILEFRAME_DASHBOARD_URL!,await seal(env,{access_token:token,refresh_token:'refresh-'+token},'connection:fixture'),clientId).run();
  }
  const status=()=>db.prepare("SELECT status,refresh_lock FROM connections WHERE id='fixture'").first<{status:string;refresh_lock:string|null}>();
  const fresh=()=>Response.json({access_token:'new',refresh_token:'replacement',expires_in:900});
@@ -38,6 +39,11 @@ test('Dashboard rotating grants preserve authorization boundaries through failur
   globalThis.fetch=async()=>{requests++;return fresh();};
   try{await assert.rejects(dashboardTokens(failingEnv(q=>q==='SELECT value FROM settings WHERE id=1'),'fixture'));assert.equal(requests,0);assert.equal((await status())?.status,'connected');assert.equal((await status())?.refresh_lock,null);}finally{globalThis.fetch=original;}
  });
+ await t.test('changed Flow client invalidates stale grant and is visible in the connection list',async()=>{
+  await install('old','nf_client_'+'c'.repeat(32));const original=globalThis.fetch;let requests=0;globalThis.fetch=async()=>{requests++;return fresh();};
+  try{await assert.rejects(dashboardTokens(env,'fixture'),DashboardAuthorizationError);assert.equal(requests,0);assert.equal((await status())?.status,'reauthorize');}
+  finally{globalThis.fetch=original;}
+ });
  await t.test('parallel instances rotate once and use the same replacement',async()=>{
   await install();const original=globalThis.fetch;let requests=0;globalThis.fetch=async()=>{requests++;return fresh();};
   try{const results=await Promise.all(Array.from({length:6},()=>dashboardTokens(env,'fixture')));assert.equal(requests,1);assert.ok(results.every(value=>value.token==='new'));}finally{globalThis.fetch=original;}
@@ -50,13 +56,30 @@ test('Dashboard rotating grants preserve authorization boundaries through failur
   await install();const original=globalThis.fetch;let requests=0,failures=0;globalThis.fetch=async()=>{requests++;return fresh();};
   try{const flaky=failingEnv(q=>q.startsWith('UPDATE connections SET tokens=')&&failures++===0,true);assert.equal((await dashboardTokens(flaky,'fixture')).token,'new');assert.equal(requests,1);}finally{globalThis.fetch=original;}
  });
- await t.test('lost or rejected refresh responses never replay the consumed grant',async()=>{
+ await t.test('ambiguous lost responses and invalid grants require sign-in, while Dashboard 5xx retries safely',async()=>{
   const original=globalThis.fetch;
   try{for(const response of ['network','invalid','server']){
    await install();let requests=0;globalThis.fetch=async()=>{requests++;if(response==='network')throw Error('Lost response');return Response.json({error:response==='invalid'?'invalid_grant':'temporarily_unavailable'},{status:response==='invalid'?400:503});};
-   await assert.rejects(dashboardTokens(env,'fixture'),DashboardAuthorizationError);
-   await assert.rejects(dashboardTokens(env,'fixture'),DashboardAuthorizationError);assert.equal(requests,1);assert.equal((await status())?.status,'reauthorize');
+   if(response==='server'){
+    for(let attempt=0;attempt<2;attempt++)await assert.rejects(dashboardTokens(env,'fixture'),(error:unknown)=>error instanceof HTTPException&&error.status===503);
+    assert.equal(requests,2);assert.equal((await status())?.status,'connected');assert.equal((await status())?.refresh_lock,null);
+   }else{
+    await assert.rejects(dashboardTokens(env,'fixture'),DashboardAuthorizationError);
+    await assert.rejects(dashboardTokens(env,'fixture'),DashboardAuthorizationError);assert.equal(requests,1);assert.equal((await status())?.status,'reauthorize');
+   }
   }}finally{globalThis.fetch=original;}
+ });
+ await t.test('invalid Flow client credentials do not disable each user connection',async()=>{
+  await install();const original=globalThis.fetch;let requests=0;globalThis.fetch=async()=>{requests++;return Response.json({error:'invalid_client'},{status:401});};
+  try{await assert.rejects(dashboardTokens(env,'fixture'),(error:unknown)=>error instanceof HTTPException&&error.status===503&&/application credentials/.test(error.message));
+   assert.equal(requests,1);assert.equal((await status())?.status,'connected');assert.equal((await status())?.refresh_lock,null);
+  }finally{globalThis.fetch=original;}
+ });
+ await t.test('unreadable error responses preserve the connected account',async()=>{
+  await install();const original=globalThis.fetch;globalThis.fetch=async()=>new Response(new ReadableStream({start(controller){controller.error(new Error('read failed'));}}),{status:503});
+  try{await assert.rejects(dashboardTokens(env,'fixture'),(error:unknown)=>error instanceof HTTPException&&error.status===503);
+   assert.equal((await status())?.status,'connected');assert.equal((await status())?.refresh_lock,null);
+  }finally{globalThis.fetch=original;}
  });
  await t.test('concurrent reconnect wins a successful old refresh',async()=>{
   await install();const original=globalThis.fetch;globalThis.fetch=async()=>{await install('callback');await db.prepare("UPDATE connections SET expires_at=? WHERE id='fixture'").bind(now()+900).run();return fresh();};

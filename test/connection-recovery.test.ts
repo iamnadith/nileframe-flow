@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
 import {connect,database} from '../src/server/database';
-import {blockUnavailableConnections,resumeConnectionJobs} from '../src/server/connection-recovery';
+import {blockUnavailableConnections,resumeConnectionJobs,resumePanelJobs} from '../src/server/connection-recovery';
 import {app} from '../src/server/index';
 import {digest,now} from '../src/server/security';
 import type {Env} from '../src/server/types';
@@ -18,10 +18,10 @@ test('Dashboard recovery preserves registered transfers and never clears unrelat
  const env={DB:db,ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test'} as Env;
  await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at,status) VALUES('connection','https://hub.example.test','fixture','Fixture','fixture',0,'reauthorize')").run();
  await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Fixture','https://panel.example.test',?,'admin')").bind(crypto.randomUUID()).run();
- async function insert(status='failed',error:string|null='request_failed'){
+ async function insert(status='failed',error:string|null='request_failed',panelId='panel'){
   const id=crypto.randomUUID();await db.prepare(`INSERT INTO jobs(id,asset_id,upload_id,source_key,source_url,quality,title,panel_id,status,stage,error,media_id,generation,bytes,uploaded_bytes,metadata,metadata_version,available_at,created_at,updated_at)
-   VALUES(?,?,?,?,'https://source.example.test/video','highest','Fixture','panel',?,'processing',?,'existing-media',7,1000,1000,?,4,0,1,1)`)
-   .bind(id,crypto.randomUUID(),crypto.randomUUID(),id,status,error,JSON.stringify({automatic:false,patch:{title:'My title'}})).run();return id;
+   VALUES(?,?,?,?,'https://source.example.test/video','highest','Fixture',?,?,'processing',?,'existing-media',7,1000,1000,?,4,0,1,1)`)
+   .bind(id,crypto.randomUUID(),crypto.randomUUID(),id,panelId,status,error,JSON.stringify({automatic:false,patch:{title:'My title'}})).run();return id;
  }
  const read=(id:string)=>db.prepare('SELECT * FROM jobs WHERE id=?').bind(id).first<Record<string,unknown>>();
  await t.test('legacy failures become blocked without losing receipts, bytes, or manual metadata',async()=>{
@@ -42,6 +42,19 @@ test('Dashboard recovery preserves registered transfers and never clears unrelat
   await Promise.all(Array.from({length:6},()=>resumeConnectionJobs(env,'connection')));
   const after=await read(id);assert.equal(after?.status,'queued');assert.equal(after?.error,null);assert.equal(after?.generation,7);assert.equal(after?.attempts,0);
   assert.equal(await db.prepare("SELECT count(*) AS n FROM events WHERE job_id=? AND kind='dashboard_connection_restored'").bind(id).first('n'),1);
+ });
+ await t.test('manual retry requeues only dashboard-blocked jobs for the exact panel',async()=>{
+  const otherPanel='other-panel',otherPanelId=crypto.randomUUID();
+  await db.prepare('INSERT INTO panels(id,connection_id,name,origin,installation_id,role,enabled) VALUES(?,?,?,?,?,?,1)')
+    .bind(otherPanel,'connection','Other fixture','https://other-panel.example.test',otherPanelId,'admin').run();
+  const selected=await insert('blocked','dashboard_authorization_required','panel');
+  const other=await insert('blocked','dashboard_authorization_required',otherPanel);
+  const queued=await resumePanelJobs(env,'panel');
+  assert.equal(queued,1);
+  assert.equal((await read(selected))?.status,'queued');
+  assert.equal((await read(selected))?.error,null);
+  assert.equal((await read(other))?.status,'blocked');
+  assert.equal((await read(other))?.error,'dashboard_authorization_required');
  });
  await t.test('overview counts transferred bytes once and exposes independent follow-up attention',async()=>{
   const session='s'.repeat(43);await db.prepare('INSERT INTO sessions VALUES(?,?)').bind(await digest(session),now()+3600).run();

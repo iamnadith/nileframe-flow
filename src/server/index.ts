@@ -20,7 +20,7 @@ import { z, ZodError } from 'zod';
 import type { ContextEnv } from './types';
 import { boundedJson, digest, externalJson, now, random, seal } from './security';
 import { DashboardAuthorizationError,destination, getSettings, getSettingsRecord, saveSettings, settingsInput, syncPanels, workerPanelEnabled } from './connections';
-import {resumeConnectionJobs} from './connection-recovery';
+import {resumeConnectionJobs,resumePanelJobs} from './connection-recovery';
 import { appendEvent, checkpoint, checkpointInput, claimJob, controlJob, createJob, jobInput, requireClaim,publicJob } from './jobs';
 import {localAdmin,localConnect} from './local-hosted';
 import {serverWorkerRoutes} from './server-workers';
@@ -218,6 +218,22 @@ app.get('/api/jobs',async c=>{
   return c.json({...(configurationId?{total,page,pageSize:100}:{}),...pollRows((await c.env.DB.prepare(`SELECT j.id,j.asset_id,j.upload_id,j.title,CASE WHEN j.metadata_status IN ('approved','synced','partial','conflict') THEN nullif(j.metadata::jsonb #>> '{patch,title}','') ELSE NULL END AS metadata_title,j.source_url,j.quality,j.reference_code,j.panel_id,j.status,j.stage,j.bytes,j.uploaded_bytes,j.total_bytes,j.segments_done,j.segments_total,j.media_id,j.metadata_status,j.error,j.updated_at,j.created_at,${metadataPublicStatusSql('t.status')} AS lookup_status FROM jobs j LEFT JOIN metadata_tasks t ON t.job_id=j.id WHERE j.panel_deleted_at=0 ${scope.sql} ${c.req.query('scope')==='metadata'?"AND j.media_id IS NOT NULL AND j.stage IN ('registered','processing','completed')":''} ${configurationSql} AND j.created_at<=? ORDER BY j.created_at DESC,j.id LIMIT 100 OFFSET ?`).bind(...scope.values,...(configurationId?[configurationId]:[]),cursor,configurationId?(page-1)*100:0).poll(revision).all()).results,revision)});
 });
 app.post('/api/jobs',async c=>{ const job=await createJob(c.env,jobInput.parse(await boundedJson(c.req.raw))); return c.json({job},201); });
+app.post('/api/jobs/retry-dashboard-blocked',async c=>{
+  const scope=panelScope(c,'j.panel_id');
+  const panels=(await c.env.DB.prepare(`SELECT DISTINCT j.panel_id FROM jobs j
+    WHERE j.panel_deleted_at=0 AND j.status IN ('blocked','failed') AND j.error='dashboard_authorization_required' ${scope.sql}`)
+    .bind(...scope.values).all<{panel_id:string}>()).results;
+  const results=await Promise.all(panels.map(async({panel_id})=>{
+    try{
+      await destination(c.env,panel_id);
+      return {panelId:panel_id,queued:await resumePanelJobs(c.env,panel_id),error:null};
+    }catch(error){
+      return {panelId:panel_id,queued:0,error:error instanceof HTTPException?error.message:'Flow could not verify this panel connection. Retry after checking Connections.'};
+    }
+  }));
+  return c.json({queued:results.reduce((total,result)=>total+result.queued,0),checked:results.length,
+    failures:results.filter(result=>result.error).map(result=>({panelId:result.panelId,error:result.error}))});
+});
 app.get('/api/jobs/:id',async c=>{
   const fields=c.req.query('view')==='trace'
     ?'id,asset_id,upload_id,media_id,panel_id,reference_code,source_url,sha256,object_key,metadata_revision,title,status,stage,error,bytes,uploaded_bytes,total_bytes,segments_done,segments_total'
