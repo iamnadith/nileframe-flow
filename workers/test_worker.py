@@ -3367,10 +3367,13 @@ class HostedSourceParityRegression(unittest.TestCase):
         return BeautifulSoup('<title>Source catalog</title><h1>Source catalog</h1>','html.parser')
 
     def test_all_custom_streams_use_source_root_referer_and_public_client_header(self):
-        for provider in ['JoysPorn','RexPorn','FullPorn','JOSPorn']:
+        paths={'JoysPorn':'/view/123','RexPorn':'/watch/123',
+               'FullPorn':'/videos/123/fixture','JOSPorn':'/videos/123-fixture'}
+        for provider,path in paths.items():
+            detail=runner.CUSTOM_SOURCE_SITES[provider]['root'].rstrip('/')+path
             with patch.object(runner,'_reference_media_open') as opened:
-                runner._curl_media_open(provider,'fixture',referer='detail-page',timeout=9)
-            opened.assert_called_once_with(provider,'fixture',timeout=9,deadline=None,cancel_check=None)
+                runner._curl_media_open(provider,'fixture',referer=detail,timeout=9)
+            opened.assert_called_once_with(provider,'fixture',referer=detail,timeout=9,deadline=None,cancel_check=None)
 
     def test_video_headers_accept_equivalent_duplicates_but_reject_html_and_partial_ranges(self):
         self.assertEqual(runner._source_media_type({'Content-Type':'video/mp4, application/octet-stream'}),'video/mp4')
