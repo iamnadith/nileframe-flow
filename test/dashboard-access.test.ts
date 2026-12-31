@@ -370,7 +370,12 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
     assert.equal((await call('/jobs')).status,401);
     const stored=await sql`SELECT tokens,status FROM connections WHERE id=${member.connectionId}`;
     assert.equal(stored[0].tokens,'');
-    assert.equal(stored[0].status,'disconnected');
+    assert.equal(stored[0].status,'removed');
+    const visible=await read<{connections:{id:string}[]}>('/connections',operator);
+    assert.equal(visible.connections.some(connection=>connection.id===member.connectionId),false,
+      'removed dashboard connections disappear from the Flow connection list');
+    assert.equal((await call('/connections/'+member.connectionId,undefined,'DELETE')).status,200,
+      'removing an already disconnected account remains safe');
     assert.equal((await sql`SELECT status FROM connections WHERE id=${localId}`)[0].status,'connected');
     assert.equal((await call('/settings',undefined,'GET',operator)).status,200);
   });

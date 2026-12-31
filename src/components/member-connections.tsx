@@ -13,8 +13,8 @@ import {Badge} from './ui/badge';
 import {Button} from './ui/button';
 import {Card,CardContent,CardDescription,CardHeader,CardTitle} from './ui/card';
 
-export function DisconnectAccount({id,name,onChange,own=false}:{
-  id:string;name:string;onChange:()=>void;own?:boolean;
+export function DisconnectAccount({id,name,onChange,own=false,removeFromFlow=false}:{
+  id:string;name:string;onChange:()=>void;own?:boolean;removeFromFlow?:boolean;
 }){
   const [busy,setBusy]=useState(false);
   async function disconnect(){
@@ -25,7 +25,8 @@ export function DisconnectAccount({id,name,onChange,own=false}:{
         location.replace('/?signIn='+(result.revoked?'disconnected':'revoke'));
         return;
       }
-      if(!result.revoked)toast.warning('Disconnected locally. Confirm revocation in Dashboard account settings.');
+      if(removeFromFlow)toast.success('The disconnected account was removed from Flow.');
+      else if(!result.revoked)toast.warning('Disconnected locally. Confirm revocation in Dashboard account settings.');
       else toast.success('The account has been disconnected.');
       onChange();
     }catch(error){toast.error(error instanceof Error?error.message:'Disconnection failed.');}
@@ -33,16 +34,16 @@ export function DisconnectAccount({id,name,onChange,own=false}:{
   }
   return <AlertDialog>
     <AlertDialogTrigger asChild>
-      <Button variant="ghost" size="sm" disabled={busy}><Link2Off data-icon="inline-start"/>Disconnect</Button>
+      <Button variant="ghost" size="sm" disabled={busy}><Link2Off data-icon="inline-start"/>{removeFromFlow?'Remove from Flow':'Disconnect'}</Button>
     </AlertDialogTrigger>
     <AlertDialogContent>
-      <AlertDialogHeader><AlertDialogTitle>Disconnect this account?</AlertDialogTitle>
-        <AlertDialogDescription className="wrap-anywhere">Flow will revoke the connection for {name} and stop using its panels.
+      <AlertDialogHeader><AlertDialogTitle>{removeFromFlow?'Remove this connection from Flow?':'Disconnect this account?'}</AlertDialogTitle>
+        <AlertDialogDescription className="wrap-anywhere">{removeFromFlow?'Flow will hide this disconnected Dashboard connection from the Connections list. Transfer history is preserved.':<>Flow will revoke the connection for {name} and stop using its panels.
           Transfers that depend on this connection will need authorization again. {own?'You will also be signed out. ':''}
-          Panel approvals and other accounts stay in place.</AlertDialogDescription>
+          Panel approvals and other accounts stay in place.</>}</AlertDialogDescription>
       </AlertDialogHeader>
       <AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel>
-        <AlertDialogAction variant="destructive" onClick={()=>void disconnect()}>Disconnect account</AlertDialogAction>
+        <AlertDialogAction variant="destructive" onClick={()=>void disconnect()}>{removeFromFlow?'Remove connection':'Disconnect account'}</AlertDialogAction>
       </AlertDialogFooter>
     </AlertDialogContent>
   </AlertDialog>;

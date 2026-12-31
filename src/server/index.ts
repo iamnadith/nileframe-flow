@@ -174,7 +174,7 @@ app.get('/api/connections',async c=>{
   const member=c.get('member');
   if(member)return c.json({connections:[{id:member.connectionId,name:member.name,dashboard:member.dashboard,status:'connected'}],panels:member.panels});
   return c.json({
-    connections:(await c.env.DB.prepare('SELECT id,dashboard,name,status,(flow_grant_id IS NOT NULL) AS delegated FROM connections').all()).results,
+    connections:(await c.env.DB.prepare("SELECT id,dashboard,name,status,(flow_grant_id IS NOT NULL) AS delegated FROM connections WHERE status<>'removed'").all()).results,
     panels:(await c.env.DB.prepare('SELECT id,connection_id,name,origin,role,enabled,installation_id FROM panels ORDER BY name').all()).results,
   });
 });
@@ -187,7 +187,7 @@ app.delete('/api/connections/:id',async c=>{
   const id=c.req.param('id');
   const [,result]=await c.env.DB.batch([
     ...connectionReplacement(c.env,id),
-    c.env.DB.prepare("UPDATE connections SET status='disconnected',tokens='',refresh_lock=NULL,refresh_until=NULL,flow_catalog_hash=NULL WHERE id=?").bind(id),
+    c.env.DB.prepare("UPDATE connections SET status='removed',tokens='',refresh_lock=NULL,refresh_until=NULL,flow_catalog_hash=NULL WHERE id=?").bind(id),
     c.env.DB.prepare('UPDATE panels SET enabled=0 WHERE connection_id=?').bind(id),
     c.env.DB.prepare('DELETE FROM sessions WHERE dashboard_connection=?').bind(id),
   ]);
