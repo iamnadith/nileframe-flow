@@ -11,18 +11,16 @@ test('Flow email and password is the normal sign-in when Flow email is configure
       methods:{password:true,google:true,passkey:true,email:true}},
     refresh(){},
   }));
-  assert.ok(html.indexOf('Sign in with Flow')<html.indexOf('First-time setup or panel account recovery'));
-  assert.match(html,/First-time setup or panel account recovery/);
-  assert.match(html,/Your Flow email and password remain separate/);
-  assert.match(html,/Connect Media Panel account/);
-  assert.doesNotMatch(html,/Sign in with email and password|Continue with Google|Sign in with a passkey/);
+  assert.match(html,/type="email"/);
+  assert.match(html,/Continue/);
+  assert.doesNotMatch(html,/type="password"|First-time setup|Connect Media Panel|Dashboard|<details/);
 });
 
 test('Flow email sign-in remains available without a connected Dashboard session',()=>{
   const html=renderToStaticMarkup(React.createElement(FlowLogin,{
     settings:{enabled:false,flowEmailPassword:true},refresh(){},
   }));
-  assert.match(html,/Sign in with Flow/);
+  assert.match(html,/Continue/);
   assert.doesNotMatch(html,/Dashboard sign-in options/);
 });
 
@@ -33,7 +31,7 @@ test('normal Flow provider buttons follow Flow configuration independently of Da
   }));
   const passwordOnly=render(false,false);
   assert.match(passwordOnly,/type="email"/);
-  assert.match(passwordOnly,/Sign in with Flow/);
+  assert.match(passwordOnly,/Continue/);
   assert.doesNotMatch(passwordOnly,/Continue with Google|Sign in with a Flow passkey|Opening Dashboard|\/oauth\/authorize/);
   const providers=render(true,true);
   assert.match(providers,/Continue with Google/);

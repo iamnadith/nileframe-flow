@@ -43,7 +43,13 @@ async function sendCode(env:Env,email:string,code:string){
       body:JSON.stringify({from:sender(env),to:[email],subject:'Your Nileframe Flow verification code',
         text:`Your Nileframe Flow verification code is ${code}. It expires in 10 minutes. If you did not request it, ignore this email.`})});
   }catch{throw new HTTPException(503,{message:'Flow could not send the verification email. Check the server email configuration and retry.'});}
-  if(!response.ok)throw new HTTPException(503,{message:'Flow could not send the verification email. Check the server email configuration and retry.'});
+  if(!response.ok){
+    console.warn('Flow verification email rejected',{status:response.status});
+    const detail=response.status===401?'The email service rejected the server API key.':response.status===403?'The email service refused the sender or recipient. Check sender-domain verification and testing restrictions.':response.status===429?'The email service rate limit was reached. Retry shortly.':'The email service rejected the verification message.';
+    throw new HTTPException(503,{message:detail});
+  }
+  const receipt=await response.json().catch(()=>null);
+  if(!receipt||typeof receipt.id!=='string'||!receipt.id)throw new HTTPException(503,{message:'The email service did not confirm message acceptance. Retry shortly.'});
 }
 async function reserveEmail(env:Env,connectionId:string){
   const time=now();
@@ -51,17 +57,23 @@ async function reserveEmail(env:Env,connectionId:string){
     WHERE connection_id=? AND (last_email_at IS NULL OR last_email_at<=?) RETURNING email`)
     .bind(time,connectionId,time-60).first<{email:string}>();
   if(!row)throw new HTTPException(429,{message:'Wait one minute before requesting another Flow verification code.'});
-  return row.email;
+  return {email:row.email,reservedAt:time};
 }
 async function createChallenge(env:Env,connectionId:string,email:string,purpose:Challenge['purpose']){
-  const address=await reserveEmail(env,connectionId),token=random(),code=randomInt(0,1_000_000).toString().padStart(6,'0'),time=now();
+  const reservation=await reserveEmail(env,connectionId),token=random(),code=randomInt(0,1_000_000).toString().padStart(6,'0'),time=now();
   const codeHash=await stableToken(env,'flow-email-auth-code',connectionId+':'+code);
   await env.DB.batch([
     env.DB.prepare('DELETE FROM flow_auth_challenges WHERE connection_id=? AND (used_at IS NOT NULL OR expires_at<=?)').bind(connectionId,time),
     env.DB.prepare(`INSERT INTO flow_auth_challenges(id_hash,connection_id,code_hash,purpose,expires_at,created_at)
       VALUES(?,?,?,?,?,?)`).bind(await digest(token),connectionId,codeHash,purpose,time+600,time),
   ]);
-  await sendCode(env,address,code);
+  try{await sendCode(env,reservation.email,code);}catch(error){
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM flow_auth_challenges WHERE id_hash=?').bind(await digest(token)),
+      env.DB.prepare('UPDATE flow_auth_accounts SET last_email_at=NULL WHERE connection_id=? AND last_email_at=?').bind(connectionId,reservation.reservedAt),
+    ]);
+    throw error;
+  }
   return token;
 }
 function publishChallenge(c:Ctx,token:string){
@@ -131,6 +143,13 @@ export async function startGoogleEmailProof(c:Ctx,identity:{subject:string;email
 }
 
 export const flowEmailAuthRoutes=new Hono<ContextEnv>();
+flowEmailAuthRoutes.post('/account/profile',async c=>{
+  const member=await currentMember(c);
+  await accountForMember(c,member);
+  const {name}=z.object({name:z.string().trim().min(1).max(120).refine(value=>!/[\u0000-\u001f\u007f]/.test(value),'Use a name without control characters.')}).strict().parse(await boundedJson(c.req.raw,2048));
+  await c.env.DB.prepare('UPDATE flow_auth_accounts SET display_name=?,updated_at=? WHERE connection_id=?').bind(name,now(),member.connectionId).run();
+  return c.json({name});
+});
 flowEmailAuthRoutes.get('/account/passkeys',async c=>{
   const member=await currentMember(c);
   const keys=await c.env.DB.prepare('SELECT id,name,created_at,last_used_at FROM flow_passkeys WHERE connection_id=? ORDER BY created_at,id')
@@ -245,6 +264,14 @@ async function requireAuthenticator(c:Ctx,id:string,code:string|undefined){
     throw new HTTPException(401,{message:'Enter a fresh code from your Flow authenticator app.'});
   }
 }
+flowEmailAuthRoutes.post('/auth/password/options',async c=>{
+  const {email}=z.object({email:emailInput}).strict().parse(await boundedJson(c.req.raw,1024));
+  await authAttemptLimit(c.env);
+  const account=await c.env.DB.prepare(`SELECT a.password_hash FROM flow_auth_accounts a JOIN connections c ON c.id=a.connection_id
+    WHERE lower(a.email)=? AND c.status='connected'`).bind(email).first<{password_hash:string|null}>();
+  if(!account)throw new HTTPException(401,{message:'Sign-in is unavailable for this email.'});
+  return c.json({passwordRequired:!!account.password_hash});
+});
 flowEmailAuthRoutes.post('/auth/password/start',async c=>{
   if(!flowEmailAuthEnabled(c.env))throw new HTTPException(503,{message:'Flow email verification is not configured on this server.'});
   const input=z.object({email:emailInput,password:z.string().max(256).optional()}).strict().parse(await boundedJson(c.req.raw,2048));
@@ -254,7 +281,7 @@ flowEmailAuthRoutes.post('/auth/password/start',async c=>{
     WHERE lower(a.email)=? AND c.status='connected'`).bind(input.email).first<Account>();
   if(!account){
     if(input.password)await passwordHash(input.password,'flow-unknown-account-salt');
-    return c.json({challengeRequired:true});
+    throw new HTTPException(401,{message:'Sign-in is unavailable for this email or password.'});
   }
   let purpose:Challenge['purpose']='setup';
   if(input.password){
@@ -330,9 +357,9 @@ flowEmailAuthRoutes.post('/auth/password/complete',async c=>{
 
 flowEmailAuthRoutes.get('/account/auth',async c=>{
   const member=await currentMember(c);
-  const account=await c.env.DB.prepare('SELECT email,password_hash,email_verified_at,totp_secret IS NOT NULL AS authenticator FROM flow_auth_accounts WHERE connection_id=?')
-    .bind(member.connectionId).first<{email:string;password_hash:string|null;email_verified_at:number|null;authenticator:boolean}>();
-  return c.json({email:account?.email??member.email,emailVerified:!!account?.email_verified_at,passwordEnabled:!!account?.password_hash,
+  const account=await c.env.DB.prepare('SELECT email,display_name,password_hash,email_verified_at,totp_secret IS NOT NULL AS authenticator FROM flow_auth_accounts WHERE connection_id=?')
+    .bind(member.connectionId).first<{email:string;display_name:string|null;password_hash:string|null;email_verified_at:number|null;authenticator:boolean}>();
+  return c.json({name:account?.display_name??member.name,email:account?.email??member.email,emailVerified:!!account?.email_verified_at,passwordEnabled:!!account?.password_hash,
     authenticatorEnabled:!!account?.authenticator,emailPasswordEnabled:flowEmailAuthEnabled(c.env)});
 });
 flowEmailAuthRoutes.post('/account/password/start',async c=>{

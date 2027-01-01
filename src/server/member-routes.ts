@@ -43,6 +43,7 @@ export async function authorizeMember(c:RequestContext,member:DashboardMember){
   const [,collection,id,action]=parts;
   if(member.installationOwner===true&&workerControlRoute(method,path))return;
   if(method==='GET'&&path==='/member/workers/status')return;
+  if(method==='POST'&&path==='/account/profile')return;
   if(method==='GET'&&path==='/account/auth'||method==='POST'&&['/account/password/start','/account/password/complete'].includes(path))return;
   if(method==='POST'&&['/account/authenticator/email','/account/authenticator/setup','/account/authenticator/enable','/account/authenticator/disable'].includes(path))return;
   if(method==='GET'&&path==='/account/passkeys'||method==='POST'&&['/account/passkeys/email','/account/passkeys/register/options','/account/passkeys/register/verify','/account/passkeys/remove'].includes(path))return;

@@ -8,15 +8,24 @@ import {api,useResource} from '@/lib/api';
 import type {DashboardMember} from '@/lib/flow-access';
 import {Alert,AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
-import {Card,CardContent,CardDescription,CardHeader,CardTitle} from './ui/card';
+import {Card,CardContent,CardHeader,CardTitle} from './ui/card';
 import {Field,FieldDescription,FieldGroup,FieldLabel} from './ui/field';
 import {Input} from './ui/input';
 
-type AuthState={authenticatorEnabled:boolean;email:string|null;emailVerified:boolean;passwordEnabled:boolean;emailPasswordEnabled:boolean};
+type AuthState={name:string;authenticatorEnabled:boolean;email:string|null;emailVerified:boolean;passwordEnabled:boolean;emailPasswordEnabled:boolean};
 
 export function AccountSecurity({member}:{member:DashboardMember}){
   const {data,error,refresh}=useResource<AuthState>('/account/auth',true,0);
   const [editing,setEditing]=useState(false),[busy,setBusy]=useState(false),[failure,setFailure]=useState(''),[sent,setSent]=useState(false);
+  const [savingName,setSavingName]=useState(false),[profileNotice,setProfileNotice]=useState('');
+  async function saveProfile(event:FormEvent<HTMLFormElement>){
+    event.preventDefault();if(savingName)return;
+    const name=String(new FormData(event.currentTarget).get('name')??'');
+    setSavingName(true);setProfileNotice('');
+    try{await api('/account/profile',{name});refresh();setProfileNotice('Name saved.');window.dispatchEvent(new Event('flow-access-changed'));}
+    catch(error){setProfileNotice(error instanceof Error?error.message:'Could not save your name.');}
+    finally{setSavingName(false);}
+  }
   async function start(){
     if(busy)return;setBusy(true);setFailure('');
     try{await api('/account/password/start',{});setEditing(true);setSent(true);}
@@ -34,8 +43,13 @@ export function AccountSecurity({member}:{member:DashboardMember}){
   }
   return <div className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(18rem,.7fr)]">
     <Card>
-      <CardHeader><CardTitle>Flow account</CardTitle><CardDescription>Flow sign-in uses the email address synchronized from your eligible Media Panel account.</CardDescription></CardHeader>
+      <CardHeader><CardTitle>Flow account</CardTitle></CardHeader>
       <CardContent className="flex flex-col gap-4">
+        {data&&<form onSubmit={saveProfile}><FieldGroup>
+          <Field><FieldLabel htmlFor="flow-profile-name">Name</FieldLabel><Input key={data.name} id="flow-profile-name" name="name" autoComplete="name" defaultValue={data.name} required maxLength={120}/></Field>
+          <Button type="submit" disabled={savingName}>{savingName?'Saving…':'Save name'}</Button>
+          {profileNotice&&<p role="status" className="text-sm">{profileNotice}</p>}
+        </FieldGroup></form>}
         <div className="grid gap-1"><span className="text-xs text-muted-foreground">Signed in as</span><span className="break-all text-sm font-medium">{data?.email||member.email||member.name}</span></div>
         <div className="flex flex-col gap-2"><span className="text-xs text-muted-foreground">Accessible panels</span>
           {member.panels.map(panel=><div key={panel.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border p-3">
@@ -46,7 +60,7 @@ export function AccountSecurity({member}:{member:DashboardMember}){
       </CardContent>
     </Card>
     <Card>
-      <CardHeader><CardTitle>Flow sign-in security</CardTitle><CardDescription>Email and password are managed by Flow. Every password sign-in requires an email verification code.</CardDescription></CardHeader>
+      <CardHeader><CardTitle>Flow sign-in security</CardTitle></CardHeader>
       <CardContent className="flex flex-col gap-3">
         {error&&<Alert variant="destructive"><AlertDescription>{error.message}</AlertDescription></Alert>}
         {failure&&<Alert variant="destructive"><AlertDescription role="alert">{failure}</AlertDescription></Alert>}

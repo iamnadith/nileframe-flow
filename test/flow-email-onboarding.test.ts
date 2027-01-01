@@ -21,8 +21,8 @@ test('an email without a connected Flow account does not send an OTP or establis
   const app=new Hono<ContextEnv>();app.route('/',flowEmailAuthRoutes);
   const response=await app.request('/auth/password/start',{method:'POST',headers:{'content-type':'application/json'},
     body:JSON.stringify({email:'not-linked@example.test'})},env);
-  assert.equal(response.status,200);
-  assert.deepEqual(await response.json(),{challengeRequired:true},'Keep account discovery private');
+  assert.equal(response.status,401);
+  assert.equal(await response.text(),'Sign-in is unavailable for this email or password.');
   assert.equal(response.headers.getSetCookie().length,0);
   assert.equal(providerRequests,0,'This path never reaches the mail provider');
 });

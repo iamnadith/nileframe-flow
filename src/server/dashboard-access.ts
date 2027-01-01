@@ -73,10 +73,11 @@ export async function memberCatalog(env:Env,connectionId:string,data:LiveAccess)
   return {hash,statement};
 }
 
-type Binding={subject:string;dashboard:string;flow_grant_id:string;flow_client_id:string;flow_catalog_hash:string|null};
+type Binding={subject:string;dashboard:string;flow_grant_id:string;flow_client_id:string;flow_catalog_hash:string|null;display_name:string|null};
 async function resolveMember(env:Env,connectionId:string,grantId:string){
-  const binding=await env.DB.prepare(`SELECT subject,dashboard,flow_grant_id,flow_client_id,flow_catalog_hash
-    FROM connections WHERE id=? AND flow_grant_id=? AND status='connected'`).bind(connectionId,grantId).first<Binding>();
+  const binding=await env.DB.prepare(`SELECT c.subject,c.dashboard,c.flow_grant_id,c.flow_client_id,c.flow_catalog_hash,a.display_name
+    FROM connections c LEFT JOIN flow_auth_accounts a ON a.connection_id=c.id
+    WHERE c.id=? AND c.flow_grant_id=? AND c.status='connected'`).bind(connectionId,grantId).first<Binding>();
   if(!binding)return null;
   let access:LiveAccess|null,credential:string;
   try{
@@ -102,7 +103,9 @@ async function resolveMember(env:Env,connectionId:string,grantId:string){
   // the same panel catalog. A previous failed claim can leave a job blocked
   // after the user has already restored access to that exact panel.
   await resumeConnectionJobs(env,connectionId);
-  return {member:memberFrom(access,connectionId),token:credential};
+  const member=memberFrom(access,connectionId);
+  if(binding.display_name)member.name=binding.display_name;
+  return {member,token:credential};
 }
 
 // Collapse simultaneous requests for a single grant. A subsequent request

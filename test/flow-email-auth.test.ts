@@ -46,7 +46,7 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
   app.route('/',flowEmailAuthRoutes);
   app.route('/',flowGoogleRoutes);
 
-  let code='',accessEnabled=true,emails=0,liveEmail='member@example.test';
+  let code='',accessEnabled=true,emails=0,liveEmail='member@example.test',mailStatus=200;
   const googleKeys=await generateKeyPair('RS256'),googleJwk=await exportJWK(googleKeys.publicKey);googleJwk.kid='fixture-google';
   let googleNonce='',pkce='',googleSubject='google-member',exchanges=0;
   const previous=globalThis.fetch;
@@ -64,6 +64,7 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
         .setIssuer('https://accounts.google.com').setIssuedAt().setExpirationTime('5m').sign(googleKeys.privateKey)});
     }
     if(url.origin==='https://api.resend.com'){
+      if(mailStatus!==200)return Response.json({error:'fixture rejection'},{status:mailStatus});
       const body=await request.json() as {to:string[];text:string};
       assert.deepEqual(body.to,['member@example.test']);
       code=body.text.match(/code is (\d{6})/)?.[1]??'';assert.match(code,/^\d{6}$/);emails++;
@@ -297,6 +298,32 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
     accessEnabled=true;await db.prepare("UPDATE connections SET status='connected' WHERE id='connection'").run();
   });
 
+  await t.test('all email challenges reject provider failure and release failed-send cooldowns',async()=>{
+    for(const path of ['/auth/password/start','/account/password/start','/account/authenticator/email','/account/passkeys/email']){
+      await clearCooldown();
+      const before=await db.prepare('SELECT count(*)::int n FROM flow_auth_challenges').first<number>('n');
+      mailStatus=403;
+      try{
+        const failed=await call(path,path==='/auth/password/start'?{email:'member@example.test'}:{});
+        assert.equal(failed.response.status,503,path);
+        assert.match(String(failed.body.error),/sender or recipient/);
+        assert.equal(challengeCookie(failed.cookie),'');
+        assert.equal(await db.prepare('SELECT count(*)::int n FROM flow_auth_challenges').first<number>('n'),before);
+        assert.equal(await db.prepare("SELECT last_email_at FROM flow_auth_accounts WHERE connection_id='connection'").first('last_email_at'),null);
+      }finally{mailStatus=200;}
+      const retried=await call(path,path==='/auth/password/start'?{email:'member@example.test'}:{});
+      assert.equal(retried.response.status,200,path);assert.ok(challengeCookie(retried.cookie));
+    }
+  });
+  await t.test('profile names are owned by the signed-in Flow account without altering panel identity',async()=>{
+    const before=await db.prepare("SELECT subject,name FROM connections WHERE id='connection'").first();
+    const saved=await call('/account/profile',{name:'  Flow Display Name  '});
+    assert.equal(saved.response.status,200);assert.deepEqual(saved.body,{name:'Flow Display Name'});
+    assert.equal((await call('/account/auth')).body.name,'Flow Display Name');
+    assert.deepEqual(await db.prepare("SELECT subject,name FROM connections WHERE id='connection'").first(),before);
+    for(const input of [{name:''},{name:'x'.repeat(121)},{name:'unsafe\u0000name'},{name:'Name',connectionId:'other'},{name:'Name',role:'superadmin'}])
+      assert.equal((await call('/account/profile',input)).response.status,400);
+  });
   await t.test('verified email reconnect resets stale credentials and rejects cross-account collisions atomically',async()=>{
     const before=await db.prepare('SELECT password_hash FROM flow_auth_accounts WHERE connection_id=?').bind('connection').first('password_hash');
     await db.batch(syncFlowAuthIdentity(env,'connection','MEMBER@example.test'));
