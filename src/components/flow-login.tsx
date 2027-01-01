@@ -11,7 +11,7 @@ import {Input} from './ui/input';
 
 const subscribeGoogleReturn=(refresh:()=>void)=>{window.addEventListener('popstate',refresh);return()=>window.removeEventListener('popstate',refresh);};
 const googleReturn=()=>new URLSearchParams(window.location.search).get('flowGoogle')??'';
-function FlowEmailSignIn({refresh,providerProof=false}:{refresh:()=>void;providerProof?:boolean}){
+function FlowEmailSignIn({refresh,providerProof=false,onLink}:{refresh:()=>void;providerProof?:boolean;onLink?:()=>void}){
   const outcome=useSyncExternalStore(subscribeGoogleReturn,googleReturn,()=>'');
   const [selectedStage,setStage]=useState<'credentials'|'code'|'password'|null>(providerProof?'code':null);
   const stage=selectedStage??(outcome==='verify'?'code':'credentials');
@@ -51,11 +51,12 @@ function FlowEmailSignIn({refresh,providerProof=false}:{refresh:()=>void;provide
   return <form onSubmit={stage==='credentials'?begin:stage==='code'?verify:setPassword}>
     <fieldset disabled={busy} className="min-w-0"><FieldGroup>
       {stage==='credentials'?<>
-        <Field><FieldLabel htmlFor="flow-email">Email</FieldLabel><Input id="flow-email" name="email" type="email" autoComplete="username" autoCapitalize="none" spellCheck={false} required maxLength={254}/></Field>
+        <Field><FieldLabel htmlFor="flow-email">Email</FieldLabel><Input id="flow-email" name="email" type="email" autoComplete="username" autoCapitalize="none" spellCheck={false} required maxLength={254}/><FieldDescription>First time here? Connect your Media Panel account below before requesting a Flow verification code.</FieldDescription></Field>
         <Field><FieldLabel htmlFor="flow-password">Password</FieldLabel><Input id="flow-password" name="password" type="password" autoComplete="current-password" minLength={12} maxLength={256} placeholder="Leave blank to set or reset your password by email"/></Field>
         <Button type="submit" className="w-full">{busy?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<Mail data-icon="inline-start"/>}{busy?'Sending verification…':'Sign in with Flow'}</Button>
       </>:stage==='code'?<>
-        <Field><FieldLabel htmlFor="flow-code">Email verification code</FieldLabel><Input id="flow-code" name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required/><FieldDescription>Enter the six-digit code sent to {email||'your Flow email'}.</FieldDescription></Field>
+        <Field><FieldLabel htmlFor="flow-code">Email verification code</FieldLabel><Input id="flow-code" name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required/><FieldDescription>If {email||'your email'} is linked to a connected Flow account, a six-digit code will arrive. Check spam as well. A first-time account must be connected before Flow can send its code.</FieldDescription></Field>
+        {onLink&&<Button type="button" variant="outline" onClick={onLink}>Connect your panel account</Button>}
         <Button type="submit" className="w-full">{busy?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<ShieldCheck data-icon="inline-start"/>}{busy?'Checking code…':'Verify email'}</Button>
         <button type="button" className="self-center text-xs underline underline-offset-4" onClick={()=>{setFailure('');setStage('credentials');}}>Use a different email or password</button>
       </>:<>
@@ -112,6 +113,7 @@ function PanelIdentityLink({settings}:{settings:DashboardLogin}){
 }
 
 export function FlowLogin({settings,refresh}:{settings?:DashboardLogin;refresh:()=>void}){
+  const [linkOpen,setLinkOpen]=useState(false);
   const [googlePending,setGooglePending]=useState(false),[googleError,setGoogleError]=useState('');
   const [passkeyPending,setPasskeyPending]=useState(false),[proofVersion,setProofVersion]=useState(0);
   async function passkey(){
@@ -135,8 +137,8 @@ export function FlowLogin({settings,refresh}:{settings?:DashboardLogin;refresh:(
     {settings.flowPasskeys&&<Button variant="outline" disabled={passkeyPending} onClick={()=>void passkey()}>{passkeyPending?'Checking passkey…':'Sign in with a Flow passkey'}</Button>}
     {settings.flowGoogle&&<Button variant="outline" disabled={googlePending} onClick={()=>void google()}>{googlePending?'Opening Google…':'Continue with Google'}</Button>}
     {googleError&&<Alert variant="destructive"><AlertDescription role="alert">{googleError}</AlertDescription></Alert>}
-    <FlowEmailSignIn key={proofVersion} providerProof={proofVersion>0} refresh={refresh}/>
-    {settings.enabled&&settings.dashboard&&<details className="group rounded-md border px-3 py-2.5">
+    <FlowEmailSignIn key={proofVersion} providerProof={proofVersion>0} refresh={refresh} onLink={settings.enabled&&settings.dashboard?()=>setLinkOpen(true):undefined}/>
+    {settings.enabled&&settings.dashboard&&<details open={linkOpen} onToggle={event=>setLinkOpen(event.currentTarget.open)} className="group rounded-md border px-3 py-2.5">
       <summary className="cursor-pointer text-sm font-medium">First-time setup or panel account recovery</summary>
       <div className="mt-3 flex min-w-0 flex-col gap-3 border-t pt-3">
         <p className="text-xs leading-relaxed text-muted-foreground">
