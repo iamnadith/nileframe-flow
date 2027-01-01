@@ -25,7 +25,7 @@ import { DashboardAuthorizationError,destination, getSettings, getSettingsRecord
 import {resumeConnectionJobs,resumePanelJobs} from './connection-recovery';
 import { appendEvent, checkpoint, checkpointInput, claimJob, controlJob, createJob, jobInput, requireClaim,publicJob } from './jobs';
 import {localAdmin,localConnect} from './local-hosted';
-import {serverWorkerRoutes} from './server-workers';
+import {memberWorkerStatusRoutes,serverWorkerRoutes} from './server-workers';
 import { githubRoutes, exchangeRunner } from './github';
 import { uploadRoutes } from './uploads';
 import {browseRoutes,browseWorkerRoutes} from './browse';
@@ -112,6 +112,7 @@ app.get('/api/health',async c=>{
 });
 app.route('/api/github',githubRoutes);
 app.route('/api/server-workers',serverWorkerRoutes);
+app.route('/api',memberWorkerStatusRoutes);
 app.route('/api/server-workers',localAdmin);
 app.route('/api/worker/local',localConnect);
 app.route('/api',browseRoutes);
@@ -220,7 +221,7 @@ app.get('/api/overview',async c=>{
     c.env.DB.prepare(`SELECT CASE WHEN media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' THEN 'transferred' ELSE status END AS status,count(*) AS total,sum(bytes) AS bytes,sum(uploaded_bytes) AS uploaded_bytes FROM jobs WHERE panel_deleted_at=0 ${scope.sql} GROUP BY 1
       UNION ALL SELECT 'followup_attention',count(*),0,0 FROM jobs WHERE media_id IS NOT NULL AND stage IN ('registered','processing','completed') AND status<>'cancelled' AND panel_deleted_at=0 ${scope.sql} AND (error IS NOT NULL OR status IN ('failed','blocked'))`).bind(...scope.values,...scope.values),
     c.env.DB.prepare(`SELECT id,title,status,stage,bytes,uploaded_bytes,total_bytes,segments_done,segments_total,updated_at,metadata_status,reference_code,asset_id,upload_id,media_id,error,panel_id FROM jobs WHERE panel_deleted_at=0 ${scope.sql} ORDER BY updated_at DESC LIMIT 12`).bind(...scope.values),
-    c.get('member')?c.env.DB.prepare('SELECT 1 WHERE false'):c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed' AND (id NOT LIKE 'local:%' OR enabled=1 AND checked_at>?)").bind(now()-90),
+    c.get('member')&&!c.get('member')?.installationOwner?c.env.DB.prepare('SELECT 1 WHERE false'):c.env.DB.prepare("SELECT id,login,repository,state,enabled FROM accounts WHERE state<>'removed' AND (id NOT LIKE 'local:%' OR enabled=1 AND checked_at>?)").bind(now()-90),
     c.env.DB.prepare(`SELECT count(*) AS total,coalesce(sum(enabled),0) AS enabled FROM watchers WHERE true ${scope.sql}`).bind(...scope.values)]);
   return c.json({counts:counts.results,recent:recent.results,workers:workers.results,watchers:watchers.results[0]});
 });

@@ -56,6 +56,18 @@ serverWorkerRoutes.get('/',async c=>{
   return c.json({available:!!python(),devices:devices.results,mode:row?.enabled?'server':row?.state==='standby'||!row?'github':row.state,
     limit:row?.max_workers??1,error:row?.last_error,runs:runs?.results??[]});
 });
+export const memberWorkerStatusRoutes=new Hono<ContextEnv>();
+memberWorkerStatusRoutes.get('/member/workers/status',async c=>{
+  const member=c.get('member');
+  if(!member)throw new HTTPException(401);
+  const ids=JSON.stringify(member.panels.map(panel=>panel.id));
+  const counts=await c.env.DB.prepare(`SELECT count(*) FILTER(WHERE status='queued')::int AS queued,
+    count(*) FILTER(WHERE status IN ('running','pause_requested','cancel_requested'))::int AS running,
+    count(*) FILTER(WHERE status IN ('failed','blocked'))::int AS failed
+    FROM jobs WHERE panel_deleted_at=0 AND panel_id IN (SELECT jsonb_array_elements_text(?::jsonb))`).bind(ids)
+    .first<{queued:number;running:number;failed:number}>();
+  return c.json({memberScoped:true,panelCount:member.panels.length,queued:counts?.queued??0,running:counts?.running??0,failed:counts?.failed??0});
+});
 serverWorkerRoutes.post('/',async c=>{
   const {mode,limit}=config.parse(await boundedJson(c.req.raw));
   if(mode==='server'){

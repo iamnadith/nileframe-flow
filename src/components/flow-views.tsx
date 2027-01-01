@@ -291,8 +291,35 @@ function ReservationDetails({account}:{account:WorkerAccount}){
 type ExecutionMode='github'|'server'|'paused'|'mixed'|'local-only';
 type WorkerSettings={mode:ExecutionMode;limit:number;available:boolean;error:string|null;
   devices:{id:string;login:string;checked_at:number}[];runs:{purpose:string;run_id:string}[]};
+type MemberWorkerStatus={memberScoped:true;panelCount:number;queued:number;running:number;failed:number};
 
-export function WorkersView({onChange}:{onChange:()=>void}){
+export function WorkersView({member,onChange}:{member?:import('../lib/flow-access').DashboardMember;onChange:()=>void}){
+  if(member&&!member.installationOwner)return <MemberWorkersView/>;
+  return <OperatorWorkersView onChange={onChange}/>;
+}
+function MemberWorkersView(){
+  const status=useResource<MemberWorkerStatus>('/member/workers/status',true,10000);
+  const [retrying,setRetrying]=useState(false);
+  async function retry(){
+    if(retrying)return;setRetrying(true);
+    try{const result=await api<{queued:number;failures:{error:string}[]}>('/jobs/retry-dashboard-blocked',{});
+      if(result.failures.length)toast.error(result.failures[0].error);else toast.success(`${result.queued} transfer(s) requeued after panel verification.`);
+      status.refresh();window.dispatchEvent(new Event('flow-refresh'));
+    }catch(error){toast.error(error instanceof Error?error.message:'Could not retry transfers.');}finally{setRetrying(false);}
+  }
+  return <section className="min-w-0 rounded-lg border p-4">
+    <h2 className="font-semibold">Workers for your panels</h2>
+    <p className="mt-1 text-sm text-muted-foreground">Worker activity is shared across Flow. These counts include only your accessible panels.</p>
+    <div className="mt-3 flex flex-wrap gap-2"><Button variant="outline" disabled={retrying} onClick={()=>void retry()}>{retrying?'Checking panel access…':'Retry connection-blocked transfers'}</Button><Button variant="outline" asChild><Link href="/?view=transfers">Manage your transfers</Link></Button></div>
+    {status.data?<><p className="mt-3 text-xs text-muted-foreground">{status.data.panelCount} accessible panel{status.data.panelCount===1?'':'s'}</p>
+      <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+        <div className="rounded-md border p-3"><div className="text-xs text-muted-foreground">Queued</div><div className="text-lg font-semibold">{status.data.queued}</div></div>
+        <div className="rounded-md border p-3"><div className="text-xs text-muted-foreground">Running</div><div className="text-lg font-semibold">{status.data.running}</div></div>
+        <div className="rounded-md border p-3"><div className="text-xs text-muted-foreground">Needs attention</div><div className="text-lg font-semibold">{status.data.failed}</div></div>
+      </div></>:status.error?<p className="mt-3 text-sm text-destructive">{status.error.message}</p>:<p className="mt-3 text-sm text-muted-foreground">Loading worker activity…</p>}
+  </section>;
+}
+function OperatorWorkersView({onChange}:{onChange:()=>void}){
   const execution=useResource<WorkerSettings>('/server-workers',true,10000);
   const settings=execution.data;
   const external=settings?.mode==='github'||settings?.mode==='mixed'||settings?.mode==='local-only';

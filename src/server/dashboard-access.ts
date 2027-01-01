@@ -10,6 +10,7 @@ import type {Env} from './types';
 const liveAccess=z.object({
   issuer:z.string(),clientId:z.string(),subject:z.string().min(1).max(512),grantId:z.uuid(),
   name:z.string().min(1).max(512),email:z.string().nullable(),panelMode:z.enum(['selected','all']).optional(),
+  installationOwner:z.boolean().optional(),
   panels:z.array(z.object({
     id:z.uuid(),name:z.string().min(1).max(200),origin:z.string(),role:z.enum(['admin','superadmin']),
     verificationRequired:z.boolean().optional(),
@@ -42,7 +43,7 @@ export async function dashboardAccess(env:Env,issuer:string,clientId:string,toke
 }
 
 export function memberFrom(data:LiveAccess,connectionId:string):DashboardMember{
-  return {name:data.name,email:data.email,dashboard:data.issuer,connectionId,panelMode:data.panelMode,panels:data.panels.map(panel=>({
+  return {name:data.name,email:data.email,dashboard:data.issuer,connectionId,panelMode:data.panelMode,installationOwner:data.installationOwner===true,panels:data.panels.map(panel=>({
     ...panel,id:connectionId+':'+panel.id,installation_id:panel.id,enabled:1,connection_id:connectionId,
   }))};
 }

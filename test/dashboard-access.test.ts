@@ -43,6 +43,7 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
   const env={DB:db,SETUP_KEY:random(),ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:origin,NILEFRAME_DASHBOARD_URL:issuer} as Env;
   const clientSecret=random(),access='nf_at_'+random(),refresh='nf_rt_'+random();
   let identity={clientId,issuer,grantId,subject:'member',email:'member@example.test',name:'Member',panels:[panel]};
+  let installationOwner=false;
   let availability=200,authorization='',exchanges=0,revocations=0,memberCookie='',member:DashboardMember;
   const endpoints:string[]=[];
   t.mock.method(globalThis,'fetch',async(input:RequestInfo|URL,init?:RequestInit)=>{
@@ -67,7 +68,7 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
       }
       case '/api/v1/flow/access':
         assert.equal(request.headers.get('authorization'),'Bearer '+access);
-        return Response.json(availability===200?identity:{error:'unavailable'},{status:availability});
+        return Response.json(availability===200?{...identity,installationOwner}:{error:'unavailable'},{status:availability});
       case '/api/v1/oauth/revoke':
         assert.equal(new URLSearchParams(await request.text()).get('token'),refresh);
         revocations++;
@@ -243,6 +244,18 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
     assert.equal((await call('/watcher-configurations',{panelId:member.panels[0].id,adoptWatcherId:'outside'})).status,403);
     assert.deepEqual([...new Set(endpoints.slice(before))],['/api/v1/flow/access']);
   });
+  await t.test('live application ownership grants worker controls and its revocation immediately removes them',async()=>{
+    assert.equal((await call('/server-workers')).status,403);
+    installationOwner=true;
+    assert.equal((await call('/server-workers')).status,200);
+    assert.equal((await read<FlowAccessStatus>('/auth/status')).member?.installationOwner,true);
+    assert.equal((await call('/settings')).status,403,'Worker ownership does not unlock installation settings');
+    assert.equal((await call('/jobs/outside')).status,403,'Worker ownership preserves panel isolation');
+    installationOwner=false;
+    assert.equal((await call('/server-workers')).status,403,'Subsequent requests use the live claim, not a cached owner flag');
+    assert.equal((await read<FlowAccessStatus>('/auth/status')).member?.installationOwner,false);
+  });
+
   await t.test('workers check grants independently and keep the original job through temporary and scoped denials',async()=>{
     await sql`INSERT INTO accounts(id,login,token,updated_at) VALUES('worker','fixture','mock',0)`;
     await sql`UPDATE jobs SET status='paused' WHERE id='outside'`;

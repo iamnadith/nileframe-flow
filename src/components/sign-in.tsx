@@ -4,7 +4,7 @@ import {createContext,useContext,useEffect,useState,useSyncExternalStore,type Fo
 import {ArrowRight,Eye,EyeOff,LoaderCircle} from 'lucide-react';
 import Link from 'next/link';
 import {api,useResource} from '@/lib/api';
-import type {DashboardMember,DashboardLogin,FlowAccessStatus,LoginMethods} from '@/lib/flow-access';
+import type {DashboardMember,DashboardLogin,FlowAccessStatus} from '@/lib/flow-access';
 import {Alert,AlertDescription,AlertTitle} from './ui/alert';
 import {Button} from './ui/button';
 import {Field,FieldDescription,FieldGroup,FieldLabel} from './ui/field';
@@ -77,7 +77,7 @@ function OperatorForm({setup,refresh}:{setup:boolean;refresh:()=>void}){
   </FieldGroup></fieldset></form>;
 }
 
-export function AccessGate({children}:{children:ReactNode;operatorOnly?:boolean}){
+export function AccessGate({children,operatorOnly=false}:{children:ReactNode;operatorOnly?:boolean}){
   const dark=useFlowTheme();
   useEffect(()=>{document.documentElement.classList.toggle('dark',dark);},[dark]);
   // Read auth state once on entry. Global workspace refresh events and polling
@@ -94,6 +94,7 @@ export function AccessGate({children}:{children:ReactNode;operatorOnly?:boolean}
     };
   },[refresh]);
   if(data?.authenticated&&!error){
+    if(operatorOnly&&data.member&&!data.member.installationOwner)return <main className="flow-auth mx-auto flex min-h-svh w-full max-w-sm flex-col justify-center gap-4 p-6"><Alert><AlertTitle>Installation owner access required</AlertTitle><AlertDescription>Worker desktops are managed by this Flow installation’s owner.</AlertDescription></Alert><Link className="text-sm underline" href="/">Return to Flow</Link></main>;
     // Do not reuse another account's cached query results, drafts or dialogs.
     const identity=data.member?JSON.stringify([data.member.connectionId,data.member.panels.map(panel=>[panel.id,panel.role])]):'operator';
     return <Account.Provider key={identity} value={data.member}>{children}</Account.Provider>;

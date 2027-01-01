@@ -3,6 +3,7 @@ export type DashboardMember={
   email:string|null;
   dashboard:string;
   connectionId:string;
+  installationOwner?:boolean;
   panelMode?:'selected'|'all';
   panels:{
     id:string;installation_id:string;connection_id:string;name:string;origin:string;role:'admin'|'superadmin';enabled:1;

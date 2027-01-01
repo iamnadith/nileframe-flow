@@ -3,6 +3,7 @@ import {HTTPException} from 'hono/http-exception';
 import type {DashboardMember} from '../lib/flow-access';
 import {boundedJson} from './security';
 import type {ContextEnv} from './types';
+import {workerControlRoute} from './worker-access';
 
 type RequestContext=Context<ContextEnv>;
 export function panelScope(c:RequestContext,column='panel_id'){
@@ -40,6 +41,8 @@ export async function authorizeMember(c:RequestContext,member:DashboardMember){
   if(/%2f|%5c|%00/i.test(path))denied();
   const parts=path.split('/').map(value=>decodeURIComponent(value));
   const [,collection,id,action]=parts;
+  if(member.installationOwner===true&&workerControlRoute(method,path))return;
+  if(method==='GET'&&path==='/member/workers/status')return;
   if(method==='GET'&&path==='/account/auth'||method==='POST'&&['/account/password/start','/account/password/complete'].includes(path))return;
   if(method==='POST'&&['/account/authenticator/email','/account/authenticator/setup','/account/authenticator/enable','/account/authenticator/disable'].includes(path))return;
   if(method==='GET'&&path==='/account/passkeys'||method==='POST'&&['/account/passkeys/email','/account/passkeys/register/options','/account/passkeys/register/verify','/account/passkeys/remove'].includes(path))return;
