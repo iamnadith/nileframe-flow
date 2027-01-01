@@ -62,7 +62,7 @@ function sourceFailureText(code?:string|null){
 function FollowupAttention({job}:{job:Job}){
   if(!hasTransferAttention(job))return null;
   const reconnect=job.error==='dashboard_authorization_required';
-  return <p className="mt-1 max-w-64 break-words text-xs text-destructive">{reconnect?'Flow could not confirm this panel connection':job.error==='processing_failed'?'Media Panel processing failed':job.error==='panel_approval_required'?'Panel access needs confirmation':sourceFailureText(job.error)||job.error||'Follow-up needs attention'} · {reconnect?<Link className="underline" href="/?view=connections" onClick={event=>{if(!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey&&event.button===0){event.preventDefault();history.pushState(null,'','/?view=connections');window.dispatchEvent(new Event('flow-navigation'));}}}>Connections</Link>:'Open Trace for recovery'}</p>;
+  return <p className="mt-1 max-w-64 break-words text-xs text-destructive">{reconnect?'Flow could not confirm this panel connection':job.error==='processing_failed'?'Media Panel processing failed':job.error==='panel_approval_required'?'Panel access needs confirmation':sourceFailureText(job.error)||job.error||'Follow-up needs attention'} · {reconnect?<Link className="underline" href="/connections">Connections</Link>:'Open Trace for recovery'}</p>;
 }
 export function TransferTable({jobs,onTrace,onChange,title,extra}:{jobs:Job[];onTrace:(id:string)=>void;onChange:()=>void;title:string;extra?:ReactNode}){
   const member=useMember();

@@ -1,7 +1,9 @@
 'use client';
 
-import {useEffect,useState,useSyncExternalStore,type CSSProperties,type MouseEvent} from 'react';
+import {useEffect,useState,type CSSProperties,type MouseEvent} from 'react';
 import Link from 'next/link';
+import {usePathname,useRouter,useSearchParams} from 'next/navigation';
+import {workspacePath,workspaceView} from '@/lib/workspace-routes';
 import {toast} from 'sonner';
 import {Activity,ArrowDownToLine,ArrowRight,ArrowUpRight,Check,ChevronRight,Database,Fingerprint,GitBranch,Network,Layers3,LayoutDashboard,LibraryBig,Link2,LogOut,Moon,Radio,RefreshCw,Search,Settings2,Sun,Workflow,Globe2} from 'lucide-react';
 import {api,type Job,type Panel,useResource} from '@/lib/api';
@@ -19,7 +21,7 @@ import {ConnectionsView,MetadataView,SettingsView,WorkersView} from './flow-view
 import {SiteBrowser} from './site-browser';
 import {useFlowTheme,useMember} from './sign-in';
 import {MemberConnections} from './member-connections';
-import {AccountSecurity as FlowAccountSecurity} from './account-security';
+import {AccountSecurity as FlowAccountSecurity,InstallationAccountSecurity} from './account-security';
 import {BrowserVerification} from './browser-verification';
 import {TransfersView} from './transfer-configurations';
 import {WatcherConfigurationsView} from './watcher-configurations';
@@ -53,11 +55,6 @@ const descriptions:Record<string,string>={
   account:'Your Flow identity and account security methods.',
   settings:'Workspace configuration and administrator access.',
 };
-function subscribeLocation(callback:()=>void){
-  window.addEventListener('popstate',callback);window.addEventListener('flow-navigation',callback);
-  return()=>{window.removeEventListener('popstate',callback);window.removeEventListener('flow-navigation',callback);};
-}
-const locationQuery=()=>window.location.search;
 type Overview={counts:{status:string;total:number;bytes:number;uploaded_bytes:number}[];recent:Job[];workers:{id:string;login:string;repository:string|null;state:string;enabled:number}[];watchers:{total:number;enabled:number}};
 export type Connections={connections:{id:string;dashboard:string;name:string;status:string;delegated?:boolean}[];panels:Panel[]};
 
@@ -67,10 +64,11 @@ export function FlowDashboard(){
 
 function Workspace(){
   const member=useMember();
-  const navigation=member?allNavigation.filter(item=>item.id!=='settings'):allNavigation.filter(item=>item.id!=='account');
-  const query=useSyncExternalStore(subscribeLocation,locationQuery,()=>'');
-  const params=new URLSearchParams(query);
-  const requestedView=params.get('view')==='metadata'&&params.get('tab')==='mappings'?'mappings':params.get('view');
+  const pathname=usePathname(),router=useRouter();
+  const navigation=member?allNavigation.filter(item=>item.id!=='settings'):allNavigation;
+  const searchParams=useSearchParams();
+  const query=searchParams.size?'?'+searchParams.toString():'';
+  const requestedView=workspaceView(pathname);
   const view=navigation.some(item=>item.id===requestedView)?requestedView!:'transfers';
   const {setOpenMobile}=useSidebar();
   const [trace,setTrace]=useState<string|null>(null),[searchOpen,setSearchOpen]=useState(false);
@@ -87,7 +85,7 @@ function Workspace(){
   const refresh=()=>{overview.refresh();connections.refresh();window.dispatchEvent(new Event('flow-refresh'));};
   function navigate(next:string,tab?:string){
     if(!window.dispatchEvent(new Event('flow-before-navigation',{cancelable:true})))return;
-    const url=new URL(location.href);url.search='';url.searchParams.set('view',next);if(tab)url.searchParams.set('tab',tab);history.pushState(null,'',url);window.dispatchEvent(new Event('flow-navigation'));
+    const url=new URL(workspacePath(next),location.origin);if(tab)url.searchParams.set('tab',tab);router.push(url.pathname+url.search);
     setSearchOpen(false);setOpenMobile(false);window.scrollTo({top:0});
   }
   function follow(event:MouseEvent<HTMLAnchorElement>,next:string){if(!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey&&event.button===0){event.preventDefault();navigate(next);}}
@@ -96,7 +94,7 @@ function Workspace(){
   return <>
     <Sidebar className="flow-sidebar" collapsible="icon">
       <SidebarHeader className="gap-4 p-3">
-        <Link href="/?view=transfers" onClick={event=>follow(event,'transfers')} className="flex min-h-9 items-center gap-2.5 rounded-md px-2 outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <Link href="/transfers" onClick={event=>follow(event,'transfers')} className="flex min-h-9 items-center gap-2.5 rounded-md px-2 outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <span className="grid size-7 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground"><Workflow className="size-4"/></span>
           <span className="flex min-w-0 flex-1 items-center gap-1.5 group-data-[collapsible=icon]:hidden"><strong className="text-sm font-semibold tracking-tight">Nileframe</strong><span className="text-sm text-muted-foreground">Flow</span></span>
         </Link>
@@ -105,7 +103,7 @@ function Workspace(){
       <SidebarContent className="gap-1">
         {['Workspace','Library','Infrastructure'].map(section=><SidebarGroup key={section} className="px-3 py-2"><SidebarGroupLabel>{section}</SidebarGroupLabel><SidebarGroupContent><SidebarMenu>
           {navigation.filter(item=>item.section===section).map(item=><SidebarMenuItem key={item.id}><SidebarMenuButton asChild isActive={view===item.id} tooltip={item.label}>
-            <Link href={'/?view='+item.id} onClick={event=>follow(event,item.id)} aria-current={view===item.id?'page':undefined}><item.icon/><span>{item.label}</span>{item.id==='transfers'&&queued+running>0&&<span className="ml-auto font-mono text-xs tabular-nums text-muted-foreground">{queued+running}</span>}</Link>
+            <Link href={workspacePath(item.id)} onClick={event=>follow(event,item.id)} aria-current={view===item.id?'page':undefined}><item.icon/><span>{item.label}</span>{item.id==='transfers'&&queued+running>0&&<span className="ml-auto font-mono text-xs tabular-nums text-muted-foreground">{queued+running}</span>}</Link>
           </SidebarMenuButton></SidebarMenuItem>)}
         </SidebarMenu></SidebarGroupContent></SidebarGroup>)}
       </SidebarContent>
@@ -143,7 +141,7 @@ function Workspace(){
           {view==='browse'&&<SiteBrowser panels={panels} onWorkers={()=>navigate('workers')} onQueued={refresh}/>}
           {view==='watchers'&&<WatcherConfigurationsView panels={panels} onChange={refresh} onWorkers={()=>navigate('workers')}/>}
           {view==='connections'&&(member?<MemberConnections member={member} onChange={refresh}/>:<ConnectionsView data={connections.data} onChange={refresh}/>)}
-          {view==='account'&&member&&<FlowAccountSecurity member={member}/>}
+          {view==='account'&&(member?<FlowAccountSecurity member={member}/>:<InstallationAccountSecurity/>)}
           {view==='workers'&&<WorkersView member={member??undefined} onChange={refresh}/>}
           {view==='metadata'&&<MetadataView jobs={[]} onTrace={setTrace} onChange={refresh}/>}
           {view==='mappings'&&(member||connections.data?<MetadataMappings panels={panels} query={query}/>:!connections.error&&<Skeleton className="h-40"/>)}

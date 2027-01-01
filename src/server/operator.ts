@@ -33,6 +33,25 @@ async function limit(c:Ctx) {
   if(!allowed)throw new HTTPException(429,{message:'Too many attempts. Wait one minute and retry.'});
 }
 export const operator=new Hono<ContextEnv>();
+operator.get('/account/operator',async c=>{
+  if(c.get('member'))throw new HTTPException(403);
+  const row=await c.env.DB.prepare('SELECT username FROM flow_operator WHERE id=1').first<{username:string}>();
+  if(!row)throw new HTTPException(404);
+  return c.json(row);
+});
+operator.post('/account/operator',async c=>{
+  if(c.get('member'))throw new HTTPException(403);
+  const input=credentials.extend({newPassword:z.string().min(12).max(256).optional()}).strict().parse(await boundedJson(c.req.raw,2048));
+  await limit(c);
+  const row=await c.env.DB.prepare('SELECT password_hash,salt FROM flow_operator WHERE id=1').first<{password_hash:string;salt:string}>();
+  if(!row||!timingSafeEqual(await hash(input.password,row.salt),Buffer.from(row.password_hash,'hex')))throw new HTTPException(401,{message:'Incorrect password.'});
+  const salt=input.newPassword?random():row.salt;
+  const passwordHash=input.newPassword?(await hash(input.newPassword,salt)).toString('hex'):row.password_hash;
+  const changed=await c.env.DB.prepare('UPDATE flow_operator SET username=?,password_hash=?,salt=? WHERE id=1 AND password_hash=? RETURNING id').bind(input.username,passwordHash,salt,row.password_hash).first();
+  if(!changed)throw new HTTPException(409,{message:'Account changed. Try again.'});
+  if(input.newPassword)await c.env.DB.prepare('DELETE FROM sessions WHERE dashboard_connection IS NULL AND hash<>?').bind(c.get('session')).run();
+  return c.json({ok:true});
+});
 operator.get('/auth/status',async c=>{
   const initialized=!!await c.env.DB.prepare('SELECT id FROM flow_operator WHERE id=1').first();
   const session=initialized?await currentSession(c):null;

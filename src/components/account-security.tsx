@@ -11,6 +11,8 @@ import {Button} from './ui/button';
 import {Card,CardContent,CardHeader,CardTitle} from './ui/card';
 import {Field,FieldDescription,FieldGroup,FieldLabel} from './ui/field';
 import {Input} from './ui/input';
+import {Tabs,TabsContent,TabsList,TabsTrigger} from './ui/tabs';
+import {MemberConnections} from './member-connections';
 
 type AuthState={name:string;authenticatorEnabled:boolean;email:string|null;emailVerified:boolean;passwordEnabled:boolean;emailPasswordEnabled:boolean};
 
@@ -41,7 +43,10 @@ export function AccountSecurity({member}:{member:DashboardMember}){
     catch(caught){setFailure(caught instanceof Error?caught.message:'Could not update the Flow password.');}
     finally{setBusy(false);}
   }
-  return <div className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(18rem,.7fr)]">
+  return <div className="flow-profile mx-auto w-full max-w-4xl pb-12 pt-4">
+    <header className="flex min-w-0 items-center gap-4 pb-8"><span className="grid size-14 shrink-0 place-items-center rounded-full bg-muted text-lg font-medium">{(data?.name||member.name).slice(0,2).toUpperCase()}</span><div className="min-w-0"><p className="text-xs text-muted-foreground">Your profile</p><h1 className="truncate text-2xl font-medium tracking-tight">{data?.name||member.name}</h1><p className="truncate text-sm text-muted-foreground">{data?.email||member.email}</p></div></header>
+    <Tabs defaultValue="account" className="gap-6"><TabsList aria-label="Profile sections" className="max-w-full overflow-x-auto"><TabsTrigger value="account">Account</TabsTrigger><TabsTrigger value="security">Security</TabsTrigger><TabsTrigger value="connections">Connections</TabsTrigger><TabsTrigger value="preferences">Preferences</TabsTrigger></TabsList>
+    <TabsContent value="account">
     <Card>
       <CardHeader><CardTitle>Flow account</CardTitle></CardHeader>
       <CardContent className="flex flex-col gap-4">
@@ -59,7 +64,7 @@ export function AccountSecurity({member}:{member:DashboardMember}){
         </div>
       </CardContent>
     </Card>
-    <Card>
+    </TabsContent><TabsContent value="security" className="flex flex-col gap-6"><Card>
       <CardHeader><CardTitle>Flow sign-in security</CardTitle></CardHeader>
       <CardContent className="flex flex-col gap-3">
         {error&&<Alert variant="destructive"><AlertDescription>{error.message}</AlertDescription></Alert>}
@@ -92,5 +97,25 @@ export function AccountSecurity({member}:{member:DashboardMember}){
     </Card>
     {data&&<AuthenticatorSettings enabled={data.authenticatorEnabled} onChange={refresh}/>}
     {data&&<PasskeySettings authenticatorEnabled={data.authenticatorEnabled}/>}
+    </TabsContent><TabsContent value="connections"><MemberConnections member={member} onChange={refresh}/></TabsContent><TabsContent value="preferences"><ProfilePreferences/></TabsContent></Tabs>
   </div>;
+}
+
+function ProfilePreferences(){
+  return <section className="flex items-center justify-between gap-4 border-b py-5"><div><h2 className="text-sm font-medium">Appearance</h2></div><Button variant="outline" onClick={()=>{const dark=document.documentElement.classList.contains('dark');localStorage.setItem('flow-theme',dark?'light':'dark');window.dispatchEvent(new Event('flow-theme'));}}>Switch theme</Button></section>;
+}
+
+export function InstallationAccountSecurity(){
+  const {data,error,refresh}=useResource<{username:string}>('/account/operator',true,0);
+  const [busy,setBusy]=useState(false),[message,setMessage]=useState('');
+  async function save(event:FormEvent<HTMLFormElement>){
+    event.preventDefault();if(busy)return;setBusy(true);setMessage('');
+    const form=new FormData(event.currentTarget);
+    try{await api('/account/operator',{username:String(form.get('username')??''),password:String(form.get('password')??''),...(form.get('newPassword')?{newPassword:String(form.get('newPassword'))}:{})});setMessage('Saved.');refresh();}
+    catch(error){setMessage(error instanceof Error?error.message:'Could not save profile.');}finally{setBusy(false);}
+  }
+  return <section className="mx-auto w-full max-w-2xl"><header className="pb-6"><p className="text-xs text-muted-foreground">Your profile</p><h1 className="text-2xl font-medium">{data?.username||'Installation account'}</h1></header>
+    {error&&<Alert variant="destructive"><AlertDescription>{error.message}</AlertDescription></Alert>}
+    {data&&<form onSubmit={save}><FieldGroup><Field><FieldLabel htmlFor="installation-name">Username</FieldLabel><Input id="installation-name" name="username" autoComplete="username" defaultValue={data.username} required minLength={3} maxLength={64}/></Field><Field><FieldLabel htmlFor="installation-password">Current password</FieldLabel><Input id="installation-password" name="password" type="password" autoComplete="current-password" required/></Field><Field><FieldLabel htmlFor="installation-new-password">New password</FieldLabel><Input id="installation-new-password" name="newPassword" type="password" autoComplete="new-password" minLength={12}/></Field><Button disabled={busy}>{busy?'Saving…':'Save changes'}</Button>{message&&<p role="status">{message}</p>}</FieldGroup></form>}
+  </section>;
 }

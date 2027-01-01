@@ -143,7 +143,7 @@ function LoadedEditor({job,data,done,refresh}:{job:Job;data:Review;done:()=>void
         <FieldSet className="border-t pt-4"><FieldLegend variant="label">Cast and tags</FieldLegend><FieldDescription>Separate list values with commas. Every credited performer remains available in the full cast below.</FieldDescription><FieldGroup>{fields.filter(([key])=>['performers','tags'].includes(key)).map(([key,label])=>editField(key,label))}</FieldGroup></FieldSet>
         <FieldSet className="border-t pt-4"><FieldLegend variant="label">Source text</FieldLegend><FieldGroup>{fields.filter(([key])=>['caption','semanticDescription'].includes(key)).map(([key,label])=>editField(key,label))}</FieldGroup></FieldSet>
       </FieldGroup>
-      <DialogFooter className="mt-5 border-t pt-4"><Button asChild variant="outline"><a href={'/?view=library&q='+encodeURIComponent(data.job.reference_code)}><BookOpen data-icon="inline-start"/>View in library</a></Button><Button disabled={saving||releaseConflict||selected!=='current'&&!match||snapshot.version!==data.job.metadata_version}>{saving&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}Apply and sync</Button></DialogFooter>
+      <DialogFooter className="mt-5 border-t pt-4"><Button asChild variant="outline"><a href={'/library?q='+encodeURIComponent(data.job.reference_code)}><BookOpen data-icon="inline-start"/>View in library</a></Button><Button disabled={saving||releaseConflict||selected!=='current'&&!match||snapshot.version!==data.job.metadata_version}>{saving&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}Apply and sync</Button></DialogFooter>
     </form>
     <MetadataCast projectData={record.projectData}/>
     <MetadataTextSources projectData={record.projectData}/>

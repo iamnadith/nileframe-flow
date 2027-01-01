@@ -30,11 +30,11 @@ export function selectedProfile(profiles:MetadataMappingProfile[],site:string,id
   return (id?compatible.find(profile=>profile.id===id):undefined)??assignedProfile(compatible,site);
 }
 export function mappingLink(panelId:string,site?:string,id?:string){
-  const query=new URLSearchParams({view:'mappings'});
+  const query=new URLSearchParams();
   if(panelId)query.set('panel',panelId);
   if(site)query.set('site',site);
   if(id)query.set('mapping',id);
-  return '/?'+query.toString();
+  return '/mappings'+(query.size?'?'+query.toString():'');
 }
 export function acceptsField(field:PlatformField,target:MappingOption){
   return target.id.startsWith('group:')||target.type===field.type;

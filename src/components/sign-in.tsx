@@ -118,7 +118,7 @@ export function AccessGate({children,operatorOnly=false}:{children:ReactNode;ope
   const message=notice();
   return <main className="flow-auth mx-auto flex min-h-svh w-full flex-col items-center justify-center p-4 sm:p-6 md:p-10">
     <section className="flex w-full min-w-0 max-w-[22rem] flex-col gap-6">
-      <header className="flex w-full flex-col items-center gap-2 text-center">
+      {(setup||error||waiting||options.error)&&<header className="flex w-full flex-col items-center gap-2 text-center">
         <Link href="/" prefetch={false} aria-label="Nileframe Flow home" className="mb-2 flex items-center justify-center">
           <svg width={48} height={24*48/28} viewBox="0 0 28 24" fill="none" stroke="currentColor" aria-hidden>
             <rect x="5.5" y="6.5" width="17" height="11" rx="1"/><path d="M5 3.5h18M5 20.5h18"/>
@@ -130,7 +130,7 @@ export function AccessGate({children,operatorOnly=false}:{children:ReactNode;ope
         {local&&<p className="max-w-xs text-[.8125rem] leading-relaxed text-muted-foreground">
           {setup?'Initialize this Flow installation with its setup key.':'Use an account with administrator access to a connected Media Panel.'}
         </p>}
-      </header>
+      </header>}
       {message&&!error&&<Alert><AlertDescription role="status">{message}</AlertDescription></Alert>}
       {error?<Alert variant="destructive">
         <AlertTitle>Access check unavailable</AlertTitle><AlertDescription>

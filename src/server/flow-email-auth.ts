@@ -272,6 +272,22 @@ flowEmailAuthRoutes.post('/auth/password/options',async c=>{
   if(!account)throw new HTTPException(401,{message:'Sign-in is unavailable for this email.'});
   return c.json({passwordRequired:!!account.password_hash});
 });
+flowEmailAuthRoutes.post('/auth/password/resend',async c=>{
+  await authAttemptLimit(c.env);
+  const previous=await currentChallenge(c);
+  if(!previous||!['setup','login','google','passkey-login'].includes(previous.purpose))throw new HTTPException(401,{message:'Start sign-in again.'});
+  if(!await activeGrant(c.env,previous.connection_id))throw new HTTPException(403,{message:'Sign-in is unavailable for this account.'});
+  const email=await c.env.DB.prepare('SELECT email FROM flow_auth_accounts WHERE connection_id=?').bind(previous.connection_id).first<string>('email');
+  if(!email)throw new HTTPException(403,{message:'Sign-in is unavailable for this account.'});
+  const oldHash=await digest(getCookie(c,challengeCookie(c.env))??'');
+  const token=await createChallenge(c.env,previous.connection_id,email,previous.purpose);
+  await c.env.DB.batch([
+    c.env.DB.prepare('UPDATE flow_auth_challenges SET provider_subject=? WHERE id_hash=?').bind(previous.provider_subject,await digest(token)),
+    c.env.DB.prepare('DELETE FROM flow_auth_challenges WHERE id_hash=?').bind(oldHash),
+  ]);
+  publishChallenge(c,token);
+  return c.json({challengeRequired:true});
+});
 flowEmailAuthRoutes.post('/auth/password/start',async c=>{
   if(!flowEmailAuthEnabled(c.env))throw new HTTPException(503,{message:'Flow email verification is not configured on this server.'});
   const input=z.object({email:emailInput,password:z.string().max(256).optional()}).strict().parse(await boundedJson(c.req.raw,2048));

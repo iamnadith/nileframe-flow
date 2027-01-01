@@ -247,7 +247,7 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
   });
   await t.test('rejects other panel IDs, workspace settings and infrastructure calls before any side effect',async()=>{
     const before=endpoints.length;
-    for(const path of ['/github/accounts','/server-workers','/metadata/preferences','/settings','/connect/start',
+    for(const path of ['/account/operator','/github/accounts','/server-workers','/metadata/preferences','/settings','/connect/start',
       '/jobs/outside','/jobs/outside/metadata','/jobs/outside/metadata-mapping','/jobs/inside/deletion-plan',
       '/jobs?configurationId='+randomUUID(),'/metadata-mappings','/metadata-mappings/'+otherMapping,
       '/metadata-mappings/options?panelId='+foreignKey,'/metadata-mappings?panelId='+foreignKey,
@@ -441,5 +441,14 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
       'removing a connection also invalidates its stale session');
     assert.equal((await sql`SELECT status FROM connections WHERE id=${localId}`)[0].status,'connected');
     assert.equal((await call('/settings',undefined,'GET',operator)).status,200);
+  });
+  await t.test('installation profile requires its password and cannot modify panel identities',async()=>{
+    assert.deepEqual(await read('/account/operator',operator),{username:credentials.username});
+    const replacement=random();
+    assert.equal((await call('/account/operator',{username:'installation-owner',password:'incorrect-password'},'POST',operator)).status,401);
+    assert.equal((await call('/account/operator',{username:'installation-owner',password:credentials.password,newPassword:replacement},'POST',operator)).status,200);
+    assert.deepEqual(await read('/account/operator',operator),{username:'installation-owner'});
+    assert.equal((await call('/login',credentials)).status,401);
+    assert.equal((await call('/login',{username:'installation-owner',password:replacement})).status,200);
   });
 });

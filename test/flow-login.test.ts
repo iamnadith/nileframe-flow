@@ -35,6 +35,13 @@ test('normal Flow provider buttons follow Flow configuration independently of Da
   assert.doesNotMatch(passwordOnly,/Continue with Google|Sign in with a Flow passkey|Opening Dashboard|\/oauth\/authorize/);
   const providers=render(true,true);
   assert.match(providers,/Continue with Google/);
-  assert.match(providers,/Sign in with a Flow passkey/);
+  assert.match(providers,/Sign in with a passkey/);
   assert.doesNotMatch(providers,/Opening Dashboard|First-time setup/);
+});
+
+test('recovery has its own email-first screen without social provider options',()=>{
+  const html=renderToStaticMarkup(React.createElement(FlowLogin,{settings:{enabled:true,flowEmailPassword:true,flowGoogle:true,flowPasskeys:true},resetMode:true,refresh(){}}));
+  assert.match(html,/Reset your password/);assert.match(html,/type="email"/);
+  assert.match(html,/href="\/sign-in"/);
+  assert.doesNotMatch(html,/Continue with Google|Sign in with a passkey|type="password"/);
 });

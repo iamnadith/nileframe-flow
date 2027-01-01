@@ -58,5 +58,5 @@ test('panel links, explicit assignments and legacy profile coverage resolve pred
   assert.equal(assignedProfile([lookup],'FullPorner'),undefined);
   const profile:MetadataMappingProfile={...lookup,system:'source',providers:[],platforms:['FullPorner']};
   assert.equal(nextMapSite(profile,'local'),'FullPorner');
-  assert.equal(mappingLink('p&a','FullPorner','m'),'/?view=mappings&panel=p%26a&site=FullPorner&mapping=m');
+  assert.equal(mappingLink('p&a','FullPorner','m'),'/mappings?panel=p%26a&site=FullPorner&mapping=m');
 });

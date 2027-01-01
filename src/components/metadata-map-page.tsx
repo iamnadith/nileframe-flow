@@ -177,6 +177,6 @@ export function MetadataMappings({panels,query}:{panels:Panel[];query:string}){
   const params=new URLSearchParams(query);
   const panel=panels.find(item=>item.id===params.get('panel'))??panels[0];
   const site=mappingSites.find(item=>item.id===params.get('site'))?.id??'';
-  if(!panel)return <Empty className="border"><EmptyHeader><EmptyTitle>Connect a panel first</EmptyTitle><EmptyDescription>Mappings use your destination’s available fields and library groups.</EmptyDescription></EmptyHeader><Button asChild><Link href="/?view=connections">Open connections</Link></Button></Empty>;
+  if(!panel)return <Empty className="border"><EmptyHeader><EmptyTitle>Connect a panel first</EmptyTitle><EmptyDescription>Mappings use your destination’s available fields and library groups.</EmptyDescription></EmptyHeader><Button asChild><Link href="/connections">Open connections</Link></Button></Empty>;
   return <MapPanel key={panel.id} panel={panel} panels={panels} site={site} selectedId={params.get('mapping')??''}/>;
 }

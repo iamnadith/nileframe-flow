@@ -120,6 +120,25 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
     assert.ok(verified.cookie.some(value=>value.startsWith('__Host-nileframe-flow=')));
   });
 
+  await t.test('resend is bound to a live challenge and preserves the previous code on failed delivery',async()=>{
+    await clearCooldown();await db.prepare('DELETE FROM flow_login_limit').run();
+    const started=await call('/auth/password/start',{email:'member@example.test',password:'new-flow-test-password'});
+    const jar=challengeCookie(started.cookie),oldCode=code;
+    assert.equal((await call('/auth/password/resend',{})).response.status,401);
+    assert.equal((await call('/auth/password/resend',{},jar)).response.status,429);
+    await clearCooldown();mailStatus=403;
+    try{assert.equal((await call('/auth/password/resend',{},jar)).response.status,503);}finally{mailStatus=200;}
+    assert.equal((await call('/auth/password/verify',{code:oldCode},jar)).response.status,200,'A failed resend must not invalidate the prior code');
+    await clearCooldown();
+    const restart=await call('/auth/password/start',{email:'member@example.test',password:'new-flow-test-password'});
+    const previous=challengeCookie(restart.cookie);await clearCooldown();
+    const resent=await call('/auth/password/resend',{},previous);
+    assert.equal(resent.response.status,200);
+    assert.ok(challengeCookie(resent.cookie));
+    assert.equal((await call('/auth/password/verify',{code},previous)).response.status,401,'Successful resend replaces the previous challenge');
+    assert.equal((await call('/auth/password/verify',{code},challengeCookie(resent.cookie))).response.status,200);
+    await db.prepare('DELETE FROM flow_login_limit').run();
+  });
   await t.test('profile password changes require a one-time email code',async()=>{
     await clearCooldown();
     const started=await call('/account/password/start',{},'');
