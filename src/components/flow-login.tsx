@@ -24,10 +24,10 @@ function FlowEmailSignIn({refresh}:{refresh:()=>void}){
   }
   async function verify(event:FormEvent<HTMLFormElement>){
     event.preventDefault();if(busy)return;
-    const code=String(new FormData(event.currentTarget).get('code')??'');
+    const fields=new FormData(event.currentTarget),code=String(fields.get('code')??''),authenticator=String(fields.get('authenticator')??'');
     setBusy(true);setFailure('');
     try{
-      const result=await api<{authenticated?:boolean;needsPassword?:boolean}>('/auth/password/verify',{code});
+      const result=await api<{authenticated?:boolean;needsPassword?:boolean}>('/auth/password/verify',{code,...(authenticator?{authenticator}:{})});
       if(result.authenticated){refresh();return;}
       if(result.needsPassword)setStage('password');
       else throw new Error('Flow could not complete sign-in. Start again.');
@@ -39,7 +39,7 @@ function FlowEmailSignIn({refresh}:{refresh:()=>void}){
     const values=new FormData(event.currentTarget),password=String(values.get('password')??''),confirm=String(values.get('confirm')??'');
     if(password!==confirm){setFailure('The passwords do not match.');return;}
     setBusy(true);setFailure('');
-    try{await api('/auth/password/complete',{password});refresh();}
+    try{await api('/auth/password/complete',{password,...(values.get('authenticator')?{authenticator:String(values.get('authenticator'))}:{})});refresh();}
     catch(error){setFailure(error instanceof Error?error.message:'Flow could not save the password.');}
     finally{setBusy(false);}
   }
@@ -58,6 +58,7 @@ function FlowEmailSignIn({refresh}:{refresh:()=>void}){
         <Field><FieldLabel htmlFor="flow-confirm-password">Confirm password</FieldLabel><Input id="flow-confirm-password" name="confirm" type="password" autoComplete="new-password" minLength={12} maxLength={256} required/></Field>
         <Button type="submit" className="w-full">{busy?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<ArrowRight data-icon="inline-start"/>}{busy?'Saving password…':'Create password and sign in'}</Button>
       </>}
+      {stage!=='credentials'&&<Field><FieldLabel htmlFor="flow-authenticator">Authenticator code (if enabled)</FieldLabel><Input id="flow-authenticator" name="authenticator" inputMode="numeric" pattern="[0-9]{6}" maxLength={6}/></Field>}
       {failure&&<Alert variant="destructive"><AlertDescription role="alert">{failure}</AlertDescription></Alert>}
     </FieldGroup></fieldset>
   </form>;

@@ -7,6 +7,7 @@ import {ZodError} from 'zod';
 import type {DashboardMember} from '../src/lib/flow-access';
 import {flowEmailAuthRoutes} from '../src/server/flow-email-auth';
 import {syncFlowAuthIdentity} from '../src/server/flow-auth-identity';
+import {flowAuthenticator,consumeAuthenticator} from '../src/server/flow-totp';
 import {connect,database} from '../src/server/database';
 import {digest,now,random,seal} from '../src/server/security';
 import type {ContextEnv,Env} from '../src/server/types';
@@ -134,6 +135,35 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
       .bind(now()-1,await digest(challenge.split('=')[1])).run();
     const expired=await call('/auth/password/verify',{code},challenge);
     assert.equal(expired.response.status,401);
+  });
+
+  await t.test('authenticator enrollment needs email proof, rejects replay and protects password reset',async()=>{
+    await clearCooldown();
+    assert.equal((await call('/account/authenticator/setup',{code:'000000'})).response.status,401);
+    const email=await call('/account/authenticator/email',{}),jar=challengeCookie(email.cookie);
+    const setup=await call('/account/authenticator/setup',{code},jar);
+    assert.equal(setup.response.status,200);
+    const secret=String(setup.body.secret),otp=flowAuthenticator(secret,'member@example.test').generate();
+    assert.equal((await call('/account/authenticator/enable',{code:otp})).response.status,200);
+    assert.equal(await consumeAuthenticator(env,'connection',otp),false,'Enrollment consumes the current counter.');
+    await clearCooldown();
+    const login=await call('/auth/password/start',{email:'member@example.test',password:'another-flow-test-password'});
+    assert.equal((await call('/auth/password/verify',{code},challengeCookie(login.cookie))).response.status,401);
+    await clearCooldown();
+    const reset=await call('/auth/password/start',{email:'member@example.test'}),resetJar=challengeCookie(reset.cookie);
+    assert.equal((await call('/auth/password/verify',{code},resetJar)).body.needsPassword,true);
+    assert.equal((await call('/auth/password/complete',{password:'reset-must-not-bypass-factor'},resetJar)).response.status,401);
+    // Move only the fixture's accepted counter backwards to exercise concurrent
+    // consumption of a single valid code without waiting for wall-clock time.
+    await db.prepare('UPDATE flow_auth_accounts SET totp_counter=NULL WHERE connection_id=?').bind('connection').run();
+    const concurrent=await Promise.all(Array.from({length:5},()=>consumeAuthenticator(env,'connection',flowAuthenticator(secret,'member@example.test').generate())));
+    assert.equal(concurrent.filter(Boolean).length,1);
+    await clearCooldown();
+    const disable=await call('/account/authenticator/email',{});
+    await db.prepare('UPDATE flow_auth_accounts SET totp_counter=NULL WHERE connection_id=?').bind('connection').run();
+    const disabled=await call('/account/authenticator/disable',{code,authenticator:flowAuthenticator(secret,'member@example.test').generate()},challengeCookie(disable.cookie));
+    assert.equal(disabled.response.status,200);
+    assert.equal((await call('/account/auth')).body.authenticatorEnabled,false);
   });
 
   await t.test('verified email reconnect resets stale credentials and rejects cross-account collisions atomically',async()=>{

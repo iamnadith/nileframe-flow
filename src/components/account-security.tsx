@@ -1,6 +1,7 @@
 'use client';
 
 import {useState,type FormEvent} from 'react';
+import {AuthenticatorSettings} from './authenticator-settings';
 import {Fingerprint,KeyRound,LoaderCircle,Mail,ShieldCheck} from 'lucide-react';
 import {api,useResource} from '@/lib/api';
 import type {DashboardMember} from '@/lib/flow-access';
@@ -10,7 +11,7 @@ import {Card,CardContent,CardDescription,CardHeader,CardTitle} from './ui/card';
 import {Field,FieldDescription,FieldGroup,FieldLabel} from './ui/field';
 import {Input} from './ui/input';
 
-type AuthState={email:string|null;emailVerified:boolean;passwordEnabled:boolean;emailPasswordEnabled:boolean};
+type AuthState={authenticatorEnabled:boolean;email:string|null;emailVerified:boolean;passwordEnabled:boolean;emailPasswordEnabled:boolean};
 
 export function AccountSecurity({member}:{member:DashboardMember}){
   const {data,error,refresh}=useResource<AuthState>('/account/auth',true,0);
@@ -26,7 +27,7 @@ export function AccountSecurity({member}:{member:DashboardMember}){
     const values=new FormData(event.currentTarget),code=String(values.get('code')??''),password=String(values.get('password')??''),confirm=String(values.get('confirm')??'');
     if(password!==confirm){setFailure('The passwords do not match.');return;}
     setBusy(true);setFailure('');
-    try{await api('/account/password/complete',{code,password});setEditing(false);setSent(false);refresh();}
+    try{await api('/account/password/complete',{code,password,...(values.get('authenticator')?{authenticator:String(values.get('authenticator'))}:{})});setEditing(false);setSent(false);refresh();}
     catch(caught){setFailure(caught instanceof Error?caught.message:'Could not update the Flow password.');}
     finally{setBusy(false);}
   }
@@ -67,11 +68,13 @@ export function AccountSecurity({member}:{member:DashboardMember}){
               <Field><FieldLabel htmlFor="account-flow-code">Email verification code</FieldLabel><Input id="account-flow-code" name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required/><FieldDescription>{sent?'A code was sent to '+(data.email||member.email)+'.':'Enter the code sent to your email.'}</FieldDescription></Field>
               <Field><FieldLabel htmlFor="account-flow-password">New Flow password</FieldLabel><Input id="account-flow-password" name="password" type="password" autoComplete="new-password" minLength={12} maxLength={256} required/></Field>
               <Field><FieldLabel htmlFor="account-flow-confirm">Confirm password</FieldLabel><Input id="account-flow-confirm" name="confirm" type="password" autoComplete="new-password" minLength={12} maxLength={256} required/></Field>
+              {data.authenticatorEnabled&&<Field><FieldLabel htmlFor="account-authenticator">Authenticator code</FieldLabel><Input id="account-authenticator" name="authenticator" required inputMode="numeric" pattern="[0-9]{6}" maxLength={6}/></Field>}
               <div className="flex flex-wrap gap-2"><Button type="submit" disabled={busy}>{busy&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}Save password</Button><Button type="button" variant="ghost" disabled={busy} onClick={()=>{setEditing(false);setFailure('');}}>Cancel</Button></div>
             </FieldGroup>
           </form>}
         </>}
       </CardContent>
     </Card>
+    {data&&<AuthenticatorSettings enabled={data.authenticatorEnabled} onChange={refresh}/>}
   </div>;
 }
