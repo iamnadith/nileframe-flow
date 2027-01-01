@@ -72,7 +72,7 @@ function FlowEmailSignIn({refresh,providerProof=false}:{refresh:()=>void;provide
 function PanelIdentityLink({settings}:{settings:DashboardLogin}){
   const [busy,setBusy]=useState(false),[failure,setFailure]=useState('');
   useEffect(()=>{const restore=()=>setBusy(false);window.addEventListener('pageshow',restore);return()=>window.removeEventListener('pageshow',restore);},[]);
-  async function start(method:'password'|'google'|'passkey'|'email'){
+  async function start(method:'dashboard'|'password'|'google'|'passkey'|'email'){
     if(busy)return;setBusy(true);setFailure('');
     try{
       const response=await api<{url:string}>('/auth/dashboard',{method});
@@ -83,6 +83,14 @@ function PanelIdentityLink({settings}:{settings:DashboardLogin}){
       location.assign(target.href);
     }catch(error){setFailure(error instanceof Error?error.message:'Could not connect the panel account.');setBusy(false);}
   }
+  if(settings.flowEmailPassword)return <div className="flex flex-col gap-3">
+    {failure&&<Alert variant="destructive"><AlertDescription role="alert">{failure}</AlertDescription></Alert>}
+    <Button type="button" variant="outline" className="w-full" onClick={()=>void start('dashboard')} disabled={busy}>
+      {busy?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<ShieldCheck data-icon="inline-start"/>}
+      {busy?'Opening panel account connection…':'Connect Media Panel account'}
+    </Button>
+    <p className="text-xs leading-relaxed text-muted-foreground">Dashboard confirms your panel account and access for this connection. Your normal sign-in methods belong to Flow.</p>
+  </div>;
   const methods=settings.methods;
   const available:('password'|'google'|'passkey'|'email')[]=[];
   if(methods?.password)available.push('password');

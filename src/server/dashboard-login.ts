@@ -27,9 +27,14 @@ const result=z.object({
   expires_in:z.number().int().positive().max(86400),scope:z.string(),token_type:z.literal('Bearer'),
 });
 
-async function configured(env:Env){
+async function localApplication(env:Env){
   const settings=await getSettings(env);
   if(!settings?.clientId||!settings.clientSecret||!await env.DB.prepare('SELECT 1 FROM flow_operator WHERE id=1').first())return null;
+  return {...settings,clientId:settings.clientId};
+}
+async function configured(env:Env){
+  const settings=await localApplication(env);
+  if(!settings)return null;
   const url=settings.dashboard+'/api/v1/flow/options?'+new URLSearchParams({client_id:settings.clientId,redirect_uri:callback(env)});
   const response=await externalJson(url,{cache:'no-store'});
   if(response?.enabled===false)return null;
@@ -39,6 +44,15 @@ async function configured(env:Env){
 }
 export async function loginOptions(c:Ctx){
   const flowEmailPassword=flowEmailAuthEnabled(c.env);
+  if(flowEmailPassword){
+    // Normal Flow authentication belongs to this installation. Loading its
+    // sign-in page must not depend on a Dashboard round trip. The optional
+    // identity-link action validates the remote application when selected;
+    // successful sign-in and protected requests still check live panel access.
+    const local=await localApplication(c.env);
+    return c.json({enabled:!!local,...(local?{dashboard:local.dashboard}:{}),flowEmailPassword:true,
+      flowPasskeys:true,...(flowGoogleEnabled(c.env)?{flowGoogle:true}:{})});
+  }
   let settings:Awaited<ReturnType<typeof configured>>=null;
   try{settings=await configured(c.env);}catch(error){
     const saved=await getSettings(c.env);
@@ -48,8 +62,7 @@ export async function loginOptions(c:Ctx){
     settings={...saved,clientId:saved.clientId,directSignIn:false,
       methods:{password:true,google:false,passkey:false,email:false}};
   }
-  const google={...(flowGoogleEnabled(c.env)&&flowEmailPassword?{flowGoogle:true}:{}),...(flowEmailPassword?{flowPasskeys:true}:{})};
-  return c.json(settings?{enabled:true,dashboard:settings.dashboard,directSignIn:settings.directSignIn,methods:settings.methods,flowEmailPassword,...google}:{enabled:false,flowEmailPassword,...google});
+  return c.json(settings?{enabled:true,dashboard:settings.dashboard,directSignIn:settings.directSignIn,methods:settings.methods,flowEmailPassword:false}:{enabled:false,flowEmailPassword:false});
 }
 export async function startDashboardLogin(c:Ctx){
   const {method:choice}=z.object({method}).strict().parse(await boundedJson(c.req.raw,1024));

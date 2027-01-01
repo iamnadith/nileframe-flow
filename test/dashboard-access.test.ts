@@ -43,7 +43,7 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
   const env={DB:db,SETUP_KEY:random(),ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:origin,NILEFRAME_DASHBOARD_URL:issuer} as Env;
   const clientSecret=random(),access='nf_at_'+random(),refresh='nf_rt_'+random();
   let identity={clientId,issuer,grantId,subject:'member',email:'member@example.test',name:'Member',panels:[panel]};
-  let installationOwner=false;
+  let installationOwner=false,applicationEnabled=true;
   let availability=200,authorization='',exchanges=0,revocations=0,memberCookie='',member:DashboardMember;
   const endpoints:string[]=[];
   t.mock.method(globalThis,'fetch',async(input:RequestInfo|URL,init?:RequestInit)=>{
@@ -57,6 +57,7 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
       case '/api/v1/flow/options':
         assert.equal(address.searchParams.get('client_id'),clientId);
         assert.equal(address.searchParams.get('redirect_uri'),origin+'/api/connect/callback');
+        if(!applicationEnabled)return Response.json({enabled:false,issuer});
         return Response.json({enabled:true,issuer,directSignIn:true,methods:{password:true,google:true,email:false,passkey:true}});
       case '/api/v1/oauth/token':{
         const params=new URLSearchParams(await request.text());
@@ -151,6 +152,30 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
       assert.deepEqual(account.panels[0].methods,{signIn:['Password','Passkey'],verification:['Email']});
       assert.equal(account.panels[0].verificationRequired,true);
     }finally{identity=before;}
+  });
+  await t.test('Flow-owned discovery stays local while explicit panel linking still validates Dashboard',async()=>{
+    const bindings={...env,AUTH_RESEND_KEY:'fixture-resend',AUTH_EMAIL_FROM:'Flow <flow@example.test>'};
+    const before=endpoints.length;
+    const response=await app.request(origin+'/api/auth/options',{},bindings);
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.json(),{enabled:true,dashboard:issuer,flowEmailPassword:true,flowPasskeys:true});
+    assert.equal(endpoints.length,before,'Normal Flow login discovery must not contact Dashboard');
+    const link=await app.request(origin+'/api/auth/dashboard',{method:'POST',headers:{origin,'content-type':'application/json'},
+      body:JSON.stringify({method:'dashboard'})},bindings);
+    assert.equal(link.status,200);
+    const target=new URL((await link.json()).url);
+    assert.equal(target.origin,issuer);assert.equal(target.pathname,'/oauth/authorize');
+    assert.equal(target.searchParams.get('method'),'dashboard');
+    assert.deepEqual(endpoints.slice(before),['/api/v1/flow/options'],'Remote options are checked when linking is explicitly selected');
+    assert.ok(link.headers.getSetCookie().some(value=>value.startsWith('__Host-nileframe-flow-login=')));
+    assert.ok(!link.headers.getSetCookie().some(value=>value.startsWith('__Host-nileframe-flow=')),'A link request cannot create an authenticated Flow session');
+    applicationEnabled=false;
+    try{
+      const denied=await app.request(origin+'/api/auth/dashboard',{method:'POST',headers:{origin,'content-type':'application/json'},
+        body:JSON.stringify({method:'dashboard'})},bindings);
+      assert.equal(denied.status,409,'A locally advertised account link cannot override a remotely disabled application');
+      assert.equal(denied.headers.getSetCookie().length,0);
+    }finally{applicationEnabled=true;}
   });
   await t.test('cleans up rejected grants and rolls back failed logins without losing an active session',async()=>{
     const previous=identity,before=revocations;

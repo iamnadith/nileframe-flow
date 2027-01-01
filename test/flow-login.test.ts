@@ -14,7 +14,8 @@ test('Flow email and password is the normal sign-in when Flow email is configure
   assert.ok(html.indexOf('Sign in with Flow')<html.indexOf('First-time setup or panel account recovery'));
   assert.match(html,/First-time setup or panel account recovery/);
   assert.match(html,/Your Flow email and password remain separate/);
-  assert.match(html,/Sign in with email and password/);
+  assert.match(html,/Connect Media Panel account/);
+  assert.doesNotMatch(html,/Sign in with email and password|Continue with Google|Sign in with a passkey/);
 });
 
 test('Flow email sign-in remains available without a connected Dashboard session',()=>{
