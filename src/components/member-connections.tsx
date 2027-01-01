@@ -55,6 +55,7 @@ export function MemberConnections({member,onChange}:{member:DashboardMember;onCh
     setBusy(true);
     try{
       const result=await api<{panels:number}>('/connections/'+encodeURIComponent(member.connectionId)+'/sync',{});
+      window.dispatchEvent(new Event('flow-access-changed'));
       onChange();
       toast.success('Dashboard confirmed '+result.panels+(result.panels===1?' panel.':' panels.'));
     }catch(error){toast.error(error instanceof Error?error.message:'Panel sync failed.');}
