@@ -84,11 +84,16 @@ async function checkedCode(c:Ctx,challenge:Challenge,code:string){
   return true;
 }
 async function activeGrant(env:Env,connectionId:string){
-  const row=await env.DB.prepare(`SELECT flow_grant_id FROM connections WHERE id=? AND status='connected' AND flow_grant_id IS NOT NULL`)
-    .bind(connectionId).first<{flow_grant_id:string}>();
+  const row=await env.DB.prepare(`SELECT c.flow_grant_id,a.email FROM connections c
+    JOIN flow_auth_accounts a ON a.connection_id=c.id
+    WHERE c.id=? AND c.status='connected' AND c.flow_grant_id IS NOT NULL`)
+    .bind(connectionId).first<{flow_grant_id:string;email:string}>();
   if(!row)return null;
   const access=await memberAuthorization(env,connectionId,row.flow_grant_id);
-  return access?{connectionId,grantId:row.flow_grant_id}:null;
+  // An OTP delivered to a former address cannot establish a session for the
+  // newly verified identity. Re-enrollment must reconcile that change first.
+  if(!access?.member.email||access.member.email.trim().toLowerCase()!==row.email.trim().toLowerCase())return null;
+  return {connectionId,grantId:row.flow_grant_id};
 }
 async function currentMember(c:Ctx){
   const member=c.get('member');

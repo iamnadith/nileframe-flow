@@ -124,7 +124,12 @@ export async function memberAuthorization(env:Env,id:string,grant:string){
     current.set(key,work);
   }
   const member=await work;
-  if(!member)await env.DB.prepare('DELETE FROM sessions WHERE dashboard_connection=? AND dashboard_grant=?').bind(id,grant).run();
+  // Keep a current account's expired authorization session available only for
+  // the middleware's explicit reconnect/remove routes. Replaced or removed
+  // grants are terminal and must lose their sessions entirely.
+  if(!member)await env.DB.prepare(`DELETE FROM sessions WHERE dashboard_connection=? AND dashboard_grant=?
+    AND NOT EXISTS(SELECT 1 FROM connections WHERE id=? AND flow_grant_id=? AND status<>'removed')`)
+    .bind(id,grant,id,grant).run();
   return member;
 }
 

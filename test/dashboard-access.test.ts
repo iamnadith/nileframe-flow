@@ -112,11 +112,11 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
   }
   const credentials={username:'operator',password:random()};
   await saveSettings(env,{dashboard:issuer,clientId,clientSecret});
-  assert.deepEqual(await read('/auth/options'),{enabled:false});
+  assert.deepEqual(await read('/auth/options'),{enabled:false,flowEmailPassword:false});
   const operator=cookie(await call('/setup',{key:env.SETUP_KEY,...credentials}));
   await t.test('limits methods, binds the issuer and consumes each login exactly once',async()=>{
     assert.deepEqual(await read('/auth/options'),{
-      enabled:true,dashboard:issuer,directSignIn:true,methods:{password:true,google:true,email:false,passkey:true},
+      enabled:true,dashboard:issuer,directSignIn:true,flowEmailPassword:false,methods:{password:true,google:true,email:false,passkey:true},
     });
     const entry=await (await call('/auth/dashboard',{method:'password'})).json();
     assert.equal(entry.directSignIn,true);

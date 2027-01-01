@@ -37,7 +37,7 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
   app.use('/account/*',async(c,next)=>{c.set('member',member);await next();});
   app.route('/',flowEmailAuthRoutes);
 
-  let code='',accessEnabled=true,emails=0;
+  let code='',accessEnabled=true,emails=0,liveEmail='member@example.test';
   const previous=globalThis.fetch;
   t.after(()=>{globalThis.fetch=previous;});
   globalThis.fetch=async(input,init)=>{
@@ -51,7 +51,7 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
     assert.equal(url.href,issuer+'/api/v1/flow/access');
     assert.equal(request.headers.get('authorization'),'Bearer dashboard-token');
     return Response.json(accessEnabled?{
-      issuer,clientId,subject:'subject',grantId,name:'Member',email:'member@example.test',panelMode:'all',
+      issuer,clientId,subject:'subject',grantId,name:'Member',email:liveEmail,panelMode:'all',
       panels:[{id:installation,name:'Fixture panel',origin:'https://panel.example.test',role:'admin'}],
     }:{error:'revoked'},{status:accessEnabled?200:403});
   };
@@ -110,6 +110,19 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
     assert.equal(deniedStart.response.status,200);
     const denied=await call('/auth/password/verify',{code},challengeCookie(deniedStart.cookie));
     assert.equal(denied.response.status,401,'A valid Flow password does not bypass a revoked panel grant.');
+  });
+
+  await t.test('an OTP sent to a former panel email cannot establish a session',async()=>{
+    accessEnabled=true;await clearCooldown();
+    await db.prepare("UPDATE connections SET status='connected' WHERE id='connection'").run();
+    const started=await call('/auth/password/start',{email:'member@example.test',password:'another-flow-test-password'});
+    assert.equal(started.response.status,200);
+    liveEmail='changed@example.test';
+    try{
+      const verified=await call('/auth/password/verify',{code},challengeCookie(started.cookie));
+      assert.equal(verified.response.status,401);
+      assert.ok(!verified.cookie.some(value=>value.startsWith('__Host-nileframe-flow=')));
+    }finally{liveEmail='member@example.test';}
   });
 
   await t.test('expired and replayed challenges cannot establish sessions',async()=>{
