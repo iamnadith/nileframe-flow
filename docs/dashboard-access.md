@@ -46,11 +46,16 @@ Open **Metadata map**, select a destination, and use **Add mapping** when no map
 
 When Flow email verification is configured, its sign-in options load from local runtime and application settings without contacting Dashboard. Google and passkey buttons use Flow-owned authentication. The collapsed first-time setup/recovery section has one **Connect Media Panel account** action; selecting it starts the verified Dashboard-mediated panel link. Displaying that action does not authorize an account, and a disabled remote application is refused when linking starts. Successful sign-in and every protected request still require live eligible panel access. Installations without Flow email configuration retain the existing panel sign-in recovery flow.
 
-Configure `AUTH_GOOGLE_ID` and `AUTH_GOOGLE_SECRET` with the Google OAuth client owned by this Flow installation. Register the exact redirect URI `https://YOUR-FLOW-HOST/api/auth/google/callback` (using the configured `PUBLIC_ORIGIN`). Flow also needs `AUTH_RESEND_KEY` and `AUTH_EMAIL_FROM` for the final email verification step. The normal Google button uses Flow's client and callback, independently of Dashboard's Google client.
+Configure `AUTH_GOOGLE_ID` and `AUTH_GOOGLE_SECRET` with the Google OAuth client owned by this Flow installation. Register the exact redirect URI `https://YOUR-FLOW-HOST/api/auth/callback/google` (using the configured `PUBLIC_ORIGIN`). Flow also needs `AUTH_RESEND_KEY` and `AUTH_EMAIL_FROM` for the final email verification step. The normal Google button uses Flow's client and callback, independently of Dashboard's Google client.
 
 Google sign-in only authenticates an existing synced Flow email account with a currently connected, eligible panel grant. It does not create panel access or grant infrastructure rights. Flow requires its own email code before binding the Google subject or issuing a browser session; an enabled authenticator or recovery code is required as well. Subsequent requests continue checking current panel authorization. A different Google subject cannot silently replace an existing binding, even with the same email.
 
 Local integration tests exercise signed Google ID tokens and mocked Google token/JWKS services. Actual Google consent, configured redirect registration, production email delivery and real-device sign-in still require live acceptance checks.
+
+### Google reports redirect_uri_mismatch
+
+In Google Cloud / Google Auth Platform, open **Clients**, select the Web application client matching Flow's `AUTH_GOOGLE_ID`, and add the exact Flow URL under **Authorized redirect URIs**: `https://YOUR-FLOW-HOST/api/auth/callback/google`. For the current hosted installation this is `https://nileframe-flow.nadith.pro/api/auth/callback/google`. The scheme, hostname, port, path and trailing slash must match. Adding only a JavaScript origin or a Dashboard/Media Panel callback does not register Flow's callback. Save the client, then start a fresh Google sign-in from Flow. This is external Google client configuration; changing Flow environment variables does not update Google's allowlist. The earlier `/api/auth/google/callback` route remains accepted for requests already started before the callback-path update.
+
 
 ## Flow-owned passkeys
 

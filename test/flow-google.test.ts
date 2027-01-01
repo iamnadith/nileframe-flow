@@ -28,6 +28,6 @@ test('Flow verifies signed Google identities and rejects cross-client, forged, e
     .setProtectedHeader({alg:'RS256',kid:'flow-test'}).setIssuer('https://dashboard.example.test').setAudience('flow-client')
     .setIssuedAt().setExpirationTime('5m').sign(keys.privateKey);
   await assert.rejects(verifiedGoogleIdentity(env,wrongIssuer,'request-nonce',resolver));
-  assert.equal(flowGoogleCallback(env),'https://flow.example.test/api/auth/google/callback');
+  assert.equal(flowGoogleCallback(env),'https://flow.example.test/api/auth/callback/google');
   assert.equal(flowGoogleEnabled({...env,AUTH_GOOGLE_SECRET:''}),false);
 });

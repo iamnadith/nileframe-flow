@@ -375,3 +375,9 @@ Eighteen rendered UI, route and disposable PostgreSQL regression cases passed, i
 ### Explicit panel sync refresh, 2027-01-01
 
 A successful member-initiated Sync panels action now emits the existing access-change event, so AccessGate refreshes the signed-in account's panels, roles and worker capability instead of only refreshing transfer data. Routine workspace refresh/polling still does not trigger sign-in checks. Source review confirmed the exact existing event subscription and preserved its cleanup; scoped ESLint passed. The existing PostgreSQL authorization suite validates live role/panel changes. Actual browser interaction remains a separate open acceptance check.
+
+### Google callback compatibility, 2027-01-01
+
+The reported redirect_uri_mismatch was traced to a live Flow request using /api/auth/google/callback, differing from the Media Panel/Auth.js callback convention. New requests use /api/auth/callback/google; both route and token exchange use that same URI. The old route remains accepted with its matching exchange URI for already-started requests. Middleware permits both callbacks before authentication. Google client credentials remain Flow-owned.
+
+Eleven signed Google/email/auth integration cases passed with disposable PostgreSQL, including browser binding, state reuse rejection, nonce/issuer/audience checks, email verification and the new canonical callback exchange. ESLint and full production build/TypeScript passed; test database stopped. Google Cloud authorized redirect configuration could not be inspected or edited: the exact production URI must be registered on the client matching AUTH_GOOGLE_ID before claiming live Google acceptance. A successful build or generated URL does not prove that external setting.

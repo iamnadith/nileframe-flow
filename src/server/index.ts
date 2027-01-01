@@ -73,7 +73,7 @@ app.use('/api/*',async(c,next)=>{
   if(operation)await c.env.DB.prepare('INSERT INTO flow_operations(id,expires_at) VALUES(?,?)').bind(operation,now()+300).run();
   try{
     if(path==='/api/auth/passkey/options'||path==='/api/auth/passkey/verify')return await next();
-    if(path==='/api/auth/google/start'||path==='/api/auth/google/callback')return await next();
+    if(path==='/api/auth/google/start'||path==='/api/auth/google/callback'||path==='/api/auth/callback/google')return await next();
     if(['/api/setup','/api/login','/api/auth/status','/api/auth/options','/api/auth/dashboard','/api/auth/password/start','/api/auth/password/verify','/api/auth/password/complete'].includes(path))return await next();
     if(path==='/api/connect/callback'&&c.req.method==='GET'&&/^f_.{43}$/.test(c.req.query('state')??''))
       return await finishDashboardLogin(c);

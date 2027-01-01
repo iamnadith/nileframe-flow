@@ -14,7 +14,7 @@ const claims=z.object({
   email_verified:z.literal(true),nonce:z.string().min(1),azp:z.string().optional(),
 });
 export const flowGoogleEnabled=(env:Env)=>!!env.AUTH_GOOGLE_ID?.trim()&&!!env.AUTH_GOOGLE_SECRET?.trim();
-export const flowGoogleCallback=(env:Env)=>new URL('/api/auth/google/callback',env.PUBLIC_ORIGIN).href;
+export const flowGoogleCallback=(env:Env)=>new URL('/api/auth/callback/google',env.PUBLIC_ORIGIN).href;
 
 // Production always uses Google's HTTPS signing keys. The optional resolver
 // supports offline signed-token interoperability and rejection tests.
@@ -51,7 +51,10 @@ flowGoogleRoutes.post('/auth/google/start',async c=>{
     response_type:'code',scope:'openid email',state,nonce,code_challenge:challenge,code_challenge_method:'S256'}).toString();
   return c.json({url:url.href});
 });
-flowGoogleRoutes.get('/auth/google/callback',async c=>{
+flowGoogleRoutes.get('/auth/callback/google',googleCallback);
+// Retain the previous endpoint for requests already started before deployment.
+flowGoogleRoutes.get('/auth/google/callback',googleCallback);
+async function googleCallback(c:import('hono').Context<ContextEnv>){
   const state=c.req.query('state')??'',binding=getCookie(c,cookie(c.env));
   deleteCookie(c,cookie(c.env),cookieOptions(c.env));
   if(!flowGoogleEnabled(c.env)||!binding||!/^[-\w]{43}$/.test(state))return c.redirect('/?flowGoogle=failed');
@@ -65,11 +68,11 @@ flowGoogleRoutes.get('/auth/google/callback',async c=>{
     const tokens=z.object({id_token:z.string().max(32000)}).parse(await externalJson('https://oauth2.googleapis.com/token',{
       method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({
         grant_type:'authorization_code',code,client_id:c.env.AUTH_GOOGLE_ID!.trim(),client_secret:c.env.AUTH_GOOGLE_SECRET!.trim(),
-        redirect_uri:flowGoogleCallback(c.env),code_verifier:verifier,
+        redirect_uri:c.req.path.endsWith('/auth/google/callback')?new URL('/api/auth/google/callback',c.env.PUBLIC_ORIGIN).href:flowGoogleCallback(c.env),code_verifier:verifier,
       }),
     }));
     const identity=await verifiedGoogleIdentity(c.env,tokens.id_token,request.nonce);
     await startGoogleEmailProof(c,identity);
     return c.redirect('/?flowGoogle=verify');
   }catch{return c.redirect('/?flowGoogle=failed');}
-});
+}

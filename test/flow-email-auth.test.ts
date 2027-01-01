@@ -57,7 +57,7 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
     if(url.href==='https://oauth2.googleapis.com/token'){
       exchanges++;const body=new URLSearchParams(await request.text());
       assert.equal(body.get('client_id'),env.AUTH_GOOGLE_ID);assert.equal(body.get('client_secret'),env.AUTH_GOOGLE_SECRET);
-      assert.equal(body.get('redirect_uri'),origin+'/api/auth/google/callback');
+      assert.equal(body.get('redirect_uri'),origin+'/api/auth/callback/google');
       assert.equal(createHash('sha256').update(body.get('code_verifier')!).digest('base64url'),pkce);
       return Response.json({id_token:await new SignJWT({email:'member@example.test',email_verified:true,nonce:googleNonce})
         .setProtectedHeader({alg:'RS256',kid:googleJwk.kid}).setSubject(googleSubject).setAudience(env.AUTH_GOOGLE_ID!)
@@ -251,7 +251,7 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
     const started=await call('/auth/google/start',{}),target=new URL(String(started.body.url));
     googleNonce=target.searchParams.get('nonce')!;pkce=target.searchParams.get('code_challenge')!;
     const jar=started.cookie.find(value=>value.startsWith('__Host-flow-google-state='))!.split(';')[0];
-    const path='/auth/google/callback?'+new URLSearchParams({state:target.searchParams.get('state')!,code:'fixture-code'});
+    const path='/auth/callback/google?'+new URLSearchParams({state:target.searchParams.get('state')!,code:'fixture-code'});
     const before=exchanges;
     const wrong=await app.request(origin+path,{headers:{cookie:'__Host-flow-google-state=wrong-browser'}},env);
     assert.equal(wrong.headers.get('location'),'/?flowGoogle=failed');assert.equal(exchanges,before);
@@ -270,7 +270,7 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
     const another=await call('/auth/google/start',{}),otherUrl=new URL(String(another.body.url));
     googleNonce=otherUrl.searchParams.get('nonce')!;pkce=otherUrl.searchParams.get('code_challenge')!;
     const otherJar=another.cookie.find(value=>value.startsWith('__Host-flow-google-state='))!.split(';')[0];
-    const rejected=await app.request(origin+'/auth/google/callback?'+new URLSearchParams({state:otherUrl.searchParams.get('state')!,code:'fixture-code'}),{headers:{cookie:otherJar}},env);
+    const rejected=await app.request(origin+'/auth/callback/google?'+new URLSearchParams({state:otherUrl.searchParams.get('state')!,code:'fixture-code'}),{headers:{cookie:otherJar}},env);
     assert.equal(rejected.headers.get('location'),'/?flowGoogle=failed');
     assert.equal(await db.prepare("SELECT google_subject FROM flow_auth_accounts WHERE connection_id='connection'").first('google_subject'),'google-member');
     googleSubject='google-member';
@@ -279,7 +279,7 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
       const start=await call('/auth/google/start',{}),url=new URL(String(start.body.url));
       googleNonce=url.searchParams.get('nonce')!;pkce=url.searchParams.get('code_challenge')!;
       const cookie=start.cookie.find(value=>value.startsWith('__Host-flow-google-state='))!.split(';')[0];
-      const response=await app.request(origin+'/auth/google/callback?'+new URLSearchParams({state:url.searchParams.get('state')!,code:'fixture-code'}),{headers:{cookie}},env);
+      const response=await app.request(origin+'/auth/callback/google?'+new URLSearchParams({state:url.searchParams.get('state')!,code:'fixture-code'}),{headers:{cookie}},env);
       assert.equal(response.headers.get('location'),'/?flowGoogle=verify');
       return challengeCookie(response.headers.getSetCookie());
     }
