@@ -11,6 +11,8 @@ import {flowAuthenticator,consumeAuthenticator} from '../src/server/flow-totp';
 import {flowGoogleRoutes} from '../src/server/flow-google';
 import {generateKeyPair,exportJWK,SignJWT} from 'jose';
 import {createHash} from 'node:crypto';
+import {virtualPasskey} from './virtual-passkey';
+import {passkeyUserHandle} from '../src/server/flow-passkeys';
 import {connect,database} from '../src/server/database';
 import {digest,now,random,seal} from '../src/server/security';
 import type {ContextEnv,Env} from '../src/server/types';
@@ -40,7 +42,7 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
   }]};
   const app=new Hono<ContextEnv>();
   app.onError((error,c)=>c.json({error:error.message},error instanceof HTTPException?error.status:error instanceof ZodError?400:500));
-  app.use('/account/*',async(c,next)=>{c.set('member',member);await next();});
+  app.use('/account/*',async(c,next)=>{c.set('member',member);c.set('session','fixture-session');await next();});
   app.route('/',flowEmailAuthRoutes);
   app.route('/',flowGoogleRoutes);
 
@@ -191,6 +193,57 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
     assert.equal(disabled.response.status,200);
     assert.equal((await call('/account/auth')).body.authenticatorEnabled,false);
     assert.equal(await consumeAuthenticator(env,'connection',recovery[3]),false);
+  });
+
+  await t.test('signed Flow passkey registration, login, counter rejection and removal are account-scoped',async()=>{
+    const device=virtualPasskey(origin,(await passkeyUserHandle('connection')).toString('base64url'));
+    await clearCooldown();await db.prepare('DELETE FROM flow_login_limit').run();
+    const email=await call('/account/passkeys/email',{});
+    const registration=await call('/account/passkeys/register/options',{code},challengeCookie(email.cookie));
+    assert.equal(registration.response.status,200);
+    const options=registration.body.options as {challenge:string};
+    const registered=await call('/account/passkeys/register/verify',{challengeId:registration.body.challengeId,name:'Fixture device',response:device.registration(options.challenge)});
+    assert.equal(registered.response.status,200);
+    const listing=await call('/account/passkeys');
+    const keys=listing.body.keys as {id:string;name:string}[];
+    assert.equal(keys.length,1);assert.equal(keys[0].name,'Fixture device');
+    assert.ok(!JSON.stringify(listing.body).includes('public_key'));
+    async function nativeProof(counter:number,wrongOrigin=false){
+      await clearCooldown();await db.prepare('DELETE FROM flow_login_limit').run();
+      const started=await call('/auth/passkey/options',{}),challenge=(started.body.options as {challenge:string}).challenge;
+      const cookie=started.cookie.find(value=>value.startsWith('__Host-flow-passkey='))!.split(';')[0];
+      return call('/auth/passkey/verify',{challengeId:started.body.challengeId,response:device.assertion(challenge,counter,wrongOrigin?'https://other.example.test':origin)},cookie);
+    }
+    const signed=await nativeProof(1);
+    assert.equal(signed.response.status,200);assert.equal(signed.body.challengeRequired,true);
+    assert.ok(!signed.cookie.some(value=>value.startsWith('__Host-nileframe-flow=')));
+    const passkeyFactor='GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+    await db.prepare("UPDATE flow_auth_accounts SET totp_secret=?,totp_counter=NULL WHERE connection_id='connection'")
+      .bind(await seal(env,{secret:passkeyFactor},'flow-totp:connection')).run();
+    assert.equal((await call('/auth/password/verify',{code},challengeCookie(signed.cookie))).response.status,401);
+    assert.equal((await call('/auth/password/verify',{code,authenticator:flowAuthenticator(passkeyFactor,'member@example.test').generate()},challengeCookie(signed.cookie))).body.authenticated,true);
+    await db.prepare("UPDATE flow_auth_accounts SET totp_secret=NULL,totp_counter=NULL WHERE connection_id='connection'").run();
+    assert.notEqual((await nativeProof(1)).response.status,200,'A stale nonzero signature counter cannot sign in.');
+    assert.notEqual((await nativeProof(2,true)).response.status,200,'A signed assertion from another origin is rejected.');
+    const revoked=await nativeProof(2);accessEnabled=false;
+    assert.equal((await call('/auth/password/verify',{code},challengeCookie(revoked.cookie))).response.status,401);
+    accessEnabled=true;await db.prepare("UPDATE connections SET status='connected' WHERE id='connection'").run();
+    const pending=await nativeProof(3);assert.equal(pending.response.status,200);
+    const pendingCode=code;
+    await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('passkey-foreign',?,'foreign','Foreign','unused',0)").bind(issuer).run();
+    await db.prepare("INSERT INTO flow_auth_accounts(connection_id,email,created_at,updated_at) VALUES('passkey-foreign','foreign@example.test',0,0)").run();
+    const foreignKey=random();
+    await db.prepare("INSERT INTO flow_passkeys(id,connection_id,slot,name,rp_id,credential_id,public_key,counter,created_at) VALUES(?,'passkey-foreign',1,'Foreign','flow.example.test','foreign-credential','unused',0,0)").bind(foreignKey).run();
+    await clearCooldown();const remove=await call('/account/passkeys/email',{});
+    assert.equal((await call('/account/passkeys/remove',{id:foreignKey,code},challengeCookie(remove.cookie))).response.status,404);
+    assert.equal(await db.prepare('SELECT count(*)::int AS n FROM flow_passkeys WHERE id=?').bind(foreignKey).first('n'),1);
+    assert.equal((await call('/account/passkeys')).body.keys instanceof Array,true);
+    await clearCooldown();const own=await call('/account/passkeys/email',{});
+    assert.equal((await call('/account/passkeys/remove',{id:keys[0].id,code},challengeCookie(own.cookie))).response.status,200);
+    const denied=await call('/auth/password/verify',{code:pendingCode},challengeCookie(pending.cookie));
+    assert.notEqual(denied.response.status,200,'Removing a credential invalidates its pending sign-in.');
+    assert.ok(!denied.cookie.some(value=>value.startsWith('__Host-nileframe-flow=')));
+    assert.deepEqual((await call('/account/passkeys')).body.keys,[]);
   });
 
   await t.test('Google state is browser-bound, one-use and requires Flow email proof before binding or session creation',async()=>{

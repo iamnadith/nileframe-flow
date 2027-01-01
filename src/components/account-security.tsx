@@ -2,6 +2,7 @@
 
 import {useState,type FormEvent} from 'react';
 import {AuthenticatorSettings} from './authenticator-settings';
+import {PasskeySettings} from './passkey-settings';
 import {Fingerprint,KeyRound,LoaderCircle,Mail,ShieldCheck} from 'lucide-react';
 import {api,useResource} from '@/lib/api';
 import type {DashboardMember} from '@/lib/flow-access';
@@ -76,5 +77,6 @@ export function AccountSecurity({member}:{member:DashboardMember}){
       </CardContent>
     </Card>
     {data&&<AuthenticatorSettings enabled={data.authenticatorEnabled} onChange={refresh}/>}
+    {data&&<PasskeySettings authenticatorEnabled={data.authenticatorEnabled}/>}
   </div>;
 }

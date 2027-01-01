@@ -11,9 +11,9 @@ import {Input} from './ui/input';
 
 const subscribeGoogleReturn=(refresh:()=>void)=>{window.addEventListener('popstate',refresh);return()=>window.removeEventListener('popstate',refresh);};
 const googleReturn=()=>new URLSearchParams(window.location.search).get('flowGoogle')??'';
-function FlowEmailSignIn({refresh}:{refresh:()=>void}){
+function FlowEmailSignIn({refresh,providerProof=false}:{refresh:()=>void;providerProof?:boolean}){
   const outcome=useSyncExternalStore(subscribeGoogleReturn,googleReturn,()=>'');
-  const [selectedStage,setStage]=useState<'credentials'|'code'|'password'|null>(null);
+  const [selectedStage,setStage]=useState<'credentials'|'code'|'password'|null>(providerProof?'code':null);
   const stage=selectedStage??(outcome==='verify'?'code':'credentials');
   const [email,setEmail]=useState('');
   const [busy,setBusy]=useState(false),[formFailure,setFailure]=useState('');
@@ -105,6 +105,17 @@ function PanelIdentityLink({settings}:{settings:DashboardLogin}){
 
 export function FlowLogin({settings,refresh}:{settings?:DashboardLogin;refresh:()=>void}){
   const [googlePending,setGooglePending]=useState(false),[googleError,setGoogleError]=useState('');
+  const [passkeyPending,setPasskeyPending]=useState(false),[proofVersion,setProofVersion]=useState(0);
+  async function passkey(){
+    if(passkeyPending)return;setPasskeyPending(true);setGoogleError('');
+    try{
+      const {startAuthentication}=await import('@simplewebauthn/browser');
+      const request=await api<{options:Parameters<typeof startAuthentication>[0]['optionsJSON'];challengeId:string}>('/auth/passkey/options',{});
+      const response=await startAuthentication({optionsJSON:request.options});
+      await api('/auth/passkey/verify',{challengeId:request.challengeId,response});setProofVersion(value=>value+1);
+    }catch(error){setGoogleError(error instanceof Error?error.message:'Passkey sign-in could not finish.');}
+    finally{setPasskeyPending(false);}
+  }
   async function google(){
     if(googlePending)return;setGooglePending(true);setGoogleError('');
     try{const result=await api<{url:string}>('/auth/google/start',{});const target=new URL(result.url);
@@ -113,9 +124,10 @@ export function FlowLogin({settings,refresh}:{settings?:DashboardLogin;refresh:(
     }catch(error){setGoogleError(error instanceof Error?error.message:'Google sign-in could not start.');setGooglePending(false);}
   }
   if(settings?.flowEmailPassword)return <div className="flex min-w-0 flex-col gap-4">
+    {settings.flowPasskeys&&<Button variant="outline" disabled={passkeyPending} onClick={()=>void passkey()}>{passkeyPending?'Checking passkey…':'Sign in with a Flow passkey'}</Button>}
     {settings.flowGoogle&&<Button variant="outline" disabled={googlePending} onClick={()=>void google()}>{googlePending?'Opening Google…':'Continue with Google'}</Button>}
     {googleError&&<Alert variant="destructive"><AlertDescription role="alert">{googleError}</AlertDescription></Alert>}
-    <FlowEmailSignIn refresh={refresh}/>
+    <FlowEmailSignIn key={proofVersion} providerProof={proofVersion>0} refresh={refresh}/>
     {settings.enabled&&settings.dashboard&&<details className="group rounded-md border px-3 py-2.5">
       <summary className="cursor-pointer text-sm font-medium">First-time setup or panel account recovery</summary>
       <div className="mt-3 flex min-w-0 flex-col gap-3 border-t pt-3">

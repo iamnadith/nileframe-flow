@@ -8,11 +8,12 @@ import {memberAuthorization} from './dashboard-access';
 import {boundedJson,digest,now,random,stableToken} from './security';
 import {prepareSession} from './sessions';
 import {consumeAuthenticator,prepareAuthenticator,enableAuthenticator} from './flow-totp';
+import {beginFlowRegistration,finishFlowRegistration,beginFlowAuthentication,finishFlowAuthentication} from './flow-passkeys';
 import type {ContextEnv,Env} from './types';
 
 type Ctx=Context<ContextEnv>;
 type Account={connection_id:string;email:string;password_hash:string|null;salt:string|null;email_verified_at:number|null};
-type Challenge={connection_id:string;code_hash:string;purpose:'setup'|'login'|'change'|'totp'|'google';provider_subject:string|null;expires_at:number;attempts:number;verified_at:number|null;used_at:number|null};
+type Challenge={connection_id:string;code_hash:string;purpose:'setup'|'login'|'change'|'totp'|'google'|'passkey-manage'|'passkey-login';provider_subject:string|null;expires_at:number;attempts:number;verified_at:number|null;used_at:number|null};
 const emailInput=z.string().trim().email().max(254).transform(value=>value.toLowerCase());
 const passwordInput=z.string().min(12).max(256);
 const resendKey=(env:Env)=>env.AUTH_RESEND_KEY?.trim()||'';
@@ -130,14 +131,76 @@ export async function startGoogleEmailProof(c:Ctx,identity:{subject:string;email
 }
 
 export const flowEmailAuthRoutes=new Hono<ContextEnv>();
+flowEmailAuthRoutes.get('/account/passkeys',async c=>{
+  const member=await currentMember(c);
+  const keys=await c.env.DB.prepare('SELECT id,name,created_at,last_used_at FROM flow_passkeys WHERE connection_id=? ORDER BY created_at,id')
+    .bind(member.connectionId).all();
+  return c.json({keys:keys.results});
+});
+flowEmailAuthRoutes.post('/account/passkeys/email',async c=>{
+  const member=await currentMember(c),account=await accountForMember(c,member);
+  publishChallenge(c,await createChallenge(c.env,member.connectionId,account.email,'passkey-manage'));
+  return c.json({challengeRequired:true});
+});
+flowEmailAuthRoutes.post('/account/passkeys/register/options',async c=>{
+  const member=await currentMember(c),account=await accountForMember(c,member);
+  const {code,authenticator}=z.object({code:z.string().regex(/^\d{6}$/),authenticator:factorInput}).strict().parse(await boundedJson(c.req.raw,1024));
+  await requireAuthenticator(c,member.connectionId,authenticator);
+  await consumeFactorEmail(c,member.connectionId,code,'passkey-manage');
+  return c.json(await beginFlowRegistration(c.env,member.connectionId,account.email,c.get('session')));
+});
+flowEmailAuthRoutes.post('/account/passkeys/register/verify',async c=>{
+  const member=await currentMember(c);
+  const input=z.object({challengeId:z.string().regex(/^[-\w]{43}$/),name:z.string().trim().min(1).max(80),
+    response:z.custom<Parameters<typeof finishFlowRegistration>[3]['response']>(value=>!!value&&typeof value==='object')})
+    .strict().parse(await boundedJson(c.req.raw,65536));
+  await finishFlowRegistration(c.env,member.connectionId,c.get('session'),input);
+  return c.json({ok:true});
+});
+flowEmailAuthRoutes.post('/account/passkeys/remove',async c=>{
+  const member=await currentMember(c);await accountForMember(c,member);
+  const {id,code,authenticator}=z.object({id:z.string().regex(/^[-\w]{43}$/),code:z.string().regex(/^\d{6}$/),authenticator:factorInput})
+    .strict().parse(await boundedJson(c.req.raw,1024));
+  await requireAuthenticator(c,member.connectionId,authenticator);
+  await consumeFactorEmail(c,member.connectionId,code,'passkey-manage');
+  const removed=await c.env.DB.prepare('DELETE FROM flow_passkeys WHERE id=? AND connection_id=?').bind(id,member.connectionId).run();
+  if(!removed.meta.changes)throw new HTTPException(404,{message:'Passkey not found.'});
+  return c.json({ok:true});
+});
+const passkeyCookie=(env:Env)=>env.PUBLIC_ORIGIN.startsWith('https:')?'__Host-flow-passkey':'flow-passkey';
+flowEmailAuthRoutes.post('/auth/passkey/options',async c=>{
+  if(!flowEmailAuthEnabled(c.env))throw new HTTPException(503,{message:'Flow email verification must be configured.'});
+  await authAttemptLimit(c.env);
+  const binding=random();
+  const options=await beginFlowAuthentication(c.env,binding);
+  setCookie(c,passkeyCookie(c.env),binding,{...cookieOptions(c.env),maxAge:300});
+  return c.json(options);
+});
+flowEmailAuthRoutes.post('/auth/passkey/verify',async c=>{
+  const binding=getCookie(c,passkeyCookie(c.env));
+  deleteCookie(c,passkeyCookie(c.env),cookieOptions(c.env));
+  if(!binding)throw new HTTPException(401,{message:'Restart passkey sign-in in this browser.'});
+  const input=z.object({challengeId:z.string().regex(/^[-\w]{43}$/),
+    response:z.custom<Parameters<typeof finishFlowAuthentication>[2]['response']>(value=>!!value&&typeof value==='object')})
+    .strict().parse(await boundedJson(c.req.raw,65536));
+  const verified=await finishFlowAuthentication(c.env,binding,input);
+  const grant=await activeGrant(c.env,verified.connectionId);
+  if(!grant)throw new HTTPException(401,{message:'This Flow account no longer has connected panel access.'});
+  const email=await c.env.DB.prepare('SELECT email FROM flow_auth_accounts WHERE connection_id=?').bind(verified.connectionId).first<string>('email');
+  if(!email)throw new HTTPException(401,{message:'Flow account is unavailable.'});
+  const token=await createChallenge(c.env,verified.connectionId,email,'passkey-login');
+  await c.env.DB.prepare('UPDATE flow_auth_challenges SET provider_subject=? WHERE id_hash=?').bind(verified.passkeyId,await digest(token)).run();
+  publishChallenge(c,token);
+  return c.json({challengeRequired:true});
+});
 flowEmailAuthRoutes.post('/account/authenticator/email',async c=>{
   const member=await currentMember(c),account=await accountForMember(c,member);
   publishChallenge(c,await createChallenge(c.env,member.connectionId,account.email,'totp'));
   return c.json({challengeRequired:true});
 });
-async function consumeFactorEmail(c:Ctx,id:string,code:string){
+async function consumeFactorEmail(c:Ctx,id:string,code:string,purpose:Challenge['purpose']='totp'){
   const challenge=await currentChallenge(c);
-  if(!challenge||challenge.connection_id!==id||challenge.purpose!=='totp'||!await checkedCode(c,challenge,code))
+  if(!challenge||challenge.connection_id!==id||challenge.purpose!==purpose||!await checkedCode(c,challenge,code))
     throw new HTTPException(401,{message:'The verification code is invalid or expired.'});
   const used=await c.env.DB.prepare(`UPDATE flow_auth_challenges SET used_at=? WHERE id_hash=? AND used_at IS NULL
     AND expires_at>? AND attempts<5 RETURNING id_hash`).bind(now(),await digest(getCookie(c,challengeCookie(c.env))??''),now()).run();
@@ -218,8 +281,8 @@ flowEmailAuthRoutes.post('/auth/password/verify',async c=>{
       .bind(time,time,challenge.connection_id).run();
     return c.json({needsPassword:true});
   }
-  if(challenge.purpose!=='login'&&challenge.purpose!=='google')throw new HTTPException(401,{message:'Request a new verification code and try again.'});
-  if(challenge.purpose==='google'&&!challenge.provider_subject)throw new HTTPException(401,{message:'Restart Google sign-in.'});
+  if(!['login','google','passkey-login'].includes(challenge.purpose))throw new HTTPException(401,{message:'Request a new verification code and try again.'});
+  if(challenge.purpose!=='login'&&!challenge.provider_subject)throw new HTTPException(401,{message:'Restart provider sign-in.'});
   await requireAuthenticator(c,challenge.connection_id,authenticator);
   const grant=await activeGrant(c.env,challenge.connection_id);
   if(!grant)throw new HTTPException(401,{message:'Flow access is no longer active for this account. Connect an eligible Media Panel account again.'});
@@ -234,6 +297,9 @@ flowEmailAuthRoutes.post('/auth/password/verify',async c=>{
         .bind(challenge.provider_subject,now(),now(),challenge.connection_id,challenge.provider_subject),
       c.env.DB.prepare('SELECT 1/count(*)::int FROM flow_auth_accounts WHERE connection_id=? AND google_subject=?')
         .bind(challenge.connection_id,challenge.provider_subject),
+    ]:challenge.purpose==='passkey-login'?[
+      c.env.DB.prepare('SELECT 1/count(*)::int FROM flow_passkeys WHERE id=? AND connection_id=?')
+        .bind(challenge.provider_subject,challenge.connection_id),
     ]:[]),
     ...session.statements,
   ]);

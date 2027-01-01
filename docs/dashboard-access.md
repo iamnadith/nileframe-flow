@@ -49,3 +49,13 @@ Configure `AUTH_GOOGLE_ID` and `AUTH_GOOGLE_SECRET` with the Google OAuth client
 Google sign-in only authenticates an existing synced Flow email account with a currently connected, eligible panel grant. It does not create panel access or grant infrastructure rights. Flow requires its own email code before binding the Google subject or issuing a browser session; an enabled authenticator or recovery code is required as well. Subsequent requests continue checking current panel authorization. A different Google subject cannot silently replace an existing binding, even with the same email.
 
 Local integration tests exercise signed Google ID tokens and mocked Google token/JWKS services. Actual Google consent, configured redirect registration, production email delivery and real-device sign-in still require live acceptance checks.
+
+## Flow-owned passkeys
+
+Flow stores and verifies its own passkeys using the Flow hostname as the relying-party ID. Use HTTPS in production; localhost HTTP is supported for development. Changing the Flow hostname requires enrolling a passkey for the new hostname. Dashboard and Media Panel passkeys do not become Flow passkeys automatically.
+
+Open **Profile & security → Flow passkeys** to list, add or remove up to three credentials. Adding or removing a key requires a Flow email code and an enabled authenticator/recovery factor. Registration requires the device's user verification and a discoverable credential. Keys and removal operations remain scoped to that Flow account.
+
+Choose **Sign in with a Flow passkey** for native device verification. Flow then requires its email code and any enabled authenticator/recovery factor, rechecks current panel access, and confirms that the credential still exists before issuing a session. Removing a key invalidates its pending sign-in. Store authenticator recovery codes privately and retain access to your verified email.
+
+The local acceptance tests use a disposable EC virtual authenticator with genuine signed registration/assertion responses. They do not establish real-device/browser acceptance or authenticated responsive visual parity; those checks remain required.

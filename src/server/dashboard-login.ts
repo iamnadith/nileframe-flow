@@ -48,7 +48,7 @@ export async function loginOptions(c:Ctx){
     settings={...saved,clientId:saved.clientId,directSignIn:false,
       methods:{password:true,google:false,passkey:false,email:false}};
   }
-  const google=flowGoogleEnabled(c.env)&&flowEmailPassword?{flowGoogle:true}:{};
+  const google={...(flowGoogleEnabled(c.env)&&flowEmailPassword?{flowGoogle:true}:{}),...(flowEmailPassword?{flowPasskeys:true}:{})};
   return c.json(settings?{enabled:true,dashboard:settings.dashboard,directSignIn:settings.directSignIn,methods:settings.methods,flowEmailPassword,...google}:{enabled:false,flowEmailPassword,...google});
 }
 export async function startDashboardLogin(c:Ctx){
