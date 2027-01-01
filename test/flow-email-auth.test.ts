@@ -144,11 +144,20 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
     const setup=await call('/account/authenticator/setup',{code},jar);
     assert.equal(setup.response.status,200);
     const secret=String(setup.body.secret),otp=flowAuthenticator(secret,'member@example.test').generate();
-    assert.equal((await call('/account/authenticator/enable',{code:otp})).response.status,200);
+    const enrolled=await call('/account/authenticator/enable',{code:otp});
+    assert.equal(enrolled.response.status,200);
+    const recovery=enrolled.body.recoveryCodes as string[];
+    assert.equal(recovery.length,8);assert.equal(new Set(recovery).size,8);
+    const saved=await db.prepare('SELECT totp_recovery FROM flow_auth_accounts WHERE connection_id=?').bind('connection').first('totp_recovery');
+    for(const value of recovery){assert.match(value,/^[a-f0-9]{4}(?:-[a-f0-9]{4}){7}$/);assert.ok(!JSON.stringify(saved).includes(value));}
+    const races=await Promise.all(Array.from({length:5},()=>consumeAuthenticator(env,'connection',recovery[0])));
+    assert.equal(races.filter(Boolean).length,1);
+    assert.equal(await consumeAuthenticator(env,'connection',recovery[0]),false);
     assert.equal(await consumeAuthenticator(env,'connection',otp),false,'Enrollment consumes the current counter.');
     await clearCooldown();
     const login=await call('/auth/password/start',{email:'member@example.test',password:'another-flow-test-password'});
     assert.equal((await call('/auth/password/verify',{code},challengeCookie(login.cookie))).response.status,401);
+    assert.equal((await call('/auth/password/verify',{code,authenticator:recovery[1]},challengeCookie(login.cookie))).body.authenticated,true);
     await clearCooldown();
     const reset=await call('/auth/password/start',{email:'member@example.test'}),resetJar=challengeCookie(reset.cookie);
     assert.equal((await call('/auth/password/verify',{code},resetJar)).body.needsPassword,true);
@@ -161,9 +170,10 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
     await clearCooldown();
     const disable=await call('/account/authenticator/email',{});
     await db.prepare('UPDATE flow_auth_accounts SET totp_counter=NULL WHERE connection_id=?').bind('connection').run();
-    const disabled=await call('/account/authenticator/disable',{code,authenticator:flowAuthenticator(secret,'member@example.test').generate()},challengeCookie(disable.cookie));
+    const disabled=await call('/account/authenticator/disable',{code,authenticator:recovery[2]},challengeCookie(disable.cookie));
     assert.equal(disabled.response.status,200);
     assert.equal((await call('/account/auth')).body.authenticatorEnabled,false);
+    assert.equal(await consumeAuthenticator(env,'connection',recovery[3]),false);
   });
 
   await t.test('verified email reconnect resets stale credentials and rejects cross-account collisions atomically',async()=>{

@@ -68,7 +68,7 @@ export function AccountSecurity({member}:{member:DashboardMember}){
               <Field><FieldLabel htmlFor="account-flow-code">Email verification code</FieldLabel><Input id="account-flow-code" name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required/><FieldDescription>{sent?'A code was sent to '+(data.email||member.email)+'.':'Enter the code sent to your email.'}</FieldDescription></Field>
               <Field><FieldLabel htmlFor="account-flow-password">New Flow password</FieldLabel><Input id="account-flow-password" name="password" type="password" autoComplete="new-password" minLength={12} maxLength={256} required/></Field>
               <Field><FieldLabel htmlFor="account-flow-confirm">Confirm password</FieldLabel><Input id="account-flow-confirm" name="confirm" type="password" autoComplete="new-password" minLength={12} maxLength={256} required/></Field>
-              {data.authenticatorEnabled&&<Field><FieldLabel htmlFor="account-authenticator">Authenticator code</FieldLabel><Input id="account-authenticator" name="authenticator" required inputMode="numeric" pattern="[0-9]{6}" maxLength={6}/></Field>}
+              {data.authenticatorEnabled&&<Field><FieldLabel htmlFor="account-authenticator">Authenticator or recovery code</FieldLabel><Input id="account-authenticator" name="authenticator" required maxLength={39}/></Field>}
               <div className="flex flex-wrap gap-2"><Button type="submit" disabled={busy}>{busy&&<LoaderCircle className="animate-spin" data-icon="inline-start"/>}Save password</Button><Button type="button" variant="ghost" disabled={busy} onClick={()=>{setEditing(false);setFailure('');}}>Cancel</Button></div>
             </FieldGroup>
           </form>}

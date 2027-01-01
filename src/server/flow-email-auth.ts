@@ -141,24 +141,26 @@ flowEmailAuthRoutes.post('/account/authenticator/setup',async c=>{
 flowEmailAuthRoutes.post('/account/authenticator/enable',async c=>{
   const member=await currentMember(c);await authAttemptLimit(c.env);
   const {code}=z.object({code:z.string().regex(/^\d{6}$/)}).strict().parse(await boundedJson(c.req.raw,1024));
-  if(!await enableAuthenticator(c.env,member.connectionId,code))throw new HTTPException(401,{message:'Authenticator code is invalid or setup expired.'});
+  const recoveryCodes=await enableAuthenticator(c.env,member.connectionId,code);
+  if(!recoveryCodes)throw new HTTPException(401,{message:'Authenticator code is invalid or setup expired.'});
   await c.env.DB.prepare('DELETE FROM flow_auth_challenges WHERE connection_id=?').bind(member.connectionId).run();
-  return c.json({enabled:true});
+  c.header('Cache-Control','no-store');
+  return c.json({enabled:true,recoveryCodes});
 });
 flowEmailAuthRoutes.post('/account/authenticator/disable',async c=>{
   const member=await currentMember(c);await authAttemptLimit(c.env);
   await accountForMember(c,member);
-  const {code,authenticator}=z.object({code:z.string().regex(/^\d{6}$/),authenticator:z.string().regex(/^\d{6}$/)}).strict().parse(await boundedJson(c.req.raw,1024));
+  const {code,authenticator}=z.object({code:z.string().regex(/^\d{6}$/),authenticator:factorInput.unwrap()}).strict().parse(await boundedJson(c.req.raw,1024));
   const secret=await c.env.DB.prepare('SELECT totp_secret FROM flow_auth_accounts WHERE connection_id=?').bind(member.connectionId).first<string>('totp_secret');
   if(!secret)throw new HTTPException(409,{message:'No authenticator is enabled.'});
   await requireAuthenticator(c,member.connectionId,authenticator);
   await consumeFactorEmail(c,member.connectionId,code);
-  const disabled=await c.env.DB.prepare(`UPDATE flow_auth_accounts SET totp_secret=NULL,totp_counter=NULL,totp_pending=NULL,totp_pending_until=NULL
+  const disabled=await c.env.DB.prepare(`UPDATE flow_auth_accounts SET totp_secret=NULL,totp_counter=NULL,totp_pending=NULL,totp_pending_until=NULL,totp_recovery='[]'::jsonb
     WHERE connection_id=? AND totp_secret=?`).bind(member.connectionId,secret).run();
   if(!disabled.meta.changes)throw new HTTPException(409,{message:'Authenticator settings changed. Verify again.'});
   return c.json({enabled:false});
 });
-const factorInput=z.string().regex(/^\d{6}$/).optional();
+const factorInput=z.string().regex(/^(?:\d{6}|[a-f0-9]{4}(?:-[a-f0-9]{4}){7})$/i).optional();
 async function requireAuthenticator(c:Ctx,id:string,code:string|undefined){
   const enabled=await c.env.DB.prepare('SELECT totp_secret IS NOT NULL AS enabled FROM flow_auth_accounts WHERE connection_id=?').bind(id).first<boolean>('enabled');
   if(!enabled)return;

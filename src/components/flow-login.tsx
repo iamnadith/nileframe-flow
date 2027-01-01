@@ -58,7 +58,7 @@ function FlowEmailSignIn({refresh}:{refresh:()=>void}){
         <Field><FieldLabel htmlFor="flow-confirm-password">Confirm password</FieldLabel><Input id="flow-confirm-password" name="confirm" type="password" autoComplete="new-password" minLength={12} maxLength={256} required/></Field>
         <Button type="submit" className="w-full">{busy?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<ArrowRight data-icon="inline-start"/>}{busy?'Saving password…':'Create password and sign in'}</Button>
       </>}
-      {stage!=='credentials'&&<Field><FieldLabel htmlFor="flow-authenticator">Authenticator code (if enabled)</FieldLabel><Input id="flow-authenticator" name="authenticator" inputMode="numeric" pattern="[0-9]{6}" maxLength={6}/></Field>}
+      {stage!=='credentials'&&<Field><FieldLabel htmlFor="flow-authenticator">Authenticator or recovery code (if enabled)</FieldLabel><Input id="flow-authenticator" name="authenticator" maxLength={39}/></Field>}
       {failure&&<Alert variant="destructive"><AlertDescription role="alert">{failure}</AlertDescription></Alert>}
     </FieldGroup></fieldset>
   </form>;
