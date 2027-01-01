@@ -355,9 +355,16 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
     assert.equal((await worker('scans/claim')).scan?.id,'inside');
   });
   await t.test('denies mismatched identities and preserves credentials through temporary unavailability',async()=>{
+    const sessionHash=await digest(memberCookie.split('=')[1]);
+    const originalSession=await db.prepare('SELECT expires_at FROM sessions WHERE hash=?').bind(sessionHash).first<{expires_at:number}>();
+    assert.ok(originalSession&&originalSession.expires_at>now()+29*24*3600,'Flow sessions last thirty days rather than the fifteen-minute Dashboard access token lifetime');
     availability=503;
     assert.equal((await call('/jobs')).status,503);
-    assert.equal((await call('/auth/status')).status,503);
+    const interrupted=await call('/auth/status');
+    assert.equal(interrupted.status,503);
+    assert.equal(interrupted.headers.get('X-Flow-Session'),null);
+    assert.equal(interrupted.headers.getSetCookie().length,0,'A temporary outage cannot clear the browser session');
+    assert.deepEqual(await db.prepare('SELECT expires_at FROM sessions WHERE hash=?').bind(sessionHash).first(),originalSession);
     assert.equal((await read<FlowAccessStatus>('/auth/status',operator)).authenticated,true);
     availability=200;
     identity={...identity,panels:[{...panel,role:'superadmin'}]};

@@ -71,7 +71,7 @@ export function MemberConnections({member,onChange}:{member:DashboardMember;onCh
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <p className="text-sm leading-relaxed text-muted-foreground">
-          Dashboard manages your sign-in methods and panel membership. Signing out leaves this connection available for scheduled transfers.
+          Dashboard synchronizes your Media Panel membership. Manage Flow sign-in methods in Profile &amp; security. Signing out leaves this connection available for scheduled transfers.
         </p>
         <div className="flex flex-wrap items-center gap-2">
           <Button asChild size="sm"><a href={member.dashboard+'/?view=account'} target="_blank" rel="noopener noreferrer">Dashboard account<ArrowUpRight data-icon="inline-end"/></a></Button>

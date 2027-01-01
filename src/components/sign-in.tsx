@@ -3,8 +3,9 @@
 import {createContext,useContext,useEffect,useState,useSyncExternalStore,type FormEvent,type ReactNode} from 'react';
 import {ArrowRight,Eye,EyeOff,LoaderCircle} from 'lucide-react';
 import Link from 'next/link';
-import {api,useResource} from '@/lib/api';
+import {api,useResource,type ApiError} from '@/lib/api';
 import type {DashboardMember,DashboardLogin,FlowAccessStatus} from '@/lib/flow-access';
+import {sessionCheckInterrupted} from '@/lib/session-access';
 import {Alert,AlertDescription,AlertTitle} from './ui/alert';
 import {Button} from './ui/button';
 import {Field,FieldDescription,FieldGroup,FieldLabel} from './ui/field';
@@ -77,6 +78,23 @@ function OperatorForm({setup,refresh}:{setup:boolean;refresh:()=>void}){
   </FieldGroup></fieldset></form>;
 }
 
+export function SessionWorkspace({children,member,operatorOnly=false,error,onRetry}:{
+  children?:ReactNode;member?:DashboardMember;operatorOnly?:boolean;error?:ApiError;onRetry:()=>void;
+}){
+  if(operatorOnly&&member&&!member.installationOwner)return <main className="flow-auth mx-auto flex min-h-svh w-full max-w-sm flex-col justify-center gap-4 p-6"><Alert><AlertTitle>Installation owner access required</AlertTitle><AlertDescription>Worker desktops are managed by this Flow installation’s owner.</AlertDescription></Alert><Link className="text-sm underline" href="/">Return to Flow</Link></main>;
+  // Do not reuse another account's cached query results, drafts or dialogs.
+  const identity=member?JSON.stringify([member.connectionId,member.panels.map(panel=>[panel.id,panel.role])]):'operator';
+  return <Account.Provider key={identity} value={member}>
+    {error&&<Alert variant="destructive" className="fixed inset-x-4 top-4 z-[100] mx-auto max-w-lg">
+      <AlertTitle>Panel access temporarily unavailable</AlertTitle>
+      <AlertDescription><p>Your session and unsaved work are preserved. Actions are paused until Flow can verify access again.</p>
+        <Button variant="outline" size="sm" onClick={onRetry}>Retry access check</Button>
+      </AlertDescription>
+    </Alert>}
+    <div className="contents" inert={!!error} aria-busy={!!error}>{children}</div>
+  </Account.Provider>;
+}
+
 export function AccessGate({children,operatorOnly=false}:{children:ReactNode;operatorOnly?:boolean}){
   const dark=useFlowTheme();
   useEffect(()=>{document.documentElement.classList.toggle('dark',dark);},[dark]);
@@ -93,12 +111,7 @@ export function AccessGate({children,operatorOnly=false}:{children:ReactNode;ope
       window.removeEventListener('flow-access-changed',refresh);
     };
   },[refresh]);
-  if(data?.authenticated&&!error){
-    if(operatorOnly&&data.member&&!data.member.installationOwner)return <main className="flow-auth mx-auto flex min-h-svh w-full max-w-sm flex-col justify-center gap-4 p-6"><Alert><AlertTitle>Installation owner access required</AlertTitle><AlertDescription>Worker desktops are managed by this Flow installation’s owner.</AlertDescription></Alert><Link className="text-sm underline" href="/">Return to Flow</Link></main>;
-    // Do not reuse another account's cached query results, drafts or dialogs.
-    const identity=data.member?JSON.stringify([data.member.connectionId,data.member.panels.map(panel=>[panel.id,panel.role])]):'operator';
-    return <Account.Provider key={identity} value={data.member}>{children}</Account.Provider>;
-  }
+  if(data?.authenticated&&(!error||sessionCheckInterrupted(error)))return <SessionWorkspace member={data.member} operatorOnly={operatorOnly} error={error} onRetry={refresh}>{children}</SessionWorkspace>;
   const setup=!!data&&!data.initialized;
   const local=setup;
   const waiting=!data||!setup&&!options.data&&!options.error;
