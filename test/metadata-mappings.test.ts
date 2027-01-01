@@ -28,10 +28,10 @@ test('platform capabilities reflect selected collectors and preserve original na
    assert.equal(metadataMappingDefinition.safeParse({...definition,mappings:[title,{source:'director',target:'group:custom-director',platform}]}).success,platform==='JAVGuru');
  }
  const castOnly=fieldsForMetadataPlatform('jav',['avdanyu']);
- assert.deepEqual(castOnly.map(field=>field.id),['referenceCode','performers']);
+ assert.deepEqual(castOnly.map(field=>field.id),['release','performers']);
  assert.ok(castOnly.every(field=>field.providers?.includes('avdanyu')));
  const own=commonMetadataFields(['HQPorner','JoysPorn']);
- assert.ok(own.some(field=>field.id==='title'));assert.equal(own.some(field=>field.id==='referenceCode'),false);
+ assert.ok(own.some(field=>field.id==='title'));assert.equal(own.some(field=>field.id==='release'),false);
  assert.match(fieldsForMetadataPlatform('JoysPorn').find(field=>field.id==='performers')!.originalName,/vid_info/);
  assert.equal(mappingCoversSite({system:'source',platforms:['JoysPorn']},'JoysPorn'),true);
  assert.equal(mappingCoversSite({system:'source',platforms:['JoysPorn']},'HQPorner'),false);
@@ -57,12 +57,12 @@ test('mapping profiles preserve immutable job snapshots, hold missing mappings a
  await db.prepare("INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('connection','https://hub.example.test','fixture','Fixture',?,?)").bind(await seal(env,{access_token:'fixture'},'connection:connection'),now()+3600).run();
  await db.prepare("INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('panel','connection','Panel','https://panel.example.test',?,'admin')").bind(crypto.randomUUID()).run();
  let revision=7,referenceEnabled=false,enabled=true;
- globalThis.fetch=async address=>String(address).endsWith('/groups')?Response.json({revision,groups:[{id:'custom-director',label:'Director',scope:'video',enabled,removed:false}]}):Response.json({metadataFields:['title','semanticDescription','caption','performers','tags','referenceCode','customGroups'],referenceEnabled});
+ globalThis.fetch=async address=>String(address).endsWith('/groups')?Response.json({revision,groups:[{id:'custom-director',label:'Director',scope:'video',enabled,removed:false}]}):Response.json({metadataFields:['title','semanticDescription','caption','performers','tags','release','customGroups'],referenceEnabled});
  const app=new Hono<ContextEnv>();app.onError((error,c)=>c.json({error:error.message},error instanceof HTTPException?error.status:error instanceof ZodError?400:500));app.route('/',metadataMappingRoutes);app.route('/',transferConfigurationRoutes);
  const call=async(path:string,body?:unknown,method=body?'POST':'GET')=>{const response=await app.request('https://flow.example.test'+path,{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined},env);return {status:response.status,data:await response.json()};};
  const value={name:'Explicit',panelId:'panel',system:'by-source',providers:['javtrailers'],mappings:[{source:'title',target:'title'},{source:'description',target:'semanticDescription'},{source:'caption',target:'caption'},{source:'director',target:'group:custom-director'}],groupCatalogRevision:7};
- const options=await metadataMappingOptions(env,'panel');assert.equal(options.targets.some(target=>target.id==='referenceCode'),false);
- referenceEnabled=true;assert.ok((await metadataMappingOptions(env,'panel')).targets.some(target=>target.id==='referenceCode'));
+ const options=await metadataMappingOptions(env,'panel');assert.equal(options.targets.some(target=>target.id==='release'),false);
+ referenceEnabled=true;assert.ok((await metadataMappingOptions(env,'panel')).targets.some(target=>target.id==='release'));
  const created=await call('/metadata-mappings',value);assert.equal(created.status,201);const id=created.data.profile.id;
  const assign=(site:string,revision=1,panelId='panel')=>call('/metadata-mappings/'+id+'/default',{site,revision,panelId},'PUT');
  assert.equal((await assign('JoysPorn')).status,200);
@@ -97,7 +97,7 @@ test('mapping profiles preserve immutable job snapshots, hold missing mappings a
  const configBody={name:'Fixture',settings:{siteMode:'selected',sites:['JoysPorn'],quality:'ask',panelIds:['panel'],metadataMappingIds:{panel:id}}};
  const config=await call('/transfer-configurations',configBody);assert.equal(config.status,201);
  assert.equal(await db.prepare('SELECT count(*)::int AS n FROM transfer_configuration_metadata_mappings WHERE configuration_id=?').bind(config.data.id).first('n'),1);
- await assert.rejects(()=>db.prepare('DELETE FROM metadata_mapping_profiles WHERE id=?').bind(id).run(),error=>(error as {code:string}).code==='23503','Database FK protects concurrent references.');
+ await assert.rejects(()=>db.prepare('DELETE FROM metadata_mapping_profiles WHERE id=?').bind(id).run(),error=>['23503','23001'].includes((error as {code?:string}).code??''),'Database FK protects concurrent references.');
  assert.equal((await call('/transfer-configurations/'+config.data.id,{...configBody,name:'Edited',revision:1},'PUT')).status,200);
  assert.equal((await call('/transfer-configurations/'+config.data.id,{...configBody,revision:1},'PUT')).status,409);
  assert.equal(await db.prepare('SELECT count(*)::int AS n FROM transfer_configuration_metadata_mappings WHERE configuration_id=?').bind(config.data.id).first('n'),1);

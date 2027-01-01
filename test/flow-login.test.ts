@@ -1,0 +1,26 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import React from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {FlowLogin} from '../src/components/flow-login';
+Object.assign(globalThis,{React});
+
+test('Flow email and password is the normal sign-in when Flow email is configured',()=>{
+  const html=renderToStaticMarkup(React.createElement(FlowLogin,{
+    settings:{enabled:true,dashboard:'https://dashboard.example.test',flowEmailPassword:true,
+      methods:{password:true,google:true,passkey:true,email:true}},
+    refresh(){},
+  }));
+  assert.ok(html.indexOf('Sign in with Flow')<html.indexOf('First-time setup or panel account recovery'));
+  assert.match(html,/First-time setup or panel account recovery/);
+  assert.match(html,/Your Flow email and password remain separate/);
+  assert.match(html,/Sign in with email and password/);
+});
+
+test('Flow email sign-in remains available without a connected Dashboard session',()=>{
+  const html=renderToStaticMarkup(React.createElement(FlowLogin,{
+    settings:{enabled:false,flowEmailPassword:true},refresh(){},
+  }));
+  assert.match(html,/Sign in with Flow/);
+  assert.doesNotMatch(html,/Dashboard sign-in options/);
+});

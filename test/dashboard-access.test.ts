@@ -51,6 +51,8 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
     endpoints.push(address.pathname);
     assert.equal(address.origin,issuer);
     switch(address.pathname){
+      case '/.well-known/oauth-authorization-server':
+        return Response.json({issuer,token_endpoint:issuer+'/api/v1/oauth/token'});
       case '/api/v1/flow/options':
         assert.equal(address.searchParams.get('client_id'),clientId);
         assert.equal(address.searchParams.get('redirect_uri'),origin+'/api/connect/callback');
@@ -91,6 +93,7 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
     const url=new URL((await response.json()).url);
     assert.equal(url.origin,issuer);
     assert.equal(url.searchParams.get('method'),'passkey');
+    assert.equal(url.searchParams.has('login_hint'),false);
     assert.equal(url.searchParams.get('scope'),scope);
     assert.equal(url.searchParams.get('code_challenge_method'),'S256');
     assert.ok(!url.href.includes(clientSecret));
@@ -118,6 +121,7 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
     const entry=await (await call('/auth/dashboard',{method:'password'})).json();
     assert.equal(entry.directSignIn,true);
     assert.equal(new URL(entry.url).searchParams.get('method'),'password');
+    assert.equal(new URL(entry.url).searchParams.has('login_hint'),false);
     assert.equal((await call('/auth/dashboard',{method:'password',password:'do-not-forward'})).status,400);
     assert.equal((await call('/auth/dashboard',{method:'password',email:'member@example.test'})).status,400);
     assert.equal((await call('/auth/dashboard',{method:'google'},'POST','','https://other.example.test')).status,403);
@@ -366,6 +370,17 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
     availability=200;
     identity={...identity,grantId:randomUUID()};
     await signIn();
+    await sql`UPDATE connections SET status='reauthorize' WHERE id=${member.connectionId}`;
+    assert.equal((await call('/jobs')).status,401,'stale Dashboard sessions cannot continue panel work');
+    assert.equal((await call('/settings')).status,200,'stale Dashboard sessions can reach reconnect settings');
+    const staleConnections=await read<{connections:{id:string;status:string}[];panels:{connection_id:string}[]}>('/connections');
+    assert.deepEqual(staleConnections.connections.map(connection=>[connection.id,connection.status]),[[member.connectionId,'reauthorize']]);
+    assert.ok(staleConnections.panels.every(panel=>panel.connection_id===member.connectionId));
+    const reconnect=await call('/connect/start');
+    assert.equal(reconnect.status,302,'stale Dashboard sessions can start OAuth reconnection');
+    assert.equal(new URL(reconnect.headers.get('location')!).origin,issuer);
+    assert.equal((await call('/connections/'+randomUUID(),undefined,'DELETE')).status,401,
+      'stale Dashboard sessions cannot remove another connection');
     const before=revocations;
     const deleted=await call('/connections/'+member.connectionId,undefined,'DELETE');
     assert.equal((await deleted.json()).revoked,true);
@@ -377,8 +392,8 @@ test('Dashboard sessions require live, panel-specific authority',async t=>{
     const visible=await read<{connections:{id:string}[]}>('/connections',operator);
     assert.equal(visible.connections.some(connection=>connection.id===member.connectionId),false,
       'removed dashboard connections disappear from the Flow connection list');
-    assert.equal((await call('/connections/'+member.connectionId,undefined,'DELETE')).status,200,
-      'removing an already disconnected account remains safe');
+    assert.equal((await call('/connections/'+member.connectionId,undefined,'DELETE')).status,401,
+      'removing a connection also invalidates its stale session');
     assert.equal((await sql`SELECT status FROM connections WHERE id=${localId}`)[0].status,'connected');
     assert.equal((await call('/settings',undefined,'GET',operator)).status,200);
   });

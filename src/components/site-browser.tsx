@@ -139,6 +139,7 @@ export function SiteBrowser({configuration,panels,onQueued,onWorkers}:{configura
   const [loadError,setLoadError]=useState('');
   const [transferError,setTransferError]=useState('');
   const [selected,setSelected]=useState<Record<string,Selection>>({});
+  const [siteMappings,setSiteMappings]=useState<Record<string,string>>({});
   const [panelId,setPanelId]=useState(panels[0]?.id??'');
   const lookup=useSiteMappings(panelId,!configuration);
   const [quality,setQuality]=useState<Quality>((configuration?.settings.quality==='ask'?undefined:configuration?.settings.quality) as Quality??'highest');
@@ -381,7 +382,7 @@ export function SiteBrowser({configuration,panels,onQueued,onWorkers}:{configura
   }
   async function transfer(){
     if(!selections.length||!validPanel||transferring)return;
-    if(!configuration&&selectedSites.some(site=>!lookup.resolve(site))){setTransferError('Set a metadata map for each selected site and destination.');return;}
+    if(!configuration&&selectedSites.some(site=>!lookup.resolve(site,siteMappings[site]))){setTransferError('Choose a saved metadata mapping for each selected source and destination panel.');return;}
     if(!qualityConfirmed&&selections.some(value=>value.quality===undefined)){setTransferError('Choose a quality for this transfer.');return;}
     if(qualityNeedsReview){setTransferError('Check the current qualities for every selected fixed resolution before queuing transfers.');return;}
     setTransferring(true);setTransferError('');
@@ -390,7 +391,7 @@ export function SiteBrowser({configuration,panels,onQueued,onWorkers}:{configura
       for(const destinationId of destinations)if(!await access.ensure(destinationId))return;
       const queued:Job[]=[];
       for(const destinationId of destinations){
-      const result=await api<{jobs:Job[]}>('/browse/transfers',{configurationId:configuration?.id,configurationRevision:configuration?.revision,...(!configuration?{siteMappings:Object.fromEntries(selectedSites.map(site=>[site,lookup.resolve(site)?.id]))}:{}),items:selections.map(value=>({pageId:value.pageId,videoId:value.videoId,quality:effectiveQuality(value)})),panelId:destinationId,quality});
+      const result=await api<{jobs:Job[]}>('/browse/transfers',{configurationId:configuration?.id,configurationRevision:configuration?.revision,...(!configuration?{siteMappings:Object.fromEntries(selectedSites.map(site=>[site,lookup.resolve(site,siteMappings[site])?.id]))}:{}),items:selections.map(value=>({pageId:value.pageId,videoId:value.videoId,quality:effectiveQuality(value)})),panelId:destinationId,quality});
       if(!result.jobs.length)throw new Error('No videos were queued. Your selection has been kept.');
       queued.push(...result.jobs);}
       setSelected({});if(configuration?.settings.quality==='ask')setQualityConfirmed(false);toast.success(queued.length+' transfers queued');onQueued();
@@ -474,7 +475,7 @@ export function SiteBrowser({configuration,panels,onQueued,onWorkers}:{configura
       </div>}
       <div className="p-3"><FieldGroup className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_200px_auto]">
         <Field><FieldLabel htmlFor="browse-destination">Destination panel</FieldLabel><Select value={panelId} disabled={transferring||!panels.length||!!configuration} onValueChange={value=>{setPanelId(value);}}><SelectTrigger id="browse-destination" aria-label="Destination panel" className="w-full"><SelectValue placeholder="Choose a Media Panel"/></SelectTrigger><SelectContent><SelectGroup>{panels.map(panel=><SelectItem key={panel.id} value={panel.id}>{panel.name}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
-        {!configuration&&<AssignedMappings sites={selectedSites} lookup={lookup}/>}<Field><FieldLabel htmlFor="browse-quality">Quality</FieldLabel><Select value={qualityConfirmed?quality:''} disabled={transferring||!!configuration&&configuration.settings.quality!=='ask'} onValueChange={value=>{setQuality(value as Quality);setQualityConfirmed(true);}}><SelectTrigger id="browse-quality" aria-label="Quality" className="w-full"><SelectValue placeholder="Choose quality for this transfer"/></SelectTrigger><SelectContent><SelectGroup>{qualities.map(value=><SelectItem key={value.value} value={value.value}>{value.label}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
+        {!configuration&&<AssignedMappings sites={selectedSites} lookup={lookup} selections={siteMappings} onSelect={(site,id)=>setSiteMappings(current=>({...current,[site]:id}))}/>}<Field><FieldLabel htmlFor="browse-quality">Quality</FieldLabel><Select value={qualityConfirmed?quality:''} disabled={transferring||!!configuration&&configuration.settings.quality!=='ask'} onValueChange={value=>{setQuality(value as Quality);setQualityConfirmed(true);}}><SelectTrigger id="browse-quality" aria-label="Quality" className="w-full"><SelectValue placeholder="Choose quality for this transfer"/></SelectTrigger><SelectContent><SelectGroup>{qualities.map(value=><SelectItem key={value.value} value={value.value}>{value.label}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
         <Button className="sm:col-span-2 xl:col-span-1" disabled={!selections.length||!validPanel||transferring} onClick={transfer}>{transferring?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<ArrowDownToLine data-icon="inline-start"/>}{transferring?'Queuing transfers':'Transfer selected'}</Button>
       </FieldGroup>{!panels.length&&<p className="mt-2 text-xs text-muted-foreground">Connect and authorize a Media Panel in Connections to choose a destination.</p>}</div>
     </section>

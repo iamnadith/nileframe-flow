@@ -1,0 +1,212 @@
+import {randomInt,scrypt,timingSafeEqual} from 'node:crypto';
+import type {Context} from 'hono';
+import {deleteCookie,getCookie,setCookie} from 'hono/cookie';
+import {Hono} from 'hono';
+import {HTTPException} from 'hono/http-exception';
+import {z} from 'zod';
+import {memberAuthorization} from './dashboard-access';
+import {boundedJson,digest,now,random,stableToken} from './security';
+import {prepareSession} from './sessions';
+import type {ContextEnv,Env} from './types';
+
+type Ctx=Context<ContextEnv>;
+type Account={connection_id:string;email:string;password_hash:string|null;salt:string|null;email_verified_at:number|null};
+type Challenge={connection_id:string;code_hash:string;purpose:'setup'|'login'|'change';expires_at:number;attempts:number;verified_at:number|null;used_at:number|null};
+const emailInput=z.string().trim().email().max(254).transform(value=>value.toLowerCase());
+const passwordInput=z.string().min(12).max(256);
+const resendKey=(env:Env)=>env.AUTH_RESEND_KEY?.trim()||'';
+const sender=(env:Env)=>env.AUTH_EMAIL_FROM?.trim()||'';
+export const flowEmailAuthEnabled=(env:Env)=>!!resendKey(env)&&!!sender(env)&&sender(env).length<=254&&!/[\r\n]/.test(sender(env));
+const challengeCookie=(env:Env)=>env.PUBLIC_ORIGIN.startsWith('https:')?'__Host-flow-email-challenge':'flow-email-challenge';
+const cookieOptions=(env:Env)=>({path:'/',secure:env.PUBLIC_ORIGIN.startsWith('https:'),sameSite:'Strict' as const,httpOnly:true});
+
+function passwordHash(password:string,salt:string){
+  return new Promise<Buffer>((resolve,reject)=>scrypt(password,salt,64,{N:65536,r:8,p:2,maxmem:96*1024*1024},(error,value)=>error?reject(error):resolve(value)));
+}
+async function authAttemptLimit(env:Env){
+  const time=now();
+  const allowed=await env.DB.prepare(`INSERT INTO flow_login_limit VALUES(1,1,?)
+    ON CONFLICT(id) DO UPDATE SET attempts=CASE WHEN flow_login_limit.expires_at<=? THEN 1 ELSE flow_login_limit.attempts+1 END,
+    expires_at=CASE WHEN flow_login_limit.expires_at<=? THEN excluded.expires_at ELSE flow_login_limit.expires_at END
+    WHERE flow_login_limit.expires_at<=? OR flow_login_limit.attempts<10 RETURNING id`)
+    .bind(time+60,time,time,time).first();
+  if(!allowed)throw new HTTPException(429,{message:'Too many sign-in attempts. Wait one minute and try again.'});
+}
+async function sendCode(env:Env,email:string,code:string){
+  if(!flowEmailAuthEnabled(env))throw new HTTPException(503,{message:'Flow email verification is not configured on this server.'});
+  let response:Response;
+  try{
+    response=await fetch('https://api.resend.com/emails',{method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),
+      headers:{authorization:'Bearer '+resendKey(env),'content-type':'application/json'},
+      body:JSON.stringify({from:sender(env),to:[email],subject:'Your Nileframe Flow verification code',
+        text:`Your Nileframe Flow verification code is ${code}. It expires in 10 minutes. If you did not request it, ignore this email.`})});
+  }catch{throw new HTTPException(503,{message:'Flow could not send the verification email. Check the server email configuration and retry.'});}
+  if(!response.ok)throw new HTTPException(503,{message:'Flow could not send the verification email. Check the server email configuration and retry.'});
+}
+async function reserveEmail(env:Env,connectionId:string){
+  const time=now();
+  const row=await env.DB.prepare(`UPDATE flow_auth_accounts SET last_email_at=?
+    WHERE connection_id=? AND (last_email_at IS NULL OR last_email_at<=?) RETURNING email`)
+    .bind(time,connectionId,time-60).first<{email:string}>();
+  if(!row)throw new HTTPException(429,{message:'Wait one minute before requesting another Flow verification code.'});
+  return row.email;
+}
+async function createChallenge(env:Env,connectionId:string,email:string,purpose:Challenge['purpose']){
+  const address=await reserveEmail(env,connectionId),token=random(),code=randomInt(0,1_000_000).toString().padStart(6,'0'),time=now();
+  const codeHash=await stableToken(env,'flow-email-auth-code',connectionId+':'+code);
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM flow_auth_challenges WHERE connection_id=? AND (used_at IS NOT NULL OR expires_at<=?)').bind(connectionId,time),
+    env.DB.prepare(`INSERT INTO flow_auth_challenges(id_hash,connection_id,code_hash,purpose,expires_at,created_at)
+      VALUES(?,?,?,?,?,?)`).bind(await digest(token),connectionId,codeHash,purpose,time+600,time),
+  ]);
+  await sendCode(env,address,code);
+  return token;
+}
+function publishChallenge(c:Ctx,token:string){
+  setCookie(c,challengeCookie(c.env),token,{...cookieOptions(c.env),maxAge:600});
+}
+function clearChallenge(c:Ctx){deleteCookie(c,challengeCookie(c.env),cookieOptions(c.env));}
+async function currentChallenge(c:Ctx){
+  const token=getCookie(c,challengeCookie(c.env));
+  if(!token)return null;
+  return c.env.DB.prepare(`SELECT connection_id,code_hash,purpose,expires_at,attempts,verified_at,used_at
+    FROM flow_auth_challenges WHERE id_hash=? AND expires_at>? AND attempts<5 AND used_at IS NULL`)
+    .bind(await digest(token),now()).first<Challenge>();
+}
+async function checkedCode(c:Ctx,challenge:Challenge,code:string){
+  const expected=Buffer.from(challenge.code_hash),actual=Buffer.from(await stableToken(c.env,'flow-email-auth-code',challenge.connection_id+':'+code));
+  if(expected.length!==actual.length||!timingSafeEqual(expected,actual)){
+    await c.env.DB.prepare(`UPDATE flow_auth_challenges SET attempts=attempts+1,
+      used_at=CASE WHEN attempts>=4 THEN ? ELSE used_at END WHERE id_hash=? AND used_at IS NULL AND attempts<5`)
+      .bind(now(),await digest(getCookie(c,challengeCookie(c.env))??'')).run();
+    return false;
+  }
+  return true;
+}
+async function activeGrant(env:Env,connectionId:string){
+  const row=await env.DB.prepare(`SELECT flow_grant_id FROM connections WHERE id=? AND status='connected' AND flow_grant_id IS NOT NULL`)
+    .bind(connectionId).first<{flow_grant_id:string}>();
+  if(!row)return null;
+  const access=await memberAuthorization(env,connectionId,row.flow_grant_id);
+  return access?{connectionId,grantId:row.flow_grant_id}:null;
+}
+async function currentMember(c:Ctx){
+  const member=c.get('member');
+  if(!member)throw new HTTPException(403,{message:'A connected Media Panel administrator account is required.'});
+  return member;
+}
+async function accountForMember(c:Ctx,member:NonNullable<ContextEnv['Variables']['member']>){
+  let account=await c.env.DB.prepare(`SELECT connection_id,email,password_hash,salt,email_verified_at FROM flow_auth_accounts WHERE connection_id=?`)
+    .bind(member.connectionId).first<Account>();
+  if(!account&&member.email){
+    account=await c.env.DB.prepare(`INSERT INTO flow_auth_accounts(connection_id,email,created_at,updated_at)
+      VALUES(?,?,?,?) ON CONFLICT(connection_id) DO NOTHING RETURNING connection_id,email,password_hash,salt,email_verified_at`)
+      .bind(member.connectionId,member.email.trim().toLowerCase(),now(),now()).first<Account>();
+    account??=await c.env.DB.prepare(`SELECT connection_id,email,password_hash,salt,email_verified_at FROM flow_auth_accounts WHERE connection_id=?`)
+      .bind(member.connectionId).first<Account>();
+  }
+  if(!account)throw new HTTPException(409,{message:'This connected account does not have an email address. Add one to the Media Panel account, then reconnect Flow.'});
+  return account;
+}
+
+export const flowEmailAuthRoutes=new Hono<ContextEnv>();
+flowEmailAuthRoutes.post('/auth/password/start',async c=>{
+  if(!flowEmailAuthEnabled(c.env))throw new HTTPException(503,{message:'Flow email verification is not configured on this server.'});
+  const input=z.object({email:emailInput,password:z.string().max(256).optional()}).strict().parse(await boundedJson(c.req.raw,2048));
+  await authAttemptLimit(c.env);
+  const account=await c.env.DB.prepare(`SELECT a.connection_id,a.email,a.password_hash,a.salt,a.email_verified_at
+    FROM flow_auth_accounts a JOIN connections c ON c.id=a.connection_id
+    WHERE lower(a.email)=? AND c.status='connected'`).bind(input.email).first<Account>();
+  if(!account){
+    if(input.password)await passwordHash(input.password,'flow-unknown-account-salt');
+    return c.json({challengeRequired:true});
+  }
+  let purpose:Challenge['purpose']='setup';
+  if(input.password){
+    if(!account.password_hash||!account.salt){await passwordHash(input.password,'flow-unknown-account-salt');throw new HTTPException(401,{message:'Email or password is incorrect.'});}
+    const actual=await passwordHash(input.password,account.salt),expected=Buffer.from(account.password_hash,'hex');
+    if(actual.length!==expected.length||!timingSafeEqual(actual,expected))throw new HTTPException(401,{message:'Email or password is incorrect.'});
+    purpose='login';
+  }
+  const token=await createChallenge(c.env,account.connection_id,account.email,purpose);
+  publishChallenge(c,token);
+  return c.json({challengeRequired:true});
+});
+
+flowEmailAuthRoutes.post('/auth/password/verify',async c=>{
+  const {code}=z.object({code:z.string().regex(/^\d{6}$/)}).strict().parse(await boundedJson(c.req.raw,1024));
+  const challenge=await currentChallenge(c);
+  if(!challenge||!await checkedCode(c,challenge,code))throw new HTTPException(401,{message:'The verification code is invalid or expired. Request a new code and try again.'});
+  if(challenge.purpose==='setup'){
+    const time=now();
+    const verified=await c.env.DB.prepare('UPDATE flow_auth_challenges SET verified_at=? WHERE id_hash=? AND used_at IS NULL AND verified_at IS NULL RETURNING connection_id')
+      .bind(time,await digest(getCookie(c,challengeCookie(c.env))??'')).first<{connection_id:string}>();
+    if(!verified)throw new HTTPException(401,{message:'This verification request was already used. Start sign-in again.'});
+    await c.env.DB.prepare('UPDATE flow_auth_accounts SET email_verified_at=coalesce(email_verified_at,?),updated_at=? WHERE connection_id=?')
+      .bind(time,time,challenge.connection_id).run();
+    return c.json({needsPassword:true});
+  }
+  if(challenge.purpose!=='login')throw new HTTPException(401,{message:'Request a new verification code and try again.'});
+  const grant=await activeGrant(c.env,challenge.connection_id);
+  if(!grant)throw new HTTPException(401,{message:'Flow access is no longer active for this account. Connect an eligible Media Panel account again.'});
+  const session=await prepareSession(c,grant);
+  const consumed=await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE flow_auth_challenges SET used_at=? WHERE id_hash=? AND expires_at>? AND attempts<5 AND used_at IS NULL RETURNING id_hash`)
+      .bind(now(),await digest(getCookie(c,challengeCookie(c.env))??''),now()),
+    ...session.statements,
+  ]);
+  if(!consumed[0]?.meta.changes)throw new HTTPException(401,{message:'This verification request was already used. Start sign-in again.'});
+  clearChallenge(c);session.publish();
+  return c.json({authenticated:true});
+});
+
+flowEmailAuthRoutes.post('/auth/password/complete',async c=>{
+  const {password}=z.object({password:passwordInput}).strict().parse(await boundedJson(c.req.raw,2048));
+  const challenge=await currentChallenge(c);
+  if(!challenge||challenge.purpose!=='setup'||!challenge.verified_at)throw new HTTPException(401,{message:'Verify the email code before setting a Flow password.'});
+  const grant=await activeGrant(c.env,challenge.connection_id);
+  if(!grant)throw new HTTPException(401,{message:'Flow access is no longer active for this account. Connect an eligible Media Panel account again.'});
+  const salt=random(),hash=(await passwordHash(password,salt)).toString('hex'),token=getCookie(c,challengeCookie(c.env))!;
+  const used=await c.env.DB.prepare(`UPDATE flow_auth_challenges SET used_at=? WHERE id_hash=? AND purpose='setup' AND verified_at IS NOT NULL
+    AND expires_at>? AND used_at IS NULL RETURNING connection_id`).bind(now(),await digest(token),now()).first<{connection_id:string}>();
+  if(!used||used.connection_id!==challenge.connection_id)throw new HTTPException(401,{message:'This password setup expired or was already used. Request a new code.'});
+  const updated=await c.env.DB.prepare(`UPDATE flow_auth_accounts SET password_hash=?,salt=?,email_verified_at=coalesce(email_verified_at,?),updated_at=?
+    WHERE connection_id=? AND email_verified_at IS NOT NULL`).bind(hash,salt,now(),now(),challenge.connection_id).run();
+  if(!updated.meta.changes)throw new HTTPException(409,{message:'The Flow account changed. Request a new verification code.'});
+  const session=await prepareSession(c,grant);
+  await c.env.DB.batch(session.statements);
+  clearChallenge(c);session.publish();
+  return c.json({authenticated:true});
+});
+
+flowEmailAuthRoutes.get('/account/auth',async c=>{
+  const member=await currentMember(c);
+  const account=await c.env.DB.prepare('SELECT email,password_hash,email_verified_at FROM flow_auth_accounts WHERE connection_id=?')
+    .bind(member.connectionId).first<{email:string;password_hash:string|null;email_verified_at:number|null}>();
+  return c.json({email:account?.email??member.email,emailVerified:!!account?.email_verified_at,passwordEnabled:!!account?.password_hash,
+    emailPasswordEnabled:flowEmailAuthEnabled(c.env)});
+});
+flowEmailAuthRoutes.post('/account/password/start',async c=>{
+  const member=await currentMember(c);
+  if(!flowEmailAuthEnabled(c.env))throw new HTTPException(503,{message:'Flow email verification is not configured on this server.'});
+  const account=await accountForMember(c,member);
+  const token=await createChallenge(c.env,account.connection_id,account.email,'change');
+  publishChallenge(c,token);
+  return c.json({challengeRequired:true});
+});
+flowEmailAuthRoutes.post('/account/password/complete',async c=>{
+  const member=await currentMember(c),{code,password}=z.object({code:z.string().regex(/^\d{6}$/),password:passwordInput}).strict().parse(await boundedJson(c.req.raw,2048));
+  const challenge=await currentChallenge(c);
+  if(!challenge||challenge.connection_id!==member.connectionId||challenge.purpose!=='change'||!await checkedCode(c,challenge,code))
+    throw new HTTPException(401,{message:'The verification code is invalid or expired. Request a new code and try again.'});
+  const salt=random(),hash=(await passwordHash(password,salt)).toString('hex');
+  const consumed=await c.env.DB.prepare(`UPDATE flow_auth_challenges SET used_at=? WHERE id_hash=? AND connection_id=? AND purpose='change'
+    AND expires_at>? AND attempts<5 AND used_at IS NULL RETURNING connection_id`)
+    .bind(now(),await digest(getCookie(c,challengeCookie(c.env))??''),member.connectionId,now()).first();
+  if(!consumed)throw new HTTPException(401,{message:'This password update expired or was already used. Request a new code.'});
+  const updated=await c.env.DB.prepare('UPDATE flow_auth_accounts SET password_hash=?,salt=?,email_verified_at=coalesce(email_verified_at,?),updated_at=? WHERE connection_id=?')
+    .bind(hash,salt,now(),now(),member.connectionId).run();
+  if(!updated.meta.changes)throw new HTTPException(409,{message:'The Flow account changed. Request a new verification code.'});
+  clearChallenge(c);
+  return c.json({passwordEnabled:true,emailVerified:true});
+});

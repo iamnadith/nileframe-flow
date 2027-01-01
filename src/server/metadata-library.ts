@@ -248,7 +248,8 @@ export async function indexMetadata(env:Env,jobId:string,metadata?:Metadata,expe
   if(!job||job.metadata_version<1||!['approved','synced','partial','conflict'].includes(job.metadata_status))return {indexed:false};
   if(expectedVersion!==undefined&&expectedVersion!==job.metadata_version)return {indexed:false};
   const canonical=parse<Metadata>(job.metadata,{});
-  if(canonical.patch?.referenceCode&&normalizeReferenceCode(String(canonical.patch.referenceCode))!==normalizeReferenceCode(job.reference_code))return {indexed:false};
+  const release=canonical.patch?.release??canonical.patch?.referenceCode;
+  if(release&&normalizeReferenceCode(String(release))!==normalizeReferenceCode(job.reference_code))return {indexed:false};
   if(metadata&&['patch','provenance','projectData'].some(key=>metadata[key]!==undefined&&stable(metadata[key])!==stable(canonical[key])))return {indexed:false};
   const code=normalizeReferenceCode(job.reference_code);
   const reference=/^[A-Z0-9][A-Z0-9-]{1,254}$/.test(code)?code:null;

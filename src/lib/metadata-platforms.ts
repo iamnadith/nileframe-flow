@@ -3,11 +3,11 @@ export const metadataPlatformIds=['jav','HQPorner','JOSPorn','JoysPorn','RexPorn
 export type MetadataPlatform=typeof metadataPlatformIds[number];
 export type PlatformField={id:string;label:string;type:'text'|'list'|'number';originalName:string;availability:'supported'|'conditional';providers?:string[]};
 export const metadataPlatforms=metadataPlatformIds.map(id=>({id,label:id==='jav'?'JAV release lookup':id==='JAVGuru'?'JAV.guru':id}));
-const labels:Record<string,string>={title:'Title',description:'Description',performers:'Performers',tags:'Genres / tags',studio:'Studio',referenceCode:'Release',director:'Director',series:'Series',label:'Label',releaseDate:'Release date',releaseYear:'Release year',duration:'Runtime (source)',durationMinutes:'Duration (minutes)',publishedAt:'Source publication time',sourcePublicationLabel:'Source publication label',originalTitle:'Original title'};
+const labels:Record<string,string>={title:'Title',description:'Description',performers:'Performers',tags:'Genres / tags',studio:'Studio',release:'Release',director:'Director',series:'Series',label:'Label',releaseDate:'Release date',releaseYear:'Release year',duration:'Runtime (source)',durationMinutes:'Duration (minutes)',publishedAt:'Source publication time',sourcePublicationLabel:'Source publication label',originalTitle:'Original title'};
 const lists=new Set(['performers','tags']);
 const numbers=new Set(['durationMinutes','publishedAt']);
 function field(id:string,originalName:string,availability:'supported'|'conditional'='conditional'):PlatformField{return {id,label:labels[id]??id,type:lists.has(id)?'list':numbers.has(id)?'number':'text',originalName,availability};}
-const common=['title','referenceCode','performers','tags','studio'];
+const common=['title','release','performers','tags','studio'];
 const release=['releaseDate','durationMinutes'];
 const credits=['director','series','label'];
 const providerFields:Record<string,string[]>={
@@ -15,8 +15,8 @@ const providerFields:Record<string,string[]>={
   libredmm:[...common,...release,...credits,'description'],javtrailers:[...common,...release,...credits],
   javlibrary:[...common,...release,'director'],javdb:[...common,...release,...credits],javbus:[...common,...release,...credits],
   javguru:[...common,...release,...credits,'description'],javdatabase:[...common,...release,'description'],javmost:[...common,...release,'description'],
-  jav321:[...common,...release,...credits,'description'],avdanyu:['referenceCode','performers'],
-  fc2:['title','referenceCode','performers','tags','studio',...release,'description'],
+  jav321:[...common,...release,...credits,'description'],avdanyu:['release','performers'],
+  fc2:['title','release','performers','tags','studio',...release,'description'],
   '10musume':[...common,...release,'series','description'],pacopacomama:[...common,...release,'series','description'],
 };
 // Labels are the vocabulary displayed by each site. IDs remain stable for saved jobs.

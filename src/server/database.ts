@@ -3,10 +3,12 @@ import {Pool,types,type PoolClient} from 'pg';
 import { databaseTLS } from './database-tls';
 
 export function connect(url:string, max=1) {
-  const host=new URL(url).hostname;
+  const address=new URL(url),host=address.hostname,searchPath=address.searchParams.get('search_path');
+  if(searchPath&&!/^[a-zA-Z0-9_,]+$/.test(searchPath))throw new Error('Invalid database search path');
   // Serialize commands per socket behind a transaction-pooling proxy.
   const config={
     max, max_pipeline:1, idle_timeout:20, max_lifetime:300, prepare:false, fetch_types:false, connect_timeout:10,
+    ...(searchPath?{connection:{options:'-c search_path='+searchPath}}:{}),
     ssl:databaseTLS(host),
     types:{integer64:{to:20,from:[20,1700],serialize:String,parse:(value:string)=>{
       const number=Number(value);

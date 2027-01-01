@@ -53,10 +53,14 @@ async function readSnapshot<T>(path:string,signal:AbortSignal,previous?:T):Promi
   }
   return result;
 }
-export function useResource<T>(path:string,enabled=true,interval=15000,reader?:(path:string,signal:AbortSignal,previous?:T)=>Promise<T>) {
+export function useResource<T>(path:string,enabled=true,interval=15000,reader?:(path:string,signal:AbortSignal,previous?:T)=>Promise<T>,listenGlobal=true) {
   const [snapshot,setSnapshot]=useState<{path:string;data?:T;error?:ApiError}>({path}),[revision,setRevision]=useState(0);
   const refresh=useCallback(()=>setRevision(value=>value+1),[]);
-  useEffect(()=>{window.addEventListener('flow-refresh',refresh);return()=>window.removeEventListener('flow-refresh',refresh);},[refresh]);
+  useEffect(()=>{
+    if(!listenGlobal)return;
+    window.addEventListener('flow-refresh',refresh);
+    return()=>window.removeEventListener('flow-refresh',refresh);
+  },[listenGlobal,refresh]);
   useEffect(()=>{
     if(!enabled) return;
     const controller=new AbortController();let timer:ReturnType<typeof setTimeout>;

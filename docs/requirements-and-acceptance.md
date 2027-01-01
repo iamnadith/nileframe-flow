@@ -343,3 +343,11 @@ Coolify requested Dockerfile and failed before the first build step. Added a roo
 ### Local hosted startup on Windows, 2026-12-28
 
 A live Python 3.12 default bootstrap request received Cloudflare 1010. The same endpoint returned HTTP 200 for the Flow client. Identify the worker on bootstrap, registration and heartbeat requests. The generated Windows launcher ran with a test ticket against a local HTTPS harness requiring the Flow user agent, checked Chrome and FFmpeg, paired, requested work and retired both roles. The machine had Python, Chrome and a previously installed worker environment. Fresh WinGet installations and live production pairing remain unverified.
+
+### Shared worker transfer fix deployment, 2026-12-31
+
+Published Flow commit `da3eb16cd63fc51e421d785695e87503e0ce9f50` to `main`. The scoped release updates transfer claim capacity to follow enabled, unexpired transfer-capable worker credentials; lets transfer workers serve browse work before launching a dedicated browser; preserves the source detail-page Referer for CDN media requests; and regenerates the embedded GitHub worker source. Only the seven worker/scheduler and regression-test files were committed; other Flow edits stayed in the worktree.
+
+The 41-test disposable PostgreSQL API suite, including five-worker admission, passed. The focused Referer/redirect tests passed 2/2, TypeScript passed, worker Python compiled, and the isolated 61-migration production build passed. Coolify deployment `8982604258` reported success, and the live health endpoint's worker fingerprint matched the locally computed release fingerprint `89dc3aac99a282393d084979c4039e38dbcfee0d60dbf5d0fbe0dcce212a2ec5`.
+
+Two GitHub worker runs on prior source `a009262bc02f8cdeba7c17a051e43810c5a29b8e` remain `in_progress`: `52937505348` and `52936860817`. Cancellation was attempted after deployment; GitHub returned HTTP 403, `Must have admin rights to Repository`. The available GitHub identities have read-only access to `nadithpro/nileframe-flow`. No replacement dispatch or failed-file retry is claimed. This environment has no authenticated Flow session or production database URL, so the current queue and exact failed records could not be inspected. Keep those live-run and transfer-receipt gates open.

@@ -7,7 +7,7 @@ import {preserveManualPerformerNames} from './metadata-performer-name';
 
 const list=z.array(z.string().trim().min(1).max(80)).max(24);
 const performers=z.array(z.string().trim().min(1).max(80)).max(128);
-export const editorialPatch=z.object({title:z.string().trim().min(1).max(255).optional(),referenceCode:z.string().trim().max(255).optional(),caption:z.string().max(1000).optional(),semanticDescription:z.string().max(1000).optional(),tags:list.optional(),categories:list.optional(),studio:z.string().max(255).optional(),performers:performers.optional(),contentType:list.optional(),hidden:z.boolean().optional(),excludeFromFeeds:z.boolean().optional(),customGroups:customGroupAssignmentsInput.optional()}).strict();
+export const editorialPatch=z.object({title:z.string().trim().min(1).max(255).optional(),release:z.string().trim().max(255).optional(),referenceCode:z.string().trim().max(255).optional(),caption:z.string().max(1000).optional(),semanticDescription:z.string().max(1000).optional(),tags:list.optional(),categories:list.optional(),studio:z.string().max(255).optional(),performers:performers.optional(),contentType:list.optional(),hidden:z.boolean().optional(),excludeFromFeeds:z.boolean().optional(),customGroups:customGroupAssignmentsInput.optional()}).strict();
 export const metadataProvenance=z.record(z.string().max(100),z.object({provider:z.string().max(100),referenceCode:z.string().max(255),sourceUrl:z.string().url().max(2048).optional(),fetchedAt:z.string().datetime()}));
 export const metadataCandidate=z.object({provider:z.string().min(1).max(100),referenceCode:z.string().max(255),patch:editorialPatch,provenance:metadataProvenance,projectData:z.record(z.string().max(100),z.unknown()).default({})}).refine(value=>!!value.referenceCode.trim()||sourceMetadataProvider(value.provider),{message:'Catalogue metadata requires a release code.'});
 export type MetadataCandidate=z.infer<typeof metadataCandidate>;
@@ -82,7 +82,7 @@ export function verifiedCandidate(value:z.infer<typeof metadataCandidate>,refere
   if(Array.isArray(presentation.untranslatedFields)&&presentation.untranslatedFields.includes('title'))delete english.title;
   if(/[\u3040-\u30fa\u30fc-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(JSON.stringify(english)))return false;
   const fields=Object.keys(value.patch);
-  if((!providers[provider]&&provider!=='multi-source')||!fields.some(field=>field!=='referenceCode')||normalized(value.referenceCode)!==normalized(referenceCode))return false;
+  if((!providers[provider]&&provider!=='multi-source')||!fields.some(field=>field!=='release'&&field!=='referenceCode')||normalized(value.referenceCode)!==normalized(referenceCode))return false;
   return fields.every(field=>{
     const source=value.provenance[field];
     if(!source||normalized(source.referenceCode)!==normalized(referenceCode)||!source.sourceUrl)return false;
@@ -105,7 +105,7 @@ export function englishSupplement(value:MetadataCandidate):MetadataCandidate{
   const providers:Record<string,string[]>={avdanyu:['avdanyuwiki.com','www.avdanyuwiki.com'],jav321:['jav321.com','www.jav321.com','jp.jav321.com'],avchecker:['av-checker.com','www.av-checker.com'],javdatabase:['javdatabase.com','www.javdatabase.com'],javmost:['javmost.ws','www.javmost.ws','javmost.com','www.javmost.com'],javguru:['jav.guru','www.jav.guru'],javbus:['javbus.com','www.javbus.com'],javdb:['javdb.com','www.javdb.com'],r18dev:['r18.dev','www.r18.dev'],javlibrary:['javlibrary.com','www.javlibrary.com'],libredmm:['libredmm.com','www.libredmm.com'],javtrailers:['javtrailers.com','www.javtrailers.com']};
   const nativeCastSupported=sourceBackedNativeCast(value,value.referenceCode,providers);
   for(const field of Object.keys(patch) as (keyof typeof patch)[]){
-    if(field==='referenceCode')continue;
+    if(field==='release'||field==='referenceCode')continue;
     const englishCast=field==='performers'&&Array.isArray(patch.performers)&&patch.performers.length>0;
     const nonLatin=field==='performers'&&nativeCastSupported?false:[...JSON.stringify(patch[field])].some(character=>/\p{Letter}/u.test(character)&&!/\p{Script=Latin}/u.test(character));
     if((presentation?.untranslatedFields?.includes(field)&&!englishCast)||nonLatin){delete patch[field];delete provenance[field];}

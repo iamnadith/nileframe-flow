@@ -40,6 +40,7 @@ export async function authorizeMember(c:RequestContext,member:DashboardMember){
   if(/%2f|%5c|%00/i.test(path))denied();
   const parts=path.split('/').map(value=>decodeURIComponent(value));
   const [,collection,id,action]=parts;
+  if(method==='GET'&&path==='/account/auth'||method==='POST'&&['/account/password/start','/account/password/complete'].includes(path))return;
   if(method==='GET'&&['/overview','/connections','/jobs','/watchers','/watcher-configurations','/library/videos',
     '/browse/catalog','/browse/runner'].includes(path)){
     if(c.req.query('configurationId'))denied();

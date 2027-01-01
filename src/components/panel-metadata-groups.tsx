@@ -89,7 +89,7 @@ function PanelMetadataGroupsDialog({ panelId }: { panelId: string }) {
   return <Dialog open={open} onOpenChange={close}>
     <Button variant="ghost" size="sm" onClick={() => { operation.current++; setDraft(null); setBaseline(null); setFailure(''); setStale(false); setSaving(false); setOpen(true); }}>Metadata groups</Button>
     <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
-      <DialogHeader><DialogTitle>Metadata groups</DialogTitle><DialogDescription>Map metadata sources to custom groups already created in this Media Panel.</DialogDescription></DialogHeader>
+      <DialogHeader><DialogTitle>Metadata groups</DialogTitle><DialogDescription>Map Flow metadata fields to the library groups enabled in this Media Panel.</DialogDescription></DialogHeader>
       {!data && resource.error && <p role="status" className="text-sm text-muted-foreground">{resource.error.message}</p>}
       {!data && !resource.error && <p role="status" className="text-sm text-muted-foreground">Loading metadata groups…</p>}
       {data?.supported && groups.length > 0 && <FieldGroup>
@@ -99,10 +99,10 @@ function PanelMetadataGroupsDialog({ panelId }: { panelId: string }) {
             <SelectTrigger id={'metadata-group-' + source.id} className="w-full"><SelectValue /></SelectTrigger>
             <SelectContent><SelectGroup><SelectItem value={NONE}>None</SelectItem>{groups.map(group => <SelectItem key={group.id} value={group.id}>{group.label}</SelectItem>)}</SelectGroup></SelectContent>
           </Select>
-          {source.id === 'referenceCode' && <p className="text-xs text-muted-foreground">Off by default. Select a Media Panel group to add the Release there.</p>}
+          {(source.id === 'release'||source.id === 'referenceCode') && <p className="text-xs text-muted-foreground">Choose the built-in Release group to add this field to Library browsing.</p>}
         </Field>)}
       </FieldGroup>}
-      {data?.supported && groups.length === 0 && <p className="text-sm text-muted-foreground">No available custom groups. Create groups in Media Panel, then reopen this dialog.</p>}
+      {data?.supported && groups.length === 0 && <p className="text-sm text-muted-foreground">No library groups are enabled. Enable Release or another group in Media Panel, then reopen this dialog.</p>}
       {data && !data.supported && <><p className="text-sm text-muted-foreground">This Panel does not support metadata group mapping. You can disable existing mappings.</p>{Object.keys(data.mappings).length > 0 && <Button variant="outline" disabled={saving} onClick={() => void save({})}>Disable existing mappings</Button>}</>}
       {stale && <Alert><AlertTitle>Metadata groups changed</AlertTitle><AlertDescription><p>Your selections are preserved. Review the latest mappings to merge your edits with the current settings.</p><Button type="button" variant="outline" size="sm" disabled={!data || saving || !!baseline && data.version === baseline.version && data.revision === baseline.revision} onClick={reviewLatest}>Review latest mappings</Button></AlertDescription></Alert>}
       {failure && <Alert variant="destructive"><AlertTitle>Could not save</AlertTitle><AlertDescription>{failure}</AlertDescription></Alert>}

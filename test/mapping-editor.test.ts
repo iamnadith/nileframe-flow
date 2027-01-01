@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {assignedProfile,coveredSites,initialPlatforms,mappingLink,nextMapSite,scopeRules,sourcePlatforms,unsupportedReason,type MetadataMappingProfile} from '../src/lib/mapping-editor';
+import {assignedProfile,coveredSites,initialPlatforms,mappingLink,nextMapSite,scopeRules,selectedProfile,sourcePlatforms,unsupportedReason,type MetadataMappingProfile} from '../src/lib/mapping-editor';
 import {effectiveMapping,fieldsForMetadataPlatform,mappingSections,type MappingRule} from '../src/lib/metadata-platforms';
 
 const shared:MappingRule={platform:'common',source:'title',target:'title'};
@@ -36,6 +36,14 @@ test('rules retain real exceptions and stale targets for review when editing sel
   assert.equal(unsupportedReason(shared,['JAVGuru'],[],[{id:'title',type:'list',label:'People'}]),'Incompatible destination');
   assert.equal(unsupportedReason(shared,['JAVGuru'],[],[]),'Destination unavailable');
   assert.equal(unsupportedReason(director,['JAVGuru','FullPorner'],[],[]),'Unavailable from the selected sources');
+});
+
+test('transfer can explicitly select any saved profile compatible with its source',()=>{
+  const first:MetadataMappingProfile={...lookup,id:'first',name:'First'};
+  const second:MetadataMappingProfile={...lookup,id:'second',name:'Second'};
+  assert.equal(assignedProfile([first,second],'JableTV'),undefined);
+  assert.equal(selectedProfile([first,second],'JableTV','second')?.id,'second');
+  assert.equal(selectedProfile([first,second],'JOSPorn','second'),undefined);
 });
 
 test('panel links, explicit assignments and legacy profile coverage resolve predictably',()=>{

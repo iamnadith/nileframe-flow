@@ -5,6 +5,7 @@ import type {ContextEnv} from './types';
 
 type Ctx=Context<ContextEnv>;
 export type FlowSession={hash:string;dashboard_connection:string|null;dashboard_grant:string|null};
+const SESSION_LIFETIME=30*24*3600;
 export const cookie=(c:Ctx)=>c.env.PUBLIC_ORIGIN.startsWith('https:')?'__Host-nileframe-flow':'nileframe-flow';
 export async function currentSession(c:Ctx){
   const session=getCookie(c,cookie(c));
@@ -20,11 +21,11 @@ export async function prepareSession(c:Ctx,member?:{connectionId:string;grantId:
   const statements=[
     c.env.DB.prepare('DELETE FROM sessions WHERE expires_at<=? OR hash=?').bind(now(),await digest(getCookie(c,cookie(c))??'')),
     c.env.DB.prepare('INSERT INTO sessions(hash,expires_at,dashboard_connection,dashboard_grant) VALUES(?,?,?,?)')
-      .bind(await digest(value),now()+8*3600,member?.connectionId??null,member?.grantId??null),
+      .bind(await digest(value),now()+SESSION_LIFETIME,member?.connectionId??null,member?.grantId??null),
     ...(!member?[c.env.DB.prepare('DELETE FROM flow_login_limit WHERE id=1')]:[]),
   ];
   return {statements,publish:()=>setCookie(c,cookie(c),value,{
-    httpOnly:true,secure:c.env.PUBLIC_ORIGIN.startsWith('https:'),sameSite:'Lax',path:'/',maxAge:8*3600,
+    httpOnly:true,secure:c.env.PUBLIC_ORIGIN.startsWith('https:'),sameSite:'Lax',path:'/',maxAge:SESSION_LIFETIME,
   })};
 }
 

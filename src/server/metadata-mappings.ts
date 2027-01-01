@@ -14,13 +14,13 @@ export const metadataProviderIds=['avchecker','r18dev','libredmm','javtrailers',
 export const metadataSourceFields=[
   {id:'title',type:'text'},{id:'description',type:'text'},{id:'caption',type:'text'},{id:'performers',type:'list'},
   {id:'tags',type:'list'},{id:'contentType',type:'list'},{id:'genres',type:'list'},{id:'categories',type:'list'},
-  {id:'studio',type:'text'},{id:'referenceCode',type:'text'},{id:'director',type:'text'},
+  {id:'studio',type:'text'},{id:'release',type:'text'},{id:'director',type:'text'},
   {id:'series',type:'text'},{id:'label',type:'text'},{id:'releaseDate',type:'text'},
   {id:'releaseYear',type:'text'},{id:'language',type:'text'},{id:'duration',type:'text'},{id:'durationMinutes',type:'number'},
   {id:'publishedAt',type:'number'},{id:'sourcePublicationLabel',type:'text'},{id:'originalTitle',type:'text'},
 ] as const;
 const source=z.enum(metadataSourceFields.map(field=>field.id));
-const builtinTypes:Record<string,string>={title:'text',semanticDescription:'text',caption:'text',performers:'list',tags:'list',categories:'list',contentType:'list',studio:'text',referenceCode:'text'};
+const builtinTypes:Record<string,string>={title:'text',semanticDescription:'text',caption:'text',performers:'list',tags:'list',categories:'list',contentType:'list',studio:'text',release:'text'};
 const target=z.string().refine(value=>Object.hasOwn(builtinTypes,value)||/^group:custom-[a-z0-9-]{1,64}$/.test(value),'Choose a supported destination field.');
 export const metadataMappingDefinition=z.object({
   name:z.string().trim().min(1).max(120),panelId:z.string().min(1).max(200),
@@ -50,7 +50,14 @@ export const metadataMappingDefinition=z.object({
 export const metadataMappingSnapshotInput=metadataMappingDefinition.safeExtend({id:z.uuid(),revision:z.number().int().positive()});
 export type MetadataMappingSnapshot=z.infer<typeof metadataMappingSnapshotInput>;
 type Row={id:string;name:string;panel_id:string;revision:number;definition:unknown};
-function decode(row:Row){return metadataMappingSnapshotInput.parse({...row.definition as object,id:row.id,name:row.name,panelId:row.panel_id,revision:row.revision});}
+function decode(row:Row){
+  const definition=row.definition as Record<string,unknown>,mappings=Array.isArray(definition.mappings)?definition.mappings.map(value=>{
+    if(!value||typeof value!=='object'||Array.isArray(value))return value;
+    const mapping=value as Record<string,unknown>;
+    return {...mapping,source:mapping.source==='referenceCode'?'release':mapping.source,target:mapping.target==='referenceCode'?'release':mapping.target};
+  }):definition.mappings;
+  return metadataMappingSnapshotInput.parse({...definition,mappings,id:row.id,name:row.name,panelId:row.panel_id,revision:row.revision});
+}
 function hold(message:string):never{throw new HTTPException(409,{message});}
 export async function metadataMappingOptions(env:Env,panelId:string,includeGroups=true,allowPartial=true){
   const panel=await env.DB.prepare('SELECT origin FROM panels WHERE id=? AND enabled=1').bind(panelId).first<{origin:string}>();
@@ -61,10 +68,11 @@ export async function metadataMappingOptions(env:Env,panelId:string,includeGroup
   let catalog:Awaited<ReturnType<typeof groupCatalog>>=null;
   const warnings:string[]=[];
   if(includeGroups)try{catalog=await groupCatalog(env,panelId);}catch(error){if(!allowPartial)throw error;warnings.push('Panel custom groups could not be loaded. Built-in fields remain available; retry discovery to restore groups.');}
-  const referenceEnabled=(capabilities as Record<string,unknown>).referenceEnabled===true;
-  return {panelId,sources:metadataSourceFields.map(field=>({...field,label:({referenceCode:'Release',releaseDate:'Release date',releaseYear:'Release year',duration:'Runtime (source)',durationMinutes:'Duration (minutes)'} as Record<string,string>)[field.id]??field.id[0].toUpperCase()+field.id.slice(1)})),providers:metadataProviderIds.map(id=>({id,label:({r18dev:'R18.dev',libredmm:'LibreDMM',javtrailers:'JavTrailers',javlibrary:'JAVLibrary',javdb:'JavDB',javbus:'JavBus',jav321:'JAV321',avdanyu:'AVDanyu',fc2:'FC2','10musume':'10Musume',pacopacomama:'Pacopacomama'} as Record<string,string>)[id]??id[0].toUpperCase()+id.slice(1)})),systems:[{id:'jav',label:'JAV'},{id:'source',label:'Other websites'}],
-    unavailableTargets:[...(referenceEnabled?[]:[{id:'referenceCode',reason:'The panel has not explicitly advertised that Reference is enabled.'}]),...['hidden','excludeFromFeeds'].filter(id=>capabilities.metadataFields.includes(id)).map(id=>({id,reason:'No fetched boolean source field is available to map to this panel control.'}))],
-    targets:[...Object.entries(builtinTypes).filter(([id])=>capabilities.metadataFields.includes(id)&&(id!=='referenceCode'||referenceEnabled)).map(([id,type])=>({id,label:({referenceCode:'Reference',semanticDescription:'Description'} as Record<string,string>)[id]??id[0].toUpperCase()+id.slice(1),type})),...(catalog?.groups??[]).map(group=>({id:'group:'+group.id,label:group.label,type:'list'}))],
+  const referenceEnabled=(capabilities as Record<string,unknown>).referenceEnabled;
+  const releaseEnabled=referenceEnabled===true||(referenceEnabled!==false&&(capabilities.metadataFields.includes('release')||capabilities.metadataFields.includes('referenceCode')));
+  return {panelId,sources:metadataSourceFields.filter(field=>field.id!=='release'||releaseEnabled).map(field=>({...field,label:({release:'Release',releaseDate:'Release date',releaseYear:'Release year',duration:'Runtime (source)',durationMinutes:'Duration (minutes)'} as Record<string,string>)[field.id]??field.id[0].toUpperCase()+field.id.slice(1)})),providers:metadataProviderIds.map(id=>({id,label:({r18dev:'R18.dev',libredmm:'LibreDMM',javtrailers:'JavTrailers',javlibrary:'JAVLibrary',javdb:'JavDB',javbus:'JavBus',jav321:'JAV321',avdanyu:'AVDanyu',fc2:'FC2','10musume':'10Musume',pacopacomama:'Pacopacomama'} as Record<string,string>)[id]??id[0].toUpperCase()+id.slice(1)})),systems:[{id:'jav',label:'JAV'},{id:'source',label:'Other websites'}],
+    unavailableTargets:[...(releaseEnabled?[]:[{id:'release',reason:'The panel has not explicitly advertised that Release is enabled.'}]),...['hidden','excludeFromFeeds'].filter(id=>capabilities.metadataFields.includes(id)).map(id=>({id,reason:'No fetched boolean source field is available to map to this panel control.'}))],
+    targets:[...Object.entries(builtinTypes).filter(([id])=>id==='release'?releaseEnabled:capabilities.metadataFields.includes(id)).map(([id,type])=>({id,label:({release:'Release',semanticDescription:'Description'} as Record<string,string>)[id]??id[0].toUpperCase()+id.slice(1),type})),...(catalog?.groups??[]).map(group=>({id:'group:'+group.id,label:group.label,type:'list'}))],
     groupCatalogRevision:catalog?.revision??null,groups:catalog?.groups??[],capabilities,warnings,platforms:metadataPlatforms};
 }
 async function validateLive(env:Env,value:z.infer<typeof metadataMappingDefinition>){
@@ -113,7 +121,7 @@ export async function applyMetadataMapping(env:Env,job:{id:string;panel_id:strin
     const groupId=mapping.target.startsWith('group:')?mapping.target.slice(6):null;
     const explicitGroups=authored.customGroups&&typeof authored.customGroups==='object'&&!Array.isArray(authored.customGroups)?authored.customGroups as Record<string,unknown>:{};
     const explicitGroup=!!groupId&&Object.hasOwn(explicitGroups,groupId);
-    let value=mapping.source==='referenceCode'?job.reference_code:authored[key]??project[key];
+    let value=mapping.source==='release'?job.reference_code:authored[key]??project[key];
     if(mapping.source==='genres')value=project.genres??authored.tags;
     if(mapping.source==='releaseYear'&&value===undefined&&typeof project.releaseDate==='string')value=/^\d{4}/.exec(project.releaseDate)?.[0];
     if(['tags','genres','categories'].includes(mapping.source)&&Array.isArray(value)&&value.every(item=>typeof item==='string')){

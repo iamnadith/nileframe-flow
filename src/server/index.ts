@@ -13,6 +13,7 @@ import { Hono } from 'hono';
 import { operator } from './operator';
 import {currentSession} from './sessions';
 import {finishDashboardLogin,loginOptions,startDashboardLogin} from './dashboard-login';
+import {flowEmailAuthRoutes} from './flow-email-auth';
 import {connectionReplacement,revokeConnectionToken,sessionMember} from './dashboard-access';
 import {authorizeMember,panelScope} from './member-routes';
 import { HTTPException } from 'hono/http-exception';
@@ -70,7 +71,7 @@ app.use('/api/*',async(c,next)=>{
   const operation=changing?crypto.randomUUID():null;
   if(operation)await c.env.DB.prepare('INSERT INTO flow_operations(id,expires_at) VALUES(?,?)').bind(operation,now()+300).run();
   try{
-    if(['/api/setup','/api/login','/api/auth/status','/api/auth/options','/api/auth/dashboard'].includes(path))return await next();
+    if(['/api/setup','/api/login','/api/auth/status','/api/auth/options','/api/auth/dashboard','/api/auth/password/start','/api/auth/password/verify','/api/auth/password/complete'].includes(path))return await next();
     if(path==='/api/connect/callback'&&c.req.method==='GET'&&/^f_.{43}$/.test(c.req.query('state')??''))
       return await finishDashboardLogin(c);
     const session=await currentSession(c);
@@ -78,9 +79,16 @@ app.use('/api/*',async(c,next)=>{
     c.set('session',session.hash);
     if(session.dashboard_connection!==null&&path!=='/api/logout'){
       const member=await sessionMember(c.env,session);
-      if(!member){c.header('X-Flow-Session','expired');return c.json({error:'Dashboard access has changed. Sign in again.'},401);}
-      c.set('member',member);
-      await authorizeMember(c,member);
+      if(member){
+        c.set('member',member);
+        await authorizeMember(c,member);
+      }else{
+        const connectionId=session.dashboard_connection;
+        const recoveryRead=['GET','HEAD'].includes(c.req.method)&&['/api/settings','/api/connections','/api/connect/start'].includes(path);
+        const ownRemoval=c.req.method==='DELETE'&&path==='/api/connections/'+connectionId;
+        if(!recoveryRead&&!ownRemoval){c.header('X-Flow-Session','expired');return c.json({error:'Dashboard access has changed. Reconnect or remove this Dashboard connection.'},401);}
+        c.set('staleDashboardConnection',connectionId);
+      }
     }
     await next();
   }finally{if(operation){
@@ -91,6 +99,7 @@ app.use('/api/*',async(c,next)=>{
 app.get('/api/auth/options',loginOptions);
 app.post('/api/auth/dashboard',startDashboardLogin);
 app.route('/api',operator);
+app.route('/api',flowEmailAuthRoutes);
 app.route('/api',watcherConfigurationRoutes);
 app.route('/api',transferDeletionRoutes);
 app.get('/api/health',async c=>{
@@ -173,6 +182,12 @@ app.get('/api/connect/callback',async c=>{
 app.get('/api/connections',async c=>{
   const member=c.get('member');
   if(member)return c.json({connections:[{id:member.connectionId,name:member.name,dashboard:member.dashboard,status:'connected'}],panels:member.panels});
+  const staleId=c.get('staleDashboardConnection');
+  if(staleId){
+    const connection=await c.env.DB.prepare("SELECT id,dashboard,name,status,(flow_grant_id IS NOT NULL) AS delegated FROM connections WHERE id=? AND status<>'removed'").bind(staleId).first();
+    const panels=(await c.env.DB.prepare('SELECT id,connection_id,name,origin,role,enabled,installation_id FROM panels WHERE connection_id=? ORDER BY name').bind(staleId).all()).results;
+    return c.json({connections:connection?[connection]:[],panels});
+  }
   return c.json({
     connections:(await c.env.DB.prepare("SELECT id,dashboard,name,status,(flow_grant_id IS NOT NULL) AS delegated FROM connections WHERE status<>'removed'").all()).results,
     panels:(await c.env.DB.prepare('SELECT id,connection_id,name,origin,role,enabled,installation_id FROM panels ORDER BY name').all()).results,

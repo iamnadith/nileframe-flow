@@ -25,6 +25,10 @@ export function assignedProfile(profiles:MetadataMappingProfile[],site:string){
   const compatible=profiles.filter(profile=>mappingCoversSite(profile,site));
   return compatible.find(profile=>profile.defaultSites?.includes(site))??(compatible.length===1?compatible[0]:undefined);
 }
+export function selectedProfile(profiles:MetadataMappingProfile[],site:string,id?:string){
+  const compatible=profiles.filter(profile=>mappingCoversSite(profile,site));
+  return (id?compatible.find(profile=>profile.id===id):undefined)??assignedProfile(compatible,site);
+}
 export function mappingLink(panelId:string,site?:string,id?:string){
   const query=new URLSearchParams({view:'mappings'});
   if(panelId)query.set('panel',panelId);

@@ -2,7 +2,7 @@
 
 import {useState} from 'react';
 import {mappingCoversSite} from '@/lib/metadata-platforms';
-import {assignedProfile,mappingLink,siteName,type MetadataMappingProfile} from '@/lib/mapping-editor';
+import {mappingLink,selectedProfile,siteName,type MetadataMappingProfile} from '@/lib/mapping-editor';
 import {toast} from 'sonner';
 import {api,useResource} from '@/lib/api';
 import {Button} from './ui/button';
@@ -31,17 +31,32 @@ export function WatcherMetadataMapping({id,panelId,onSaved}:{id:string;panelId:s
 /** Use a site default or the only compatible profile. Never guess between several. */
 export function useSiteMappings(panelId:string,enabled=true){
   const resource=useResource<{profiles:MetadataMappingProfile[]}>('/metadata-mappings?panelId='+encodeURIComponent(panelId),enabled&&!!panelId,30000);
-  function resolve(site:string){
-    return assignedProfile(resource.data?.profiles.filter(p=>p.panelId===panelId)??[],site);
+  function options(site:string){
+    return (resource.data?.profiles??[]).filter(profile=>profile.panelId===panelId&&mappingCoversSite(profile,site));
   }
-  return {resolve,resource,panelId};
+  function resolve(site:string,id?:string){
+    return selectedProfile(options(site),site,id);
+  }
+  return {resolve,options,resource,panelId};
 }
 
-export function AssignedMappings({sites,lookup}:{sites:string[];lookup:ReturnType<typeof useSiteMappings>}){
+export function AssignedMappings({sites,lookup,selections,onSelect}:{sites:string[];lookup:ReturnType<typeof useSiteMappings>;selections:Record<string,string>;onSelect:(site:string,id:string)=>void}){
   return <div className="flex min-w-0 flex-col gap-1 text-xs">
-    <span className="font-medium">Metadata map</span>
-    {lookup.resource.error?<span role="alert">{lookup.resource.error.message}</span>:sites.map(site=><p key={site} className="break-words text-muted-foreground">{siteName(site)} / {lookup.resolve(site)?.name??(lookup.resource.data?'Mapping required':'Waiting for panel')}</p>)}
-    <a className="w-fit underline underline-offset-4" href={mappingLink(lookup.panelId,sites.length===1?sites[0]:undefined)} target="_blank" rel="noopener">Manage mappings</a>
+    <span className="font-medium">Metadata mapping by source and destination panel</span>
+    {lookup.resource.error?<span role="alert">{lookup.resource.error.message}</span>:sites.map(site=>{
+      const options=lookup.options(site),resolved=lookup.resolve(site,selections[site]);
+      return <Field key={site} className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(10rem,1.5fr)] items-center gap-2">
+        <FieldLabel htmlFor={'browse-mapping-'+site} className="min-w-0 break-words">{siteName(site)}</FieldLabel>
+        <Select value={resolved?.id??''} onValueChange={id=>onSelect(site,id)} disabled={!lookup.resource.data||!options.length}>
+          <SelectTrigger id={'browse-mapping-'+site} className="h-8 min-w-0"><SelectValue placeholder="Choose a mapping"/></SelectTrigger>
+          <SelectContent position="popper" align="end" collisionPadding={12} className="w-(--radix-select-trigger-width)">
+            <SelectGroup>{options.map(profile=><SelectItem key={profile.id} value={profile.id}>{profile.name}{profile.defaultSites?.includes(site)?' · default':''}</SelectItem>)}</SelectGroup>
+          </SelectContent>
+        </Select>
+        {!options.length&&lookup.resource.data&&<span className="col-span-2 text-muted-foreground">No saved mapping covers this source. <a className="underline underline-offset-4" href={mappingLink(lookup.panelId,site)} target="_blank" rel="noopener">Add mapping</a></span>}
+      </Field>;
+    })}
+    <p className="text-muted-foreground">Destination panel: {lookup.panelId}. Choose a saved mapping for each selected source.</p>
   </div>;
 }
 

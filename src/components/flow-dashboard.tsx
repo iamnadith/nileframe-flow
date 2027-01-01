@@ -19,6 +19,7 @@ import {ConnectionsView,MetadataView,SettingsView,WorkersView} from './flow-view
 import {SiteBrowser} from './site-browser';
 import {useFlowTheme,useMember} from './sign-in';
 import {MemberConnections} from './member-connections';
+import {AccountSecurity as FlowAccountSecurity} from './account-security';
 import {BrowserVerification} from './browser-verification';
 import {TransfersView} from './transfer-configurations';
 import {WatcherConfigurationsView} from './watcher-configurations';
@@ -36,6 +37,7 @@ const allNavigation=[
   {id:'library',label:'Library',icon:LibraryBig,section:'Library'},
   {id:'workers',label:'Workers',icon:GitBranch,section:'Infrastructure'},
   {id:'connections',label:'Connections',icon:Link2,section:'Infrastructure'},
+  {id:'account',label:'Profile & security',icon:Fingerprint,section:'Infrastructure'},
   {id:'settings',label:'Settings',icon:Settings2,section:'Infrastructure'},
 ];
 const descriptions:Record<string,string>={
@@ -48,6 +50,7 @@ const descriptions:Record<string,string>={
   library:'Browse videos and filter by cast, tags, studios, destination, and status.',
   workers:'Choose a worker location and manage capacity.',
   connections:'Manage Dashboard authorization and Media Panel access.',
+  account:'Your Flow identity and account security methods.',
   settings:'Workspace configuration and administrator access.',
 };
 function subscribeLocation(callback:()=>void){
@@ -64,7 +67,7 @@ export function FlowDashboard(){
 
 function Workspace(){
   const member=useMember();
-  const navigation=member?allNavigation.filter(item=>!['workers','settings'].includes(item.id)):allNavigation;
+  const navigation=member?allNavigation.filter(item=>item.id!=='settings'):allNavigation.filter(item=>item.id!=='account');
   const query=useSyncExternalStore(subscribeLocation,locationQuery,()=>'');
   const params=new URLSearchParams(query);
   const requestedView=params.get('view')==='metadata'&&params.get('tab')==='mappings'?'mappings':params.get('view');
@@ -138,8 +141,9 @@ function Workspace(){
           </>}
           {view==='transfers'&&<TransfersView panels={panels} onTrace={setTrace} onChange={refresh}/>}
           {view==='browse'&&<SiteBrowser panels={panels} onWorkers={()=>navigate('workers')} onQueued={refresh}/>}
-          {view==='watchers'&&<WatcherConfigurationsView panels={panels} onChange={refresh} onWorkers={member?undefined:()=>navigate('workers')}/>}
+          {view==='watchers'&&<WatcherConfigurationsView panels={panels} onChange={refresh} onWorkers={()=>navigate('workers')}/>}
           {view==='connections'&&(member?<MemberConnections member={member} onChange={refresh}/>:<ConnectionsView data={connections.data} onChange={refresh}/>)}
+          {view==='account'&&member&&<FlowAccountSecurity member={member}/>}
           {view==='workers'&&<WorkersView onChange={refresh}/>}
           {view==='metadata'&&<MetadataView jobs={[]} onTrace={setTrace} onChange={refresh}/>}
           {view==='mappings'&&(member||connections.data?<MetadataMappings panels={panels} query={query}/>:!connections.error&&<Skeleton className="h-40"/>)}

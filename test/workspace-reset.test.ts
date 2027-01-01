@@ -12,6 +12,10 @@ test('workspace reset authenticates, refuses concurrent work and clears only its
   t.after(async()=>{await db.close();await sql.end();await admin`DROP SCHEMA ${admin(schema)} CASCADE`;await admin.end();});
   await sql`CREATE TABLE flow_migrations(name text PRIMARY KEY)`;
   for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')).sort())await sql.unsafe(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8')).simple();
+  const resetDefinition=(await sql`SELECT pg_get_functiondef('flow_reset_workspace(text,text,text)'::regprocedure) AS definition`)[0].definition as string;
+  assert.match(resetDefinition,/IF reset_mode='factory' THEN[\s\S]*TRUNCATE flow_auth_challenges,flow_auth_accounts,browser_verification_views,browser_verification_inputs,browser_verifications/,
+    'Factory reset must truncate Flow authentication rows together with their parent connections.');
+  assert.match(resetDefinition,/LOCK TABLE[^;]+flow_auth_challenges/s,'Factory reset must lock the Flow authentication tables before clearing them.');
   const env={DB:db,SETUP_KEY:'safe-test-installation-key-for-reset',ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:'https://flow.example.test'};
   let cookie='';const password='harmless-reset-fixture-password';
   const call=(path:string,data:unknown,origin=env.PUBLIC_ORIGIN)=>app.request(env.PUBLIC_ORIGIN+'/api'+path,{method:'POST',headers:{origin,cookie,'Content-Type':'application/json'},body:JSON.stringify(data)},env);
@@ -20,6 +24,7 @@ test('workspace reset authenticates, refuses concurrent work and clears only its
   const setup=await call('/setup',{username:'operator',password,key:env.SETUP_KEY});assert.equal(setup.status,200);cookie=setup.headers.get('set-cookie')!.split(';')[0];
   await sql`INSERT INTO settings VALUES(1,'test-settings',0)`;
   await sql`INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('c','https://hub.example.test','subject','Fixture','token',0)`;
+  await sql`INSERT INTO flow_auth_accounts(connection_id,email,created_at,updated_at) VALUES('c','fixture@example.test',0,0)`;
   await sql`INSERT INTO panels(id,connection_id,name,origin,installation_id,role) VALUES('p','c','Fixture','https://panel.example.test','installation','admin')`;
   await sql`INSERT INTO panel_group_mappings(panel_id,version,change_id,updated_at) VALUES('p',1,'fixture',0)`;
   await sql`INSERT INTO accounts(id,login,token,updated_at) VALUES('a','fixture-worker','token',0)`;
@@ -58,11 +63,11 @@ test('workspace reset authenticates, refuses concurrent work and clears only its
     const response=await call('/settings/reset',request());assert.equal(response.status,200,await response.text());
     assert.equal(Number((await sql`SELECT manual_start_pending FROM browse_runtime`)[0].manual_start_pending),0);
     for(const table of ['jobs','events','watchers','metadata_tasks','library_movies','worker_credentials','dispatches'])assert.equal(Number((await sql.unsafe('SELECT count(*) AS n FROM '+table))[0].n),0,table);
-    for(const table of ['flow_operator','sessions','connections','panels','accounts','settings','panel_group_mappings'])assert.equal(Number((await sql.unsafe('SELECT count(*) AS n FROM '+table))[0].n),1,table);
+    for(const table of ['flow_operator','sessions','connections','flow_auth_accounts','panels','accounts','settings','panel_group_mappings'])assert.equal(Number((await sql.unsafe('SELECT count(*) AS n FROM '+table))[0].n),1,table);
   });
   await t.test('factory reset removes local identity and connections and permits setup again',async()=>{
     const response=await call('/settings/reset',request('factory'));assert.equal(response.status,200,await response.text());
-    for(const table of ['flow_operator','sessions','connections','panels','accounts','settings','panel_group_mappings'])assert.equal(Number((await sql.unsafe('SELECT count(*) AS n FROM '+table))[0].n),0,table);
+    for(const table of ['flow_operator','sessions','connections','flow_auth_accounts','panels','accounts','settings','panel_group_mappings'])assert.equal(Number((await sql.unsafe('SELECT count(*) AS n FROM '+table))[0].n),0,table);
     assert.equal((await call('/settings/reset',request())).status,401);
     assert.equal((await call('/setup',{username:'new-operator',password,key:env.SETUP_KEY})).status,200);
   });

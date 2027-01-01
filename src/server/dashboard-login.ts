@@ -7,6 +7,7 @@ import {resumeConnectionJobs} from './connection-recovery';
 import {connectionReplacement,dashboardAccess,memberCatalog,revokeConnectionToken,revokeDashboardToken} from './dashboard-access';
 import {boundedJson,digest,externalJson,now,random,seal} from './security';
 import {prepareSession} from './sessions';
+import {flowEmailAuthEnabled} from './flow-email-auth';
 import type {ContextEnv,Env} from './types';
 
 type Ctx=Context<ContextEnv>;
@@ -35,12 +36,28 @@ async function configured(env:Env){
   return {...settings,clientId:settings.clientId,directSignIn:methods.data.directSignIn,methods:methods.data.methods};
 }
 export async function loginOptions(c:Ctx){
-  const settings=await configured(c.env);
-  return c.json(settings?{enabled:true,dashboard:settings.dashboard,directSignIn:settings.directSignIn,methods:settings.methods}:{enabled:false});
+  const flowEmailPassword=flowEmailAuthEnabled(c.env);
+  let settings:Awaited<ReturnType<typeof configured>>=null;
+  try{settings=await configured(c.env);}catch(error){
+    const saved=await getSettings(c.env);
+    if(!saved?.clientId||!saved.clientSecret)throw error;
+    // Keep the email/password panel entry available during a temporary
+    // Dashboard options outage. OAuth still verifies the account and grant.
+    settings={...saved,clientId:saved.clientId,directSignIn:false,
+      methods:{password:true,google:false,passkey:false,email:false}};
+  }
+  return c.json(settings?{enabled:true,dashboard:settings.dashboard,directSignIn:settings.directSignIn,methods:settings.methods,flowEmailPassword}:{enabled:false,flowEmailPassword});
 }
 export async function startDashboardLogin(c:Ctx){
   const {method:choice}=z.object({method}).strict().parse(await boundedJson(c.req.raw,1024));
-  const settings=await configured(c.env);
+  let settings:Awaited<ReturnType<typeof configured>>=null;
+  try{settings=await configured(c.env);}catch(error){
+    if(choice!=='password')throw error;
+    const saved=await getSettings(c.env);
+    if(saved?.clientId&&saved.clientSecret)settings={...saved,clientId:saved.clientId,directSignIn:false,
+      methods:{password:true,google:false,passkey:false,email:false}};
+    else throw error;
+  }
   if(!settings||choice!=='dashboard'&&!settings.methods[choice])
     throw new HTTPException(409,{message:'This sign-in option is unavailable. Refresh and choose another method.'});
   const verifier=random(),state='f_'+random(),binding=random();
@@ -97,6 +114,8 @@ export async function finishDashboardLogin(c:Ctx){
         flow_grant_id=excluded.flow_grant_id,flow_catalog_hash=NULL,name=excluded.name,status='connected',refresh_lock=NULL,refresh_until=NULL`)
         .bind(connectionId,identity.issuer,identity.subject,identity.name,await seal(c.env,tokens,'connection:'+connectionId),
           now()+tokens.expires_in,identity.clientId,identity.grantId),
+      ...(identity.email?[c.env.DB.prepare(`INSERT INTO flow_auth_accounts(connection_id,email,created_at,updated_at)
+        VALUES(?,?,?,?) ON CONFLICT(connection_id) DO NOTHING`).bind(connectionId,identity.email.trim().toLowerCase(),now(),now())]:[]),
       catalog.statement,
       c.env.DB.prepare('DELETE FROM sessions WHERE dashboard_connection=? AND dashboard_grant<>?').bind(connectionId,identity.grantId),
       ...session.statements,

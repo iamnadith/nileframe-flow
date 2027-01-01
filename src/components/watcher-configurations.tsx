@@ -41,7 +41,7 @@ function WatcherConfigurationEditor({configuration,legacy,panels,onClose,onSaved
   const [value,setValue]=useState<Settings>(configuration?.settings??(legacy?{name:legacy.name,panelId:legacy.panel_id,intervalMinutes:legacy.interval_minutes,quality:legacy.quality??'highest',sites:[{provider:legacy.provider,categoryMode:'selected',categories:[legacy.category],metadataMappingId:legacy.metadata_mapping_id??''}]}:{name:'',panelId:'',intervalMinutes:1440,quality:'highest',sites:[]}));
   const [saving,setSaving]=useState(false),[error,setError]=useState('');
   const lookup=useSiteMappings(value.panelId);
-  const sites=value.sites.map(site=>({...site,metadataMappingId:lookup.resolve(site.provider)?.id??''}));
+  const sites=value.sites.map(site=>({...site,metadataMappingId:lookup.resolve(site.provider,site.metadataMappingId)?.id??''}));
   async function save(event:FormEvent){event.preventDefault();setSaving(true);setError('');try{
     await api('/watcher-configurations'+(configuration?'/'+configuration.id:''),{...value,sites,...(configuration?{revision:configuration.revision}:{}),...(legacy?{adoptWatcherId:legacy.id}:{})},configuration?'PUT':'POST');onSaved();
   }catch(error){setError((error as Error).message);}finally{setSaving(false);}}
@@ -52,7 +52,7 @@ function WatcherConfigurationEditor({configuration,legacy,panels,onClose,onSaved
       <Field><FieldLabel htmlFor="watcher-interval">Scan interval (minutes)</FieldLabel><Input id="watcher-interval" type="number" min={15} max={10080} required value={value.intervalMinutes} onChange={event=>setValue({...value,intervalMinutes:Number(event.target.value)})}/></Field>
       <Field><FieldLabel htmlFor="watcher-quality">Quality</FieldLabel><select id="watcher-quality" className="h-9 w-full rounded-md border bg-background px-3 text-sm" value={value.quality} onChange={event=>setValue({...value,quality:event.target.value})}>{[...new Set(['highest','lowest','provider-default','4320','2160','1440','1080','720','480',value.quality])].map(quality=><option key={quality} value={quality}>{quality}</option>)}</select></Field>
     </div>
-    {!!sites.length&&<AssignedMappings sites={sites.map(site=>site.provider)} lookup={lookup}/>}
+    {!!sites.length&&<AssignedMappings sites={sites.map(site=>site.provider)} lookup={lookup} selections={Object.fromEntries(sites.map(site=>[site.provider,site.metadataMappingId]))} onSelect={(provider,id)=>setValue(previous=>({...previous,sites:previous.sites.map(site=>site.provider===provider?{...site,metadataMappingId:id}:site)}))}/>}
     <SourceTargetSelector showMappings={false} value={value.sites} onChange={sites=>setValue(previous=>({...previous,sites}))} panelId={value.panelId} onWorkers={onWorkers}/>
     <label className="flex items-start gap-2 rounded-md border p-3 text-sm">
       <input type="checkbox" className="mt-1" checked={value.undatedArrivals??false} onChange={event=>setValue({...value,undatedArrivals:event.target.checked})}/>
