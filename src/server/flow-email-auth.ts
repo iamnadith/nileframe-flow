@@ -12,7 +12,7 @@ import type {ContextEnv,Env} from './types';
 
 type Ctx=Context<ContextEnv>;
 type Account={connection_id:string;email:string;password_hash:string|null;salt:string|null;email_verified_at:number|null};
-type Challenge={connection_id:string;code_hash:string;purpose:'setup'|'login'|'change'|'totp';expires_at:number;attempts:number;verified_at:number|null;used_at:number|null};
+type Challenge={connection_id:string;code_hash:string;purpose:'setup'|'login'|'change'|'totp'|'google';provider_subject:string|null;expires_at:number;attempts:number;verified_at:number|null;used_at:number|null};
 const emailInput=z.string().trim().email().max(254).transform(value=>value.toLowerCase());
 const passwordInput=z.string().min(12).max(256);
 const resendKey=(env:Env)=>env.AUTH_RESEND_KEY?.trim()||'';
@@ -24,7 +24,7 @@ const cookieOptions=(env:Env)=>({path:'/',secure:env.PUBLIC_ORIGIN.startsWith('h
 function passwordHash(password:string,salt:string){
   return new Promise<Buffer>((resolve,reject)=>scrypt(password,salt,64,{N:65536,r:8,p:2,maxmem:96*1024*1024},(error,value)=>error?reject(error):resolve(value)));
 }
-async function authAttemptLimit(env:Env){
+export async function authAttemptLimit(env:Env){
   const time=now();
   const allowed=await env.DB.prepare(`INSERT INTO flow_login_limit VALUES(1,1,?)
     ON CONFLICT(id) DO UPDATE SET attempts=CASE WHEN flow_login_limit.expires_at<=? THEN 1 ELSE flow_login_limit.attempts+1 END,
@@ -70,7 +70,7 @@ function clearChallenge(c:Ctx){deleteCookie(c,challengeCookie(c.env),cookieOptio
 async function currentChallenge(c:Ctx){
   const token=getCookie(c,challengeCookie(c.env));
   if(!token)return null;
-  return c.env.DB.prepare(`SELECT connection_id,code_hash,purpose,expires_at,attempts,verified_at,used_at
+  return c.env.DB.prepare(`SELECT connection_id,code_hash,purpose,provider_subject,expires_at,attempts,verified_at,used_at
     FROM flow_auth_challenges WHERE id_hash=? AND expires_at>? AND attempts<5 AND used_at IS NULL`)
     .bind(await digest(token),now()).first<Challenge>();
 }
@@ -115,6 +115,18 @@ async function accountForMember(c:Ctx,member:NonNullable<ContextEnv['Variables']
   if(!member.email||member.email.trim().toLowerCase()!==account.email.trim().toLowerCase())
     throw new HTTPException(409,{message:'Your panel email changed. Reconnect this account to synchronize the verified address before changing your Flow password.'});
   return account;
+}
+
+export async function startGoogleEmailProof(c:Ctx,identity:{subject:string;email:string}){
+  const account=await c.env.DB.prepare(`SELECT a.connection_id,a.email,a.google_subject FROM flow_auth_accounts a
+    JOIN connections c ON c.id=a.connection_id WHERE lower(a.email)=? AND c.status='connected'`)
+    .bind(identity.email).first<{connection_id:string;email:string;google_subject:string|null}>();
+  if(!account||account.google_subject&&account.google_subject!==identity.subject||!await activeGrant(c.env,account.connection_id))
+    throw new HTTPException(403,{message:'This Google identity has no eligible connected Flow account.'});
+  const token=await createChallenge(c.env,account.connection_id,account.email,'google');
+  await c.env.DB.prepare('UPDATE flow_auth_challenges SET provider_subject=? WHERE id_hash=?')
+    .bind(identity.subject,await digest(token)).run();
+  publishChallenge(c,token);
 }
 
 export const flowEmailAuthRoutes=new Hono<ContextEnv>();
@@ -206,7 +218,8 @@ flowEmailAuthRoutes.post('/auth/password/verify',async c=>{
       .bind(time,time,challenge.connection_id).run();
     return c.json({needsPassword:true});
   }
-  if(challenge.purpose!=='login')throw new HTTPException(401,{message:'Request a new verification code and try again.'});
+  if(challenge.purpose!=='login'&&challenge.purpose!=='google')throw new HTTPException(401,{message:'Request a new verification code and try again.'});
+  if(challenge.purpose==='google'&&!challenge.provider_subject)throw new HTTPException(401,{message:'Restart Google sign-in.'});
   await requireAuthenticator(c,challenge.connection_id,authenticator);
   const grant=await activeGrant(c.env,challenge.connection_id);
   if(!grant)throw new HTTPException(401,{message:'Flow access is no longer active for this account. Connect an eligible Media Panel account again.'});
@@ -214,6 +227,14 @@ flowEmailAuthRoutes.post('/auth/password/verify',async c=>{
   const consumed=await c.env.DB.batch([
     c.env.DB.prepare(`UPDATE flow_auth_challenges SET used_at=? WHERE id_hash=? AND expires_at>? AND attempts<5 AND used_at IS NULL RETURNING id_hash`)
       .bind(now(),await digest(getCookie(c,challengeCookie(c.env))??''),now()),
+    ...(challenge.purpose==='google'?[
+      c.env.DB.prepare('SELECT connection_id FROM flow_auth_accounts WHERE connection_id=? FOR UPDATE').bind(challenge.connection_id),
+      c.env.DB.prepare(`UPDATE flow_auth_accounts SET google_subject=?,email_verified_at=coalesce(email_verified_at,?),updated_at=?
+        WHERE connection_id=? AND (google_subject IS NULL OR google_subject=?)`)
+        .bind(challenge.provider_subject,now(),now(),challenge.connection_id,challenge.provider_subject),
+      c.env.DB.prepare('SELECT 1/count(*)::int FROM flow_auth_accounts WHERE connection_id=? AND google_subject=?')
+        .bind(challenge.connection_id,challenge.provider_subject),
+    ]:[]),
     ...session.statements,
   ]);
   if(!consumed[0]?.meta.changes)throw new HTTPException(401,{message:'This verification request was already used. Start sign-in again.'});

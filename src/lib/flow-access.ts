@@ -12,4 +12,4 @@ export type DashboardMember={
 };
 export type LoginMethods={password:boolean;passkey:boolean;google:boolean;email:boolean};
 export type FlowAccessStatus={initialized:boolean;authenticated:boolean;member?:DashboardMember};
-export type DashboardLogin={enabled:boolean;directSignIn?:boolean;dashboard?:string;methods?:LoginMethods;flowEmailPassword?:boolean};
+export type DashboardLogin={enabled:boolean;directSignIn?:boolean;dashboard?:string;methods?:LoginMethods;flowEmailPassword?:boolean;flowGoogle?:boolean};

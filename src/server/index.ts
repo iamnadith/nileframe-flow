@@ -14,6 +14,7 @@ import { operator } from './operator';
 import {currentSession} from './sessions';
 import {finishDashboardLogin,loginOptions,startDashboardLogin} from './dashboard-login';
 import {flowEmailAuthRoutes} from './flow-email-auth';
+import {flowGoogleRoutes} from './flow-google';
 import {connectionReplacement,revokeConnectionToken,sessionMember} from './dashboard-access';
 import {authorizeMember,panelScope} from './member-routes';
 import { HTTPException } from 'hono/http-exception';
@@ -71,6 +72,7 @@ app.use('/api/*',async(c,next)=>{
   const operation=changing?crypto.randomUUID():null;
   if(operation)await c.env.DB.prepare('INSERT INTO flow_operations(id,expires_at) VALUES(?,?)').bind(operation,now()+300).run();
   try{
+    if(path==='/api/auth/google/start'||path==='/api/auth/google/callback')return await next();
     if(['/api/setup','/api/login','/api/auth/status','/api/auth/options','/api/auth/dashboard','/api/auth/password/start','/api/auth/password/verify','/api/auth/password/complete'].includes(path))return await next();
     if(path==='/api/connect/callback'&&c.req.method==='GET'&&/^f_.{43}$/.test(c.req.query('state')??''))
       return await finishDashboardLogin(c);
@@ -100,6 +102,7 @@ app.get('/api/auth/options',loginOptions);
 app.post('/api/auth/dashboard',startDashboardLogin);
 app.route('/api',operator);
 app.route('/api',flowEmailAuthRoutes);
+app.route('/api',flowGoogleRoutes);
 app.route('/api',watcherConfigurationRoutes);
 app.route('/api',transferDeletionRoutes);
 app.get('/api/health',async c=>{

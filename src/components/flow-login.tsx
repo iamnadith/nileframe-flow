@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect,useState,type FormEvent} from 'react';
+import {useEffect,useState,useSyncExternalStore,type FormEvent} from 'react';
 import {ArrowRight,LoaderCircle,Mail,ShieldCheck} from 'lucide-react';
 import {api} from '@/lib/api';
 import type {DashboardLogin} from '@/lib/flow-access';
@@ -9,10 +9,15 @@ import {Button} from './ui/button';
 import {Field,FieldDescription,FieldGroup,FieldLabel} from './ui/field';
 import {Input} from './ui/input';
 
+const subscribeGoogleReturn=(refresh:()=>void)=>{window.addEventListener('popstate',refresh);return()=>window.removeEventListener('popstate',refresh);};
+const googleReturn=()=>new URLSearchParams(window.location.search).get('flowGoogle')??'';
 function FlowEmailSignIn({refresh}:{refresh:()=>void}){
-  const [stage,setStage]=useState<'credentials'|'code'|'password'>('credentials');
+  const outcome=useSyncExternalStore(subscribeGoogleReturn,googleReturn,()=>'');
+  const [selectedStage,setStage]=useState<'credentials'|'code'|'password'|null>(null);
+  const stage=selectedStage??(outcome==='verify'?'code':'credentials');
   const [email,setEmail]=useState('');
-  const [busy,setBusy]=useState(false),[failure,setFailure]=useState('');
+  const [busy,setBusy]=useState(false),[formFailure,setFailure]=useState('');
+  const failure=formFailure||(!selectedStage&&outcome==='failed'?'Google sign-in could not finish. Check your connected Flow account and try again.':'');
   async function begin(event:FormEvent<HTMLFormElement>){
     event.preventDefault();if(busy)return;
     const values=new FormData(event.currentTarget),address=String(values.get('email')??'').trim();
@@ -50,7 +55,7 @@ function FlowEmailSignIn({refresh}:{refresh:()=>void}){
         <Field><FieldLabel htmlFor="flow-password">Password</FieldLabel><Input id="flow-password" name="password" type="password" autoComplete="current-password" minLength={12} maxLength={256} placeholder="Leave blank to set or reset your password by email"/></Field>
         <Button type="submit" className="w-full">{busy?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<Mail data-icon="inline-start"/>}{busy?'Sending verification…':'Sign in with Flow'}</Button>
       </>:stage==='code'?<>
-        <Field><FieldLabel htmlFor="flow-code">Email verification code</FieldLabel><Input id="flow-code" name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required/><FieldDescription>Enter the six-digit code sent to {email}.</FieldDescription></Field>
+        <Field><FieldLabel htmlFor="flow-code">Email verification code</FieldLabel><Input id="flow-code" name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required/><FieldDescription>Enter the six-digit code sent to {email||'your Flow email'}.</FieldDescription></Field>
         <Button type="submit" className="w-full">{busy?<LoaderCircle className="animate-spin" data-icon="inline-start"/>:<ShieldCheck data-icon="inline-start"/>}{busy?'Checking code…':'Verify email'}</Button>
         <button type="button" className="self-center text-xs underline underline-offset-4" onClick={()=>{setFailure('');setStage('credentials');}}>Use a different email or password</button>
       </>:<>
@@ -99,7 +104,17 @@ function PanelIdentityLink({settings}:{settings:DashboardLogin}){
 }
 
 export function FlowLogin({settings,refresh}:{settings?:DashboardLogin;refresh:()=>void}){
+  const [googlePending,setGooglePending]=useState(false),[googleError,setGoogleError]=useState('');
+  async function google(){
+    if(googlePending)return;setGooglePending(true);setGoogleError('');
+    try{const result=await api<{url:string}>('/auth/google/start',{});const target=new URL(result.url);
+      if(target.origin!=='https://accounts.google.com')throw new Error('Invalid Google sign-in destination.');
+      window.location.assign(target.href);
+    }catch(error){setGoogleError(error instanceof Error?error.message:'Google sign-in could not start.');setGooglePending(false);}
+  }
   if(settings?.flowEmailPassword)return <div className="flex min-w-0 flex-col gap-4">
+    {settings.flowGoogle&&<Button variant="outline" disabled={googlePending} onClick={()=>void google()}>{googlePending?'Opening Google…':'Continue with Google'}</Button>}
+    {googleError&&<Alert variant="destructive"><AlertDescription role="alert">{googleError}</AlertDescription></Alert>}
     <FlowEmailSignIn refresh={refresh}/>
     {settings.enabled&&settings.dashboard&&<details className="group rounded-md border px-3 py-2.5">
       <summary className="cursor-pointer text-sm font-medium">First-time setup or panel account recovery</summary>

@@ -9,6 +9,7 @@ import {boundedJson,digest,externalJson,now,random,seal} from './security';
 import {prepareSession} from './sessions';
 import {flowEmailAuthEnabled} from './flow-email-auth';
 import {syncFlowAuthIdentity} from './flow-auth-identity';
+import {flowGoogleEnabled} from './flow-google';
 import type {ContextEnv,Env} from './types';
 
 type Ctx=Context<ContextEnv>;
@@ -47,7 +48,8 @@ export async function loginOptions(c:Ctx){
     settings={...saved,clientId:saved.clientId,directSignIn:false,
       methods:{password:true,google:false,passkey:false,email:false}};
   }
-  return c.json(settings?{enabled:true,dashboard:settings.dashboard,directSignIn:settings.directSignIn,methods:settings.methods,flowEmailPassword}:{enabled:false,flowEmailPassword});
+  const google=flowGoogleEnabled(c.env)&&flowEmailPassword?{flowGoogle:true}:{};
+  return c.json(settings?{enabled:true,dashboard:settings.dashboard,directSignIn:settings.directSignIn,methods:settings.methods,flowEmailPassword,...google}:{enabled:false,flowEmailPassword,...google});
 }
 export async function startDashboardLogin(c:Ctx){
   const {method:choice}=z.object({method}).strict().parse(await boundedJson(c.req.raw,1024));

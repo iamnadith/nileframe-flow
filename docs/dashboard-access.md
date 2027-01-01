@@ -32,7 +32,7 @@ When no installation or grant exists, use the local administrator, complete step
 
 ## Lifetimes and recovery
 
-Server applications with offline panel permissions use a persistent grant and rotating refresh credentials. Authorized connections do not have a calendar cutoff. Access tokens still expire after 15 minutes, Flow browser sessions after eight hours, and unused Media Panel approval requests after 30 minutes. Account suspension, security changes, revoked grants, lost permissions or changed credentials can still require sign-in or approval.
+Server applications with offline panel permissions use a persistent grant and rotating refresh credentials. Authorized connections do not have a calendar cutoff. Access tokens still expire after 15 minutes, Flow browser sessions after 30 days, and unused Media Panel approval requests after 30 minutes. Account suspension, security changes, revoked grants, lost permissions or changed credentials can still require sign-in or approval.
 
 During upgrade, valid offline server connections with an unused, unexpired refresh credential are migrated. Expired and revoked credentials stay invalid. Deploy compatible Dashboard and Media Panel versions before enabling member sign-in in Flow. Flow's existing build migration runs `0061_dashboard_sessions.sql`. Dashboard and Media Panel upgrade their integration tables using their existing initialization paths.
 
@@ -41,3 +41,11 @@ If Dashboard is unavailable, the local administrator can still sign in. Member o
 ## Metadata
 
 Open **Metadata map**, select a destination, and use **Add mapping** when no mapping exists. For a multi-site map, use shared fields for all selected sites and site-specific fields for the sites that supply them. Site overrides apply only to the matching source. Assign a default for each site to use that mapping when choosing a panel for transfers and watchers. Manage library groups in the linked Media Panel settings with an authorized account, then sync the panel in Flow.
+
+## Flow-owned Google sign-in
+
+Configure `AUTH_GOOGLE_ID` and `AUTH_GOOGLE_SECRET` with the Google OAuth client owned by this Flow installation. Register the exact redirect URI `https://YOUR-FLOW-HOST/api/auth/google/callback` (using the configured `PUBLIC_ORIGIN`). Flow also needs `AUTH_RESEND_KEY` and `AUTH_EMAIL_FROM` for the final email verification step. The normal Google button uses Flow's client and callback, independently of Dashboard's Google client.
+
+Google sign-in only authenticates an existing synced Flow email account with a currently connected, eligible panel grant. It does not create panel access or grant infrastructure rights. Flow requires its own email code before binding the Google subject or issuing a browser session; an enabled authenticator or recovery code is required as well. Subsequent requests continue checking current panel authorization. A different Google subject cannot silently replace an existing binding, even with the same email.
+
+Local integration tests exercise signed Google ID tokens and mocked Google token/JWKS services. Actual Google consent, configured redirect registration, production email delivery and real-device sign-in still require live acceptance checks.

@@ -8,6 +8,9 @@ import type {DashboardMember} from '../src/lib/flow-access';
 import {flowEmailAuthRoutes} from '../src/server/flow-email-auth';
 import {syncFlowAuthIdentity} from '../src/server/flow-auth-identity';
 import {flowAuthenticator,consumeAuthenticator} from '../src/server/flow-totp';
+import {flowGoogleRoutes} from '../src/server/flow-google';
+import {generateKeyPair,exportJWK,SignJWT} from 'jose';
+import {createHash} from 'node:crypto';
 import {connect,database} from '../src/server/database';
 import {digest,now,random,seal} from '../src/server/security';
 import type {ContextEnv,Env} from '../src/server/types';
@@ -25,7 +28,8 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
   const origin='https://flow.example.test',issuer='https://hub.example.test',clientId='nf_client_'+('a'.repeat(32));
   const grantId=crypto.randomUUID(),installation=crypto.randomUUID(),clientSecret=random();
   const env={DB:db,SETUP_KEY:random(),ENCRYPTION_KEY:'a'.repeat(64),PUBLIC_ORIGIN:origin,
-    NILEFRAME_DASHBOARD_URL:issuer,AUTH_RESEND_KEY:'test-resend-key',AUTH_EMAIL_FROM:'Flow <flow@example.test>'} as Env;
+    NILEFRAME_DASHBOARD_URL:issuer,AUTH_RESEND_KEY:'test-resend-key',AUTH_EMAIL_FROM:'Flow <flow@example.test>',
+    AUTH_GOOGLE_ID:'flow-google-client',AUTH_GOOGLE_SECRET:'flow-google-secret'} as Env;
   await sql`INSERT INTO settings(id,value,updated_at) VALUES(1,${await seal(env,{dashboard:issuer,clientId,clientSecret,instanceId:crypto.randomUUID()},'settings')},${now()})`;
   await sql`INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at,flow_client_id,flow_grant_id,status)
     VALUES('connection',${issuer},'subject','Fixture',${await seal(env,{access_token:'dashboard-token',refresh_token:'refresh-token'},'connection:connection')},${now()+3600},${clientId},${grantId},'connected')`;
@@ -38,12 +42,25 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
   app.onError((error,c)=>c.json({error:error.message},error instanceof HTTPException?error.status:error instanceof ZodError?400:500));
   app.use('/account/*',async(c,next)=>{c.set('member',member);await next();});
   app.route('/',flowEmailAuthRoutes);
+  app.route('/',flowGoogleRoutes);
 
   let code='',accessEnabled=true,emails=0,liveEmail='member@example.test';
+  const googleKeys=await generateKeyPair('RS256'),googleJwk=await exportJWK(googleKeys.publicKey);googleJwk.kid='fixture-google';
+  let googleNonce='',pkce='',googleSubject='google-member',exchanges=0;
   const previous=globalThis.fetch;
   t.after(()=>{globalThis.fetch=previous;});
   globalThis.fetch=async(input,init)=>{
     const request=new Request(input,init),url=new URL(request.url);
+    if(url.href==='https://www.googleapis.com/oauth2/v3/certs')return Response.json({keys:[googleJwk]});
+    if(url.href==='https://oauth2.googleapis.com/token'){
+      exchanges++;const body=new URLSearchParams(await request.text());
+      assert.equal(body.get('client_id'),env.AUTH_GOOGLE_ID);assert.equal(body.get('client_secret'),env.AUTH_GOOGLE_SECRET);
+      assert.equal(body.get('redirect_uri'),origin+'/api/auth/google/callback');
+      assert.equal(createHash('sha256').update(body.get('code_verifier')!).digest('base64url'),pkce);
+      return Response.json({id_token:await new SignJWT({email:'member@example.test',email_verified:true,nonce:googleNonce})
+        .setProtectedHeader({alg:'RS256',kid:googleJwk.kid}).setSubject(googleSubject).setAudience(env.AUTH_GOOGLE_ID!)
+        .setIssuer('https://accounts.google.com').setIssuedAt().setExpirationTime('5m').sign(googleKeys.privateKey)});
+    }
     if(url.origin==='https://api.resend.com'){
       const body=await request.json() as {to:string[];text:string};
       assert.deepEqual(body.to,['member@example.test']);
@@ -174,6 +191,57 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
     assert.equal(disabled.response.status,200);
     assert.equal((await call('/account/auth')).body.authenticatorEnabled,false);
     assert.equal(await consumeAuthenticator(env,'connection',recovery[3]),false);
+  });
+
+  await t.test('Google state is browser-bound, one-use and requires Flow email proof before binding or session creation',async()=>{
+    await clearCooldown();await db.prepare('DELETE FROM flow_login_limit').run();
+    const started=await call('/auth/google/start',{}),target=new URL(String(started.body.url));
+    googleNonce=target.searchParams.get('nonce')!;pkce=target.searchParams.get('code_challenge')!;
+    const jar=started.cookie.find(value=>value.startsWith('__Host-flow-google-state='))!.split(';')[0];
+    const path='/auth/google/callback?'+new URLSearchParams({state:target.searchParams.get('state')!,code:'fixture-code'});
+    const before=exchanges;
+    const wrong=await app.request(origin+path,{headers:{cookie:'__Host-flow-google-state=wrong-browser'}},env);
+    assert.equal(wrong.headers.get('location'),'/?flowGoogle=failed');assert.equal(exchanges,before);
+    const callback=await app.request(origin+path,{headers:{cookie:jar}},env);
+    assert.equal(callback.headers.get('location'),'/?flowGoogle=verify');
+    assert.ok(!callback.headers.getSetCookie().some(value=>value.startsWith('__Host-nileframe-flow=')));
+    assert.equal(await db.prepare("SELECT google_subject FROM flow_auth_accounts WHERE connection_id='connection'").first('google_subject'),null);
+    const replay=await app.request(origin+path,{headers:{cookie:jar}},env);
+    assert.equal(replay.headers.get('location'),'/?flowGoogle=failed');assert.equal(exchanges,before+1);
+    const proof=challengeCookie(callback.headers.getSetCookie());
+    const verified=await call('/auth/password/verify',{code},proof);
+    assert.equal(verified.body.authenticated,true);
+    assert.equal(await db.prepare("SELECT google_subject FROM flow_auth_accounts WHERE connection_id='connection'").first('google_subject'),googleSubject);
+    assert.equal((await call('/auth/password/verify',{code},proof)).response.status,401);
+    await clearCooldown();googleSubject='different-google-subject';
+    const another=await call('/auth/google/start',{}),otherUrl=new URL(String(another.body.url));
+    googleNonce=otherUrl.searchParams.get('nonce')!;pkce=otherUrl.searchParams.get('code_challenge')!;
+    const otherJar=another.cookie.find(value=>value.startsWith('__Host-flow-google-state='))!.split(';')[0];
+    const rejected=await app.request(origin+'/auth/google/callback?'+new URLSearchParams({state:otherUrl.searchParams.get('state')!,code:'fixture-code'}),{headers:{cookie:otherJar}},env);
+    assert.equal(rejected.headers.get('location'),'/?flowGoogle=failed');
+    assert.equal(await db.prepare("SELECT google_subject FROM flow_auth_accounts WHERE connection_id='connection'").first('google_subject'),'google-member');
+    googleSubject='google-member';
+    async function nextProof(){
+      await clearCooldown();await db.prepare('DELETE FROM flow_login_limit').run();
+      const start=await call('/auth/google/start',{}),url=new URL(String(start.body.url));
+      googleNonce=url.searchParams.get('nonce')!;pkce=url.searchParams.get('code_challenge')!;
+      const cookie=start.cookie.find(value=>value.startsWith('__Host-flow-google-state='))!.split(';')[0];
+      const response=await app.request(origin+'/auth/google/callback?'+new URLSearchParams({state:url.searchParams.get('state')!,code:'fixture-code'}),{headers:{cookie}},env);
+      assert.equal(response.headers.get('location'),'/?flowGoogle=verify');
+      return challengeCookie(response.headers.getSetCookie());
+    }
+    const factorSecret='GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+    await db.prepare("UPDATE flow_auth_accounts SET totp_secret=?,totp_counter=NULL WHERE connection_id='connection'")
+      .bind(await seal(env,{secret:factorSecret},'flow-totp:connection')).run();
+    const factored=await nextProof();
+    assert.equal((await call('/auth/password/verify',{code},factored)).response.status,401);
+    assert.equal((await call('/auth/password/verify',{code,authenticator:flowAuthenticator(factorSecret,'member@example.test').generate()},factored)).body.authenticated,true);
+    await db.prepare("UPDATE flow_auth_accounts SET totp_secret=NULL,totp_counter=NULL WHERE connection_id='connection'").run();
+    const revoked=await nextProof();accessEnabled=false;
+    const denied=await call('/auth/password/verify',{code},revoked);
+    assert.equal(denied.response.status,401);
+    assert.ok(!denied.cookie.some(value=>value.startsWith('__Host-nileframe-flow=')));
+    accessEnabled=true;await db.prepare("UPDATE connections SET status='connected' WHERE id='connection'").run();
   });
 
   await t.test('verified email reconnect resets stale credentials and rejects cross-account collisions atomically',async()=>{
