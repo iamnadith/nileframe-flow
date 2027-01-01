@@ -6,6 +6,7 @@ import {HTTPException} from 'hono/http-exception';
 import {ZodError} from 'zod';
 import type {DashboardMember} from '../src/lib/flow-access';
 import {flowEmailAuthRoutes} from '../src/server/flow-email-auth';
+import {syncFlowAuthIdentity} from '../src/server/flow-auth-identity';
 import {connect,database} from '../src/server/database';
 import {digest,now,random,seal} from '../src/server/security';
 import type {ContextEnv,Env} from '../src/server/types';
@@ -133,5 +134,21 @@ test('Flow email enrollment, mandatory OTP, password changes, and grant revocati
       .bind(now()-1,await digest(challenge.split('=')[1])).run();
     const expired=await call('/auth/password/verify',{code},challenge);
     assert.equal(expired.response.status,401);
+  });
+
+  await t.test('verified email reconnect resets stale credentials and rejects cross-account collisions atomically',async()=>{
+    const before=await db.prepare('SELECT password_hash FROM flow_auth_accounts WHERE connection_id=?').bind('connection').first('password_hash');
+    await db.batch(syncFlowAuthIdentity(env,'connection','MEMBER@example.test'));
+    assert.equal(await db.prepare('SELECT password_hash FROM flow_auth_accounts WHERE connection_id=?').bind('connection').first('password_hash'),before);
+    await db.batch(syncFlowAuthIdentity(env,'connection','changed@example.test'));
+    const changed=await db.prepare('SELECT email,password_hash,salt,email_verified_at,last_email_at FROM flow_auth_accounts WHERE connection_id=?').bind('connection').first();
+    assert.deepEqual(changed,{email:'changed@example.test',password_hash:null,salt:null,email_verified_at:null,last_email_at:null});
+    assert.equal(await db.prepare('SELECT count(*)::int FROM flow_auth_challenges WHERE connection_id=?').bind('connection').first('count'),0);
+    assert.equal(await db.prepare('SELECT count(*)::int FROM sessions WHERE dashboard_connection=?').bind('connection').first('count'),0);
+    await db.prepare(`INSERT INTO connections(id,dashboard,subject,name,tokens,expires_at) VALUES('other',?,'other','Other','unused',0)`).bind(issuer).run();
+    await db.batch(syncFlowAuthIdentity(env,'other','taken@example.test'));
+    await assert.rejects(db.batch(syncFlowAuthIdentity(env,'connection','taken@example.test')));
+    assert.equal(await db.prepare('SELECT email FROM flow_auth_accounts WHERE connection_id=?').bind('connection').first('email'),'changed@example.test');
+    assert.equal(await db.prepare('SELECT email FROM flow_auth_accounts WHERE connection_id=?').bind('other').first('email'),'taken@example.test');
   });
 });

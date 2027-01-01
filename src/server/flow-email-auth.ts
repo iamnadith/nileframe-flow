@@ -111,6 +111,8 @@ async function accountForMember(c:Ctx,member:NonNullable<ContextEnv['Variables']
       .bind(member.connectionId).first<Account>();
   }
   if(!account)throw new HTTPException(409,{message:'This connected account does not have an email address. Add one to the Media Panel account, then reconnect Flow.'});
+  if(!member.email||member.email.trim().toLowerCase()!==account.email.trim().toLowerCase())
+    throw new HTTPException(409,{message:'Your panel email changed. Reconnect this account to synchronize the verified address before changing your Flow password.'});
   return account;
 }
 

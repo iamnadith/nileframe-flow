@@ -8,6 +8,7 @@ import {connectionReplacement,dashboardAccess,memberCatalog,revokeConnectionToke
 import {boundedJson,digest,externalJson,now,random,seal} from './security';
 import {prepareSession} from './sessions';
 import {flowEmailAuthEnabled} from './flow-email-auth';
+import {syncFlowAuthIdentity} from './flow-auth-identity';
 import type {ContextEnv,Env} from './types';
 
 type Ctx=Context<ContextEnv>;
@@ -114,8 +115,7 @@ export async function finishDashboardLogin(c:Ctx){
         flow_grant_id=excluded.flow_grant_id,flow_catalog_hash=NULL,name=excluded.name,status='connected',refresh_lock=NULL,refresh_until=NULL`)
         .bind(connectionId,identity.issuer,identity.subject,identity.name,await seal(c.env,tokens,'connection:'+connectionId),
           now()+tokens.expires_in,identity.clientId,identity.grantId),
-      ...(identity.email?[c.env.DB.prepare(`INSERT INTO flow_auth_accounts(connection_id,email,created_at,updated_at)
-        VALUES(?,?,?,?) ON CONFLICT(connection_id) DO NOTHING`).bind(connectionId,identity.email.trim().toLowerCase(),now(),now())]:[]),
+      ...(identity.email?syncFlowAuthIdentity(c.env,connectionId,identity.email):[]),
       catalog.statement,
       c.env.DB.prepare('DELETE FROM sessions WHERE dashboard_connection=? AND dashboard_grant<>?').bind(connectionId,identity.grantId),
       ...session.statements,
